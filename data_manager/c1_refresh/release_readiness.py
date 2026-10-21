@@ -2,7 +2,7 @@
 Release readiness for an approved C1 candidate: sealed release package, disposable dry run, dashboard acceptance.
 
 Nothing here can touch production. The dry run builds a disposable environment outside the repository from the
-current live files plus the sealed October release record, and runs the C1 -> C1 release tool against it with a
+current live files plus the complete sealed release chain (the release in force is resolved, never assumed), and runs the C1 -> C1 release tool against it with a
 DRY_RUN authorisation (which the tool refuses on the live repository). Production publication needs a separate
 PRODUCTION authorisation, LIVE_RELEASE_ENABLED and an explicit confirmation; this module has no code path for it.
 """
@@ -48,18 +48,36 @@ def ensure_package(ws, cid):
     return cq.load_package(d)
 
 
+def copy_release_chain(src_root, dest):
+    """Copy the complete sealed release chain of src_root (every release record and backup, the pin log, and the
+    quarterly archive of each C1 -> C1 release) into dest, then require dest to resolve to the same release in force.
+
+    Fails closed: src_root must itself have a single verified current release, and the copy must reproduce it exactly
+    (dest's live files must already be src_root's). Never substitutes an older release."""
+    cur = S.current_release(src_root, verify_inputs=False)
+    state_src = os.path.join(src_root, *rcfg.STATE_REL.split("/"))
+    state_dst = os.path.join(str(dest), *rcfg.STATE_REL.split("/"))
+    for sub in ("releases", "backups", "pins"):
+        if os.path.isdir(os.path.join(state_src, sub)):
+            shutil.copytree(os.path.join(state_src, sub), os.path.join(state_dst, sub), dirs_exist_ok=True)
+    for r in cq.release_chain(src_root):
+        if r.get("kind") == "C1_TO_C1":
+            cid = cq.load_release(src_root, r["release_id"])["candidate_id"]
+            a = os.path.join(src_root, *C.QUARTERLY_ARCHIVE_REL.split("/"), cid)
+            b = os.path.join(str(dest), *C.QUARTERLY_ARCHIVE_REL.split("/"), cid)
+            if os.path.isdir(a) and not os.path.exists(b):
+                shutil.copytree(a, b)
+    got = S.current_release(str(dest), verify_inputs=False)
+    if (got["release_id"], got["manifest_sha256"]) != (cur["release_id"], cur["manifest_sha256"]) or \
+            [r["release_id"] for r in got["chain"]] != [r["release_id"] for r in cur["chain"]]:
+        raise RuntimeError(f"disposable chain resolves to {got['release_id']}, not the release in force {cur['release_id']}")
+    return cur
+
+
 def build_chain_env(dest, template=None):
-    """Disposable copy of the live state: current production files plus the sealed October release record."""
+    """Disposable copy of the live state: current production files plus the complete sealed release chain."""
     env, _ = denv.build(dest, template, baseline="live")
-    for sub in ("releases", "backups"):
-        src = os.path.join(rcfg.REPO, *rcfg.STATE_REL.split("/"), sub, C.LIVE_RELEASE_ID)
-        dst = os.path.join(str(env), *rcfg.STATE_REL.split("/"), sub, C.LIVE_RELEASE_ID)
-        os.makedirs(dst, exist_ok=True)
-        for n in os.listdir(src):
-            shutil.copyfile(os.path.join(src, n), os.path.join(dst, n))
-    pins = os.path.join(rcfg.REPO, *rcfg.STATE_REL.split("/"), "pins")
-    if os.path.isdir(pins):
-        shutil.copytree(pins, os.path.join(str(env), *rcfg.STATE_REL.split("/"), "pins"))
+    copy_release_chain(str(rcfg.REPO), str(env))
     return env
 
 
@@ -220,10 +238,12 @@ def dry_run(ws, cid, with_dashboard=True, progress=print):
 
     live_before = {n: rel.sha256_file(os.path.join(rcfg.REPO, rcfg.INTEGRATION_REL, n)) for n in cq.ALL_TARGETS}
     try:
-        build_chain_env(env)
+        base_rel = build_chain_env(env) and S.current_release(env, verify_inputs=False)
+        base_id = base_rel["release_id"]
         auth = write_authorisation(os.path.join(work, "authorisation.json"), pm, rid)
         s0 = cq.status(env)
-        step("recognises the October release as current", s0["current_release"].get("release_id") == C.LIVE_RELEASE_ID, s0["current_release"])
+        step(f"recognises the release in force ({base_id}) as current", s0["current_release"].get("release_id") == base_id
+             == pm["previous_release_id"], s0["current_release"])
         auth_a = write_authorisation(os.path.join(work, "authorisation_A.json"), pm, rid, option="A")
         pfa = cq.preflight(env, package_dir(ws, cid), auth_a, rid)
         step("refuses an option A authorisation for the option B package", not pfa["ok"] and
@@ -234,10 +254,11 @@ def dry_run(ws, cid, with_dashboard=True, progress=print):
         if not pf["ok"]:
             return _save(ws, cid, report, t0)
         t1 = time.time()
+        base_pins = rel.read_pin_log(env)
         m = cq.promote(env, package_dir(ws, cid), auth, rid, rel.confirm_token("PROMOTE", rid, pf["digest"]))
         report["promote_seconds"] = round(time.time() - t1, 1)
         new = {n: rel.sha256_file(os.path.join(env, rcfg.INTEGRATION_REL, n)) for n in cq.ALL_TARGETS}
-        step("promotion COMPLETE with backup of the October files", m["status"] == "COMPLETE" and m["backup"] is not None,
+        step(f"promotion COMPLETE with backup of the {base_id} files", m["status"] == "COMPLETE" and m["backup"] is not None,
              {"backup": m["backup"], "restatement": m["restatement"]})
         step("published hashes = package option B hashes", all(new[n] == pm["expected_target_sha256"][n] for n in rcfg.TARGET_NAMES),
              {n: new[n][:16] for n in rcfg.TARGET_NAMES})
@@ -256,21 +277,24 @@ def dry_run(ws, cid, with_dashboard=True, progress=print):
             dash = dashboard_acceptance(env, payload, pm["periods"])
             report["dashboard"] = dash
             report["dashboard_seconds"] = round(time.time() - t2, 1)
-            step("dashboard acceptance on the promoted six-quarter data", dash["pass"], [c for c in dash["checks"] if not c["pass"]])
+            step(f"dashboard acceptance on the promoted {len(pm['periods'])}-quarter data", dash["pass"], [c for c in dash["checks"] if not c["pass"]])
         man = cq.load_release(env, rid)
         t3 = time.time()
         rb = cq.rollback(env, rid, rel.confirm_token("ROLLBACK", rid, man["manifest_sha256"]))
         report["rollback_seconds"] = round(time.time() - t3, 1)
         after = {n: rel.sha256_file(os.path.join(env, rcfg.INTEGRATION_REL, n)) for n in cq.ALL_TARGETS}
-        step("rollback restores the exact October files and metadata", rb["status"] == "ROLLED_BACK" and after == live_before,
+        step(f"rollback restores the exact {base_id} files and metadata", rb["status"] == "ROLLED_BACK" and after == live_before,
              {n: after[n][:16] for n in cq.ALL_TARGETS})
         vc2 = cq.verify_current(env)
-        step("October is current again after rollback", vc2["ok"] and vc2["current_release"]["release_id"] == C.LIVE_RELEASE_ID, vc2["problems"])
-        step("the October Method-A-to-C1 release cannot be rolled back by the quarterly tool",
-             _refused(lambda: cq.rollback(env, C.LIVE_RELEASE_ID, "x"), rel.RollbackRefused))
+        step(f"{base_id} is current again after rollback", vc2["ok"] and vc2["current_release"]["release_id"] == base_id, vc2["problems"])
+        if base_rel["kind"] == "METHOD_A_TO_C1":
+            step("the Method-A-to-C1 release cannot be rolled back by the quarterly tool",
+                 _refused(lambda: cq.rollback(env, base_id, "x"), rel.RollbackRefused))
         pins = rel.read_pin_log(env)
-        step("metadata re-pins recorded and chained (release, rollback)", len(pins) == 2 and rel.effective_pins(env)[f"{rcfg.INTEGRATION_REL}/metadata.json"] == live_before["metadata.json"],
-             [(p["seq"], p["reason"]) for p in pins])
+        new_pins = pins[len(base_pins):]
+        step("metadata re-pins recorded and chained (release, rollback)", len(new_pins) == 2 and pins[:len(base_pins)] == base_pins
+             and rel.effective_pins(env)[f"{rcfg.INTEGRATION_REL}/metadata.json"] == live_before["metadata.json"],
+             [(p["seq"], p["reason"]) for p in new_pins])
     finally:
         live_after = {n: rel.sha256_file(os.path.join(rcfg.REPO, rcfg.INTEGRATION_REL, n)) for n in cq.ALL_TARGETS}
         step("real production files untouched during the dry run", live_after == live_before)

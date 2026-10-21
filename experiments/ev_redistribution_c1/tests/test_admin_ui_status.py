@@ -33,6 +33,8 @@ dbm.DB_PATH = TMPDB
 dbm.Database.__init__.__defaults__ = (TMPDB,)
 import data_manager.candidate_registry as cr
 cr.initialize_smmt_candidate = lambda: True
+_Registry = cr.CandidateRegistry
+cr.CandidateRegistry = lambda project_root: _Registry(SANDBOX)   # the app's import-time registry must not touch the repository
 import data_manager.nowcast as nc
 class StubNowcast:
     def __init__(self, *a, **k):
@@ -42,7 +44,7 @@ class StubNowcast:
 nc.NowcastEngine = StubNowcast
 import app_data_manager as app
 app.PROJECT_ROOT = SANDBOX
-app.candidate_registry = cr.CandidateRegistry(SANDBOX)      # the sandbox's own registry (see run_app)
+app.candidate_registry = _Registry(SANDBOX)                 # the sandbox's own registry (see run_app)
 client = app.app.test_client()
 out = {
     "candidates": client.get("/candidates").get_data(as_text=True),

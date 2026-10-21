@@ -129,10 +129,12 @@ def qa_checks(canon, flags, out, national, frames, iw_canon, periods):
 
 
 # ------------------------------------------------------------------ published history and restatements
-def published():
-    """The live published C1 state (read-only): LSOA output of the release and the three integration files."""
-    lsoa = pd.read_csv(os.path.join(C.PROJECT_ROOT, C.PUBLISHED_C1_LSOA_REL))
-    files = {n: open(os.path.join(C.PROJECT_ROOT, C.LIVE_INTEGRATION_REL, n), "rb").read() for n in C.INTEGRATION_NAMES}
+def published(cur=None):
+    """The live published C1 state (read-only) of the release in force: its sealed C1 LSOA output and the three
+    integration files (sources.current_release verifies both against the release seals)."""
+    cur = cur or S.current_release()
+    lsoa = pd.read_csv(os.path.join(cur["root"], *cur["lsoa_rel"].split("/")))
+    files = {n: open(os.path.join(cur["root"], C.LIVE_INTEGRATION_REL, n), "rb").read() for n in C.INTEGRATION_NAMES}
     frames = {n: pd.read_csv(io.BytesIO(b)) for n, b in files.items()}
     return lsoa, files, frames
 
@@ -169,14 +171,14 @@ def source_revisions(old_path, new_path, quarters):
     return df, geo
 
 
-def geography_report(canon, new_path, old_path, latest_q):
+def geography_report(canon, new_path, old_path, latest_q, old_latest_q):
     """Canonical UKPN LSOAs with/without source rows in each vintage; the canonical set is never modified."""
     def present(path, q):
         d = pd.read_csv(path, usecols=["LSOA21CD", "Fuel", "Keepership", q], dtype=str, keep_default_na=False)
         d = d[d.Fuel.isin(list(rc.FUEL_MAP)) & (d.Keepership == "Total")]
         return set(d.LSOA21CD.str.strip())
     can = set(canon.LSOA21CD)
-    new_codes, old_codes = present(new_path, latest_q), present(old_path, "2026 Q1")
+    new_codes, old_codes = present(new_path, latest_q), present(old_path, old_latest_q)
     return {"canonical_ukpn_lsoas": len(can), "canonical_with_rows_new_source": len(can & new_codes),
             "canonical_without_rows_new_source": len(can - new_codes), "canonical_with_rows_old_source": len(can & old_codes),
             "canonical_newly_present": sorted(can & (new_codes - old_codes)), "canonical_no_longer_present": sorted(can & (old_codes - new_codes)),
@@ -234,12 +236,15 @@ def national_pools(national_by_vintage):
 def reproduce_baseline(ws, release_set_id, progress=print):
     """Re-run the approved C1 method on the exact source of the live release and compare with what was published."""
     sm = S.load(ws, release_set_id)
+    cur = S.current_release()
+    if sm["kind"] != "RELEASE_SOURCE" or sm["live_release"]["release_id"] != cur["release_id"] or sm["periods"] != cur["periods"]:
+        raise ValueError(f"source set {release_set_id} is not the baseline of the current release {cur['release_id']}")
     src = S.verified_source_path(ws, sm)
     t0 = time.time()
     canon, flags, out, national = run_method(src, sm["quarters"], provenance_for(sm))
     progress(f"baseline method run {time.time() - t0:.1f}s")
     mine = lsoa_frame(out)
-    pub_lsoa, pub_files, _ = published()
+    pub_lsoa, pub_files, _ = published(cur)
     numeric = [c for c in pub_lsoa.columns if c not in PROVENANCE_COLS]
     a = pub_lsoa.sort_values(["period", "EV_Type", "LSOA21CD"]).reset_index(drop=True)
     b = mine.sort_values(["period", "EV_Type", "LSOA21CD"]).reset_index(drop=True)
@@ -261,7 +266,8 @@ def reproduce_baseline(ws, release_set_id, progress=print):
               "rows_published": len(a), "rows_reproduced": len(b), "columns_identical": same_cols,
               "numeric_cell_differences": diffs, "numeric_identical": same_cols and len(a) == len(b) and not any(diffs.values()),
               "provenance_fields_differ": prov, "integration_bytes_identical": bytes_equal,
-              "integration_sha256": {n: S.sha256_file(os.path.join(C.PROJECT_ROOT, C.LIVE_INTEGRATION_REL, n)) for n in C.INTEGRATION_NAMES},
+              "integration_sha256": {n: S.sha256_file(os.path.join(cur["root"], C.LIVE_INTEGRATION_REL, n)) for n in C.INTEGRATION_NAMES},
+              "release_id": cur["release_id"], "release_manifest_sha256": cur["manifest_sha256"],
               "totals": totals, "lpn_floor": 0.20, "method_a_rows": int((mine.methodology_id != m.METHODOLOGY_ID).sum()),
               "seconds": round(time.time() - t0, 1), "at": S.now()}
     report["passed"] = report["numeric_identical"] and all(bytes_equal.values()) and report["method_a_rows"] == 0
@@ -289,8 +295,16 @@ def build_candidate(ws, set_id, release_set_id, progress=print):
     if not baseline["passed"]:
         raise ValueError("baseline reproduction has not passed; refusing to generate a candidate")
     rm = S.load(ws, release_set_id)
+    cur = S.current_release()
+    for s_ in (sm, rm):                                   # never against an earlier (or any other) release
+        if s_["live_release"]["release_id"] != cur["release_id"] or s_["live_release"]["manifest_sha256"] != cur["manifest_sha256"]:
+            raise ValueError(f"source set {s_['source_set_id']} was made for release {s_['live_release']['release_id']}, "
+                             f"not the current release {cur['release_id']}")
+    if rm["periods"] != cur["periods"] or sm["periods"][:-1] != cur["periods"]:
+        raise ValueError("candidate periods do not extend the current release by exactly one quarter")
     src_new, src_old = S.verified_source_path(ws, sm), S.verified_source_path(ws, rm)
-    live_before = {n: S.sha256_file(os.path.join(C.PROJECT_ROOT, C.LIVE_INTEGRATION_REL, n)) for n in C.INTEGRATION_NAMES + ("metadata.json",)}
+    data_root = cur["root"]
+    live_before = {n: S.sha256_file(os.path.join(data_root, C.LIVE_INTEGRATION_REL, n)) for n in C.INTEGRATION_NAMES + ("metadata.json",)}
     cid = f"C1C-{sm['reporting_quarter'].replace(' ', '')}-{sm['source']['sha256'][:8]}-{S.now().replace(':', '').replace('-', '')[:15]}"
     root = ws.path("candidates", cid)
     tmp = root + ".partial"                         # never visible as a candidate until sealed and renamed
@@ -310,12 +324,12 @@ def build_candidate(ws, set_id, release_set_id, progress=print):
     progress("restatement analysis")
     t1 = time.time()
     old_national = run_method(src_old, rm["quarters"], provenance_for(rm))[3]     # pools / LPN floor of the published vintage
-    pub_lsoa, pub_files, pub_frames = published()
+    pub_lsoa, pub_files, pub_frames = published(cur)
     new_frames = dict(zip(C.INTEGRATION_NAMES, (dno, la, laep)))
     lsoa_rest, geo_rest = restatement(pub_lsoa, pub_frames, c1, new_frames, hist_periods, national)
     src_rev, src_geo = source_revisions(src_old, src_new, rm["quarters"])
-    geo_report = geography_report(iw_canon.reset_index(), src_new, src_old, sm["quarters"][-1])
-    pools = national_pools({"published (2026 Q1 vintage)": old_national, "latest (" + sm["reporting_quarter"] + " vintage)": national})
+    geo_report = geography_report(iw_canon.reset_index(), src_new, src_old, sm["quarters"][-1], rm["quarters"][-1])
+    pools = national_pools({f"published ({rm['reporting_quarter']} vintage)": old_national, "latest (" + sm["reporting_quarter"] + " vintage)": national})
     timings["restatement"] = round(time.time() - t1, 1)
 
     # publication alternatives
@@ -348,7 +362,7 @@ def build_candidate(ws, set_id, release_set_id, progress=print):
                               same_keys and new_same and not (a_df.drop(columns=[val]).compare(r_df.drop(columns=[val])).size if same_keys else 1),
                               f"{n_rev} historical rows revised"))
     append_checks.append(("publication", "", "both options open in March 2025", all(pd.read_csv(io.BytesIO(b)).period.min() == "2025-03" for b in list(append_bytes.values()) + list(restated_bytes.values())), ""))
-    live_after = {n: S.sha256_file(os.path.join(C.PROJECT_ROOT, C.LIVE_INTEGRATION_REL, n)) for n in C.INTEGRATION_NAMES + ("metadata.json",)}
+    live_after = {n: S.sha256_file(os.path.join(data_root, C.LIVE_INTEGRATION_REL, n)) for n in C.INTEGRATION_NAMES + ("metadata.json",)}
     append_checks.append(("safety", "", "live integration files and metadata.json unchanged during generation", live_before == live_after,
                           {k: v[:12] for k, v in live_after.items()}))
     qa = pd.concat([qa, pd.DataFrame(append_checks, columns=qa.columns)], ignore_index=True)
@@ -363,7 +377,7 @@ def build_candidate(ws, set_id, release_set_id, progress=print):
 
     put("c1_lsoa_latest_vintage.csv", c1.to_csv(index=False).encode("utf-8"))
     # Append-only LSOA history: the published bytes untouched (re-serialising would perturb float digits), new rows appended.
-    pub_lsoa_bytes = open(os.path.join(C.PROJECT_ROOT, C.PUBLISHED_C1_LSOA_REL), "rb").read()
+    pub_lsoa_bytes = open(os.path.join(data_root, *cur["lsoa_rel"].split("/")), "rb").read()
     eol = "\r\n" if b"\r\n" in pub_lsoa_bytes[:4096] else "\n"
     new_lsoa = c1[c1.period == new_period]
     if list(new_lsoa.columns) != list(pub_lsoa.columns) or not pub_lsoa_bytes.endswith(eol.encode()):
@@ -389,13 +403,13 @@ def build_candidate(ws, set_id, release_set_id, progress=print):
         "source_set_seal": sm["seal_sha256"], "baseline_source_set_id": release_set_id, "baseline_reproduction_passed": True,
         "methodology": {"methodology_id": m.METHODOLOGY_ID, "lpn_min_share": m.LPN_FLOOR["C1"], "code": S.code_revision()},
         "input_sha256": {"VEH0135": sm["source"]["sha256"], **{k: v["sha256"] for k, v in sm["lookups"].items()},
-                         "published_c1_lsoa": S.sha256_file(os.path.join(C.PROJECT_ROOT, C.PUBLISHED_C1_LSOA_REL)),
+                         "published_c1_lsoa": S.sha256_file(os.path.join(data_root, *cur["lsoa_rel"].split("/"))),
                          "baseline_VEH0135": rm["source"]["sha256"]},
         "periods": periods, "new_period": new_period, "historical_periods": hist_periods,
         "live_release": sm["live_release"],
         "publication_options": {
             "A_APPEND_ONLY": {"expected_production_sha256": {n: S.sha256_file(os.path.join(tmp, "integration", "append_only", n)) for n in C.INTEGRATION_NAMES},
-                              "description": f"five published quarters kept byte-for-byte; {new_period} appended"},
+                              "description": f"{len(hist_periods)} published quarters kept byte-for-byte; {new_period} appended"},
             "B_RESTATED": {"expected_production_sha256": {n: S.sha256_file(os.path.join(tmp, "integration", "restated", n)) for n in C.INTEGRATION_NAMES},
                            "description": "all quarters recalculated from the latest DfT vintage; requires explicit restatement approval",
                            "differs_from_append_only": differ},

@@ -29,10 +29,12 @@ REPO = EXP.parents[1]
 sys.path.insert(0, str(EXP))
 sys.path.insert(0, str(EXP / 'protections'))
 sys.path.insert(0, str(EXP / 'release'))
+sys.path.insert(0, str(REPO))
 import integration_writer as iw  # noqa: E402
 import c1_release as rel  # noqa: E402
 import release_config as cfg  # noqa: E402
 import reversion_scan as rs  # noqa: E402
+from tests import release_state_fixtures as states  # noqa: E402
 
 INTEG = REPO / 'project' / 'output_processed' / 'integration'
 SHADOW = EXP / 'shadow_integration'
@@ -368,6 +370,12 @@ def test_damaged_backups_fail_closed(tmp_path, modules, damage):
 
 
 # ---------------------------------------------------------------- read-only reversion scan
+# Operational integration test: it scans this machine's real external runner (configured in the git-ignored
+# integration_runner/local_paths.json or C1_RUNNER_DIR). A clean checkout has no runner, so the scan correctly reports
+# R1 as a blocker there (test_scan_fails_closed_when_the_runner_is_missing); that is not a code failure.
+@pytest.mark.skipif(not Path(rs.DEFAULT_RUNNER).exists(),
+                    reason='operational integration test: needs the configured external runner (integration_runner/local_paths.json '
+                           'or C1_RUNNER_DIR); a clean checkout has none')
 def test_live_scan_has_no_unresolved_supported_pathway():
     before = {p: fsha(p) for p in (REPO / 'data_manager' / 'promotion.py', *(INTEG / n for n in TARGETS))}
     r = rs.scan()
@@ -389,6 +397,12 @@ def test_scan_still_detects_the_original_code(tmp_path):
     shutil.copyfile(REPO / 'integration_runner' / 'original' / 'run_integration.py', runner)
     blockers = sorted(f['id'] for f in rs.scan(repo, runner)['findings'] if f['severity'] == 'BLOCKER')
     assert blockers == ['R1', 'R3', 'R3', 'R3a']
+
+
+def test_scan_fails_closed_when_the_runner_is_missing(tmp_path):
+    r = rs.scan(REPO, tmp_path / 'no_runner' / 'run_integration.py')
+    assert r['blockers'] >= 1
+    assert [f for f in r['findings'] if f['id'] == 'R1'][0]['severity'] == 'BLOCKER'
 
 
 def test_scan_fails_closed_on_unrecognised_runner(tmp_path):
@@ -577,10 +591,8 @@ def test_archive_cannot_be_built_from_c1_production(tmp_path, monkeypatch):
 def test_c1_detectable_after_release_and_admin_promotion(tmp_path, modules):
     """Release C1 in a disposable environment, then run a legitimate admin nowcast promotion on it: verify-c1 stays OK."""
     _, prot = modules
-    sys.path.insert(0, str(EXP / 'release'))
-    import disposable_env as denv
     env = Path(os.environ.get('TEMP', tempfile_dir())) / f'c1rA-{os.getpid()}-{time.time_ns() % 100000}'
-    denv.build(env)
+    states.build_method_a_env(env)          # pre-October state, independent of the live release
     try:
         pf = rel.preflight(str(env))
         rel.promote(str(env), 'c1-20261013-admin', rel.confirm_token('PROMOTE', 'c1-20261013-admin', pf['digest']))

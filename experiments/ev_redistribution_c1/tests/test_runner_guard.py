@@ -18,7 +18,9 @@ EXP = Path(__file__).resolve().parents[1]
 REPO = EXP.parents[1]
 PKG = REPO / 'integration_runner' / 'dashboard_integration'
 sys.path.insert(0, str(EXP))
+sys.path.insert(0, str(REPO))
 from local_paths import runner_dir  # noqa: E402
+from tests import release_state_fixtures as states  # noqa: E402
 EXTERNAL = runner_dir() or Path('__runner_not_configured__')
 INTEG = REPO / 'project' / 'output_processed' / 'integration'
 SHADOW = EXP / 'shadow_integration'
@@ -44,12 +46,15 @@ def pkg(tmp_path_factory):
 
 @pytest.fixture(scope='module')
 def source_outputs(tmp_path_factory):
-    """Runner outputs as produced today: DFES/NESO forecasts (identical to the restored files), geography, metadata."""
+    """Runner outputs as produced today: DFES/NESO forecasts (identical to the restored files), geography, metadata.
+
+    The publish folder below is the October C1 state (shadow C1 actuals to 2026-03), so the metadata is the pinned
+    October metadata.json (latest_actual_period 2026-03), whatever release the live repository is at."""
     d = tmp_path_factory.mktemp('src')
     for n in FORECASTS:
         shutil.copyfile(INTEG / n, d / n)
     shutil.copyfile(INTEG / 'geography_lookup.csv', d / 'geography_lookup.csv')
-    meta = json.loads((INTEG / 'metadata.json').read_text())
+    meta = json.loads(states.pinned_metadata_bytes())
     meta.pop('ev_vintage', None)
     (d / 'metadata.json').write_text(json.dumps(meta, indent=2))
     (d / 'run_report.md').write_text('# report\n')
@@ -63,8 +68,9 @@ def dirs(tmp_path, source_outputs):
     out, pub = tmp_path / 'outputs', tmp_path / 'publish'
     shutil.copytree(source_outputs, out)
     pub.mkdir()
-    for n in FORECASTS + ('geography_lookup.csv', 'metadata.json'):
+    for n in FORECASTS + ('geography_lookup.csv',):
         shutil.copyfile(INTEG / n, pub / n)
+    (pub / 'metadata.json').write_bytes(states.pinned_metadata_bytes())       # October state, consistent with the EV actuals
     for n in EV:                                              # post-release: C1 is live
         shutil.copyfile(SHADOW / n, pub / n)
     return out, pub, tmp_path / 'backups'
@@ -177,6 +183,20 @@ def test_metadata_must_match_published_actuals(pkg, dirs):
     (out / 'metadata.json').write_text(json.dumps(meta))
     with pytest.raises(guard.PublishRefused, match='latest_actual_period'):
         guard.publish(out, pub, backups)
+
+
+def test_runner_cannot_regress_a_published_june_release(pkg, dirs):
+    """After the June 2026 C1 release, runner outputs still at 2026-03 are refused and nothing is written."""
+    guard, _, _ = pkg
+    out, pub, backups = dirs
+    for n in EV:                                              # the sealed June C1 bytes (committed archive payload)
+        shutil.copyfile(states.ARCHIVE / 'package' / 'payload' / n, pub / n)
+    (pub / 'metadata.json').write_bytes(states.pinned_metadata_bytes().replace(
+        b'"latest_actual_period": "2026-03"', b'"latest_actual_period": "2026-06"'))
+    before = tree(pub)
+    with pytest.raises(guard.PublishRefused, match=r'latest_actual_period 2026-03 does not match the published EV actuals \(2026-06\)'):
+        guard.publish(out, pub, backups)
+    assert tree(pub) == before and not Path(backups).exists()
 
 
 def test_ev_actuals_can_never_be_added_to_the_publish_list(pkg, dirs, monkeypatch):

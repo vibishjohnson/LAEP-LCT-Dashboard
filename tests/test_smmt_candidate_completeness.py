@@ -9,6 +9,9 @@ dashboard's monthly forecast files, without containing or changing any actual:
 4. Only SMMT_NOWCAST rows, monthly, month-end dates, non-negative stock
 5. Preview files = live forecast rows (unchanged) + the candidate rows
 6. Manifest records provenance for every input
+
+The candidate is generated on the published June 2026 C1 state (tests/release_state_fixtures.py, a disposable
+environment) with a deterministic SMMT database, so the test needs neither local release records nor a local database.
 """
 
 import json
@@ -16,6 +19,7 @@ import os
 import sys
 import tempfile
 import unittest
+import uuid
 
 import pandas as pd
 
@@ -24,8 +28,9 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from data_manager.smmt_candidate_builder import (DATA_FILES, FORECAST_SOURCE, INTEGRATION_REL,  # noqa: E402
                                                  PREVIEW_FILES, SMmtCandidateBuilder)
+from data_manager.c1_refresh import config as C  # noqa: E402
+from tests import release_state_fixtures as states  # noqa: E402
 
-INTEG = os.path.join(PROJECT_ROOT, *INTEGRATION_REL.split("/"))
 GEO_COL = {"dno": "DNO", "la": "LAD22CD", "laep": "LAEP"}
 
 
@@ -35,7 +40,11 @@ class TestSMMTCandidateCompleteness(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.builder = SMmtCandidateBuilder(PROJECT_ROOT)
+        cls.env = os.path.join(C.short_tmp(), f"smmtcmp-{uuid.uuid4().hex[:6]}")
+        cls.work = cls.env + "-w"
+        states.build_june_env(cls.env, cls.work)
+        cls.integ = os.path.join(cls.env, *INTEGRATION_REL.split("/"))
+        cls.builder = SMmtCandidateBuilder(cls.env, db_path=states.smmt_db(os.path.join(cls.work, "smmt.sqlite")))
         cls.builder.candidates_dir = cls.tmp.name
         cls.m = cls.builder.generate()
         cls.folder = cls.builder.folder(cls.m["candidate_id"])
@@ -43,26 +52,29 @@ class TestSMMTCandidateCompleteness(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
+        states.remove_env(cls.env)
+        states.remove_env(cls.work)
 
     def read(self, rel, **kw):
         return pd.read_csv(os.path.join(self.folder, *rel.split("/")), dtype={"LAD22CD": str}, **kw)
 
     def test_1_candidate_files_exist_and_sealed(self):
         self.assertEqual(self.m["status"], "VALIDATED", self.m.get("errors"))
+        self.assertEqual((self.m["baseline_period"], self.m["nowcast_months"]), ("2026-06", ["2026-07", "2026-08"]))
         self.assertEqual(sorted(self.m["files_sha256"]), sorted(DATA_FILES + PREVIEW_FILES))
         ok, detail = self.builder.verify(self.m["candidate_id"])
         self.assertTrue(ok, detail)
 
     def test_2_schema_matches_live_forecast_files(self):
         for g in GEO_COL:
-            live = pd.read_csv(os.path.join(INTEG, f"monthly_forecast_{g}.csv"), nrows=0)
+            live = pd.read_csv(os.path.join(self.integ, f"monthly_forecast_{g}.csv"), nrows=0)
             self.assertEqual(list(self.read(f"smmt_nowcast_{g}.csv").columns), list(live.columns))
 
     def test_3_every_geography_fuel_month_present_once(self):
         months = self.m["nowcast_months"]
         for g, col in GEO_COL.items():
             df = self.read(f"smmt_nowcast_{g}.csv")
-            live = pd.read_csv(os.path.join(INTEG, f"ev_actuals_{g}.csv"), dtype={"LAD22CD": str})
+            live = pd.read_csv(os.path.join(self.integ, f"ev_actuals_{g}.csv"), dtype={"LAD22CD": str})
             geos = set(live[col])
             self.assertEqual(set(df[col]), geos, g)
             self.assertEqual(len(df), len(geos) * 2 * len(months), g)
@@ -81,7 +93,7 @@ class TestSMMTCandidateCompleteness(unittest.TestCase):
 
     def test_5_preview_is_live_plus_candidate_rows(self):
         for g, col in GEO_COL.items():
-            live = pd.read_csv(os.path.join(INTEG, f"monthly_forecast_{g}.csv"), dtype=str, keep_default_na=False)
+            live = pd.read_csv(os.path.join(self.integ, f"monthly_forecast_{g}.csv"), dtype=str, keep_default_na=False)
             prev = pd.read_csv(os.path.join(self.folder, "preview", f"monthly_forecast_{g}.csv"), dtype=str,
                                keep_default_na=False)        # live rows are carried over byte-for-byte as text
             n = len(live[live["forecast_source"] != FORECAST_SOURCE])

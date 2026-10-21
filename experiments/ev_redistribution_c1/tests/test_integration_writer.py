@@ -24,6 +24,8 @@ import release_config as cfg  # noqa: E402
 
 REPO = w.REPO
 PROD = w.PROD_INTEGRATION
+sys.path.insert(0, str(REPO))
+from tests import release_state_fixtures as states  # noqa: E402
 PROTECTED = [REPO / 'dashboard.html', PROD / 'ev_actuals_dno.csv', PROD / 'ev_actuals_la.csv', PROD / 'ev_actuals_laep.csv',
              PROD / 'metadata.json', PROD / 'monthly_forecast_dno.csv', PROD / 'monthly_forecast_la.csv', PROD / 'monthly_forecast_laep.csv',
              PROD / 'geography_lookup.csv', REPO / 'project/output_processed/ev_quarterly_lsoa.csv', REPO / 'ev/df_VEH0135.csv',
@@ -273,16 +275,28 @@ def test_method_a_archive_preserves_history(written, historical):
 
 
 def test_metadata_patch_is_proposal_only_and_consistent(written):
-    live = json.loads((PROD / 'metadata.json').read_text())
+    # the shadow proposal belongs to the October five-quarter release: compare with that release's pinned metadata.json
+    october = json.loads(states.pinned_metadata_bytes())
     patch = json.loads((written['shadow'] / 'metadata_patch_proposal.json').read_text())['proposed_changes_for_integration_metadata_json']
-    assert patch['latest_actual_period'] == max(written['files']['ev_actuals_dno.csv'].period) == live['latest_actual_period']
+    assert patch['latest_actual_period'] == max(written['files']['ev_actuals_dno.csv'].period) == october['latest_actual_period']
     assert digest(PROD / 'metadata.json') == written['before'][PROD / 'metadata.json']
 
 
 # ---------------------------------------------------------------- post-release state
-def test_live_production_equals_released_c1_shadow():
+def test_shadow_files_are_the_released_october_c1():
     for n in cfg.TARGET_NAMES:
-        assert digest(PROD / n) == digest(w.SHADOW_DIR / n) == cfg.SHADOW_SHA256[n]
+        assert digest(w.SHADOW_DIR / n) == cfg.SHADOW_SHA256[n]
+
+
+def test_live_production_is_a_sealed_c1_release_never_method_a():
+    """Live EV actuals are the output of a sealed C1 release: the October shadow bytes or the expected targets of a
+    sealed C1 -> C1 package in the committed quarterly archive (all three files from the same release)."""
+    live = {n: digest(PROD / n) for n in cfg.TARGET_NAMES}
+    assert not any(live[n] == cfg.METHOD_A_TARGET_SHA256[n] for n in cfg.TARGET_NAMES)
+    releases = [dict(cfg.SHADOW_SHA256)]
+    for p in sorted((w.REPO / 'experiments' / 'ev_redistribution_c1' / 'quarterly_archive').glob('*/package/package_manifest.json')):
+        releases.append(json.loads(p.read_text(encoding='utf-8'))['expected_target_sha256'])
+    assert any(all(live[n] == r[n] for n in cfg.TARGET_NAMES) for r in releases), live
 
 
 def test_quarterly_rerun_against_live_c1_keeps_archive_frozen(tmp_path, monkeypatch):

@@ -1,9 +1,12 @@
 """
-C1 refresh candidates, end to end in a disposable workspace.
+C1 refresh candidates, end to end in disposable workspaces and disposable release states.
 
-The session fixture registers the real 2026 Q2 VEH0135 through the ingestion pipeline, reproduces the
-live release and generates a candidate, all inside a pytest temp directory. Production files are only
-read; a module-level guard proves they are unchanged.
+The refresh resolves the C1 release in force from the sealed release records (sources.current_release); nothing names a
+release. The original 2026 Q2 workflow (register the real 2026 Q2 VEH0135, reproduce the October release, generate a
+candidate) runs against an isolated October C1 state built by tests/release_state_fixtures.py (LCT_C1_DATA_ROOT), so it
+is independent of the release live in this repository and of any local release records. Further tests use the June
+2026 state, a future release id and deliberately invalid states. Production files are only read; module guards prove
+they, and the fixture release states, are unchanged by refresh commands.
 """
 
 import hashlib
@@ -12,12 +15,18 @@ import json
 import os
 import shutil
 import stat
+import sys
 import time
+import uuid
 
 import pandas as pd
 import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, REPO)
+from tests import release_state_fixtures as states  # noqa: E402
+from data_manager.c1_refresh import config as C  # noqa: E402
+
 Q2_ARCHIVED = os.path.join(REPO, "experiments", "ev_redistribution_c1", "quarterly_archive", "C1C-2026Q2-ce41d178-20261015T130154",
                            "source", "VEH0135_2026Q2_original.csv")
 # The validated 2026 Q2 VEH0135: the committed archive copy, or LCT_VEH0135_2026Q2 pointing at the original download.
@@ -28,31 +37,77 @@ WATCH = [os.path.join(LIVE, n) for n in ("ev_actuals_dno.csv", "ev_actuals_la.cs
                                          "monthly_forecast_dno.csv", "monthly_forecast_la.csv", "monthly_forecast_laep.csv")] + \
         [os.path.join(REPO, "ev", n) for n in os.listdir(os.path.join(REPO, "ev"))] + \
         [os.path.join(REPO, "experiments", "ev_redistribution_c1", "outputs", "c1_lsoa_quarterly.csv"),
-         os.path.join(REPO, "experiments", "ev_redistribution_c1", "release", "state", "releases", "c1-20261014-ukpn-ev", "release_manifest.json"),
          os.path.join(REPO, "project", "output_processed", "lsoa_ev_bodytype.csv")]
 
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 
 
+def tree(root, *subs):
+    out = {}
+    for s in subs:
+        for d, _, fs in os.walk(os.path.join(root, s)):
+            for f in fs:
+                out[os.path.relpath(os.path.join(d, f), root)] = sha(os.path.join(d, f))
+    return out
+
+
 @pytest.fixture(scope="module", autouse=True)
 def production_untouched():
+    state = os.path.join(REPO, "experiments", "ev_redistribution_c1", "release", "state")
     before = {p: (sha(p), os.path.getmtime(p)) for p in WATCH if os.path.isfile(p)}
+    state_before = tree(state, ".") if os.path.isdir(state) else {}
     yield
     assert {p: (sha(p), os.path.getmtime(p)) for p in WATCH if os.path.isfile(p)} == before
+    assert (tree(state, ".") if os.path.isdir(state) else {}) == state_before
 
 
 @pytest.fixture(scope="module")
-def ws(tmp_path_factory):
+def states_dir():
+    d = os.path.join(C.short_tmp(), f"c1rf-{uuid.uuid4().hex[:6]}")
+    os.makedirs(d)
+    yield d
+    states.remove_env(d)
+
+
+@pytest.fixture(scope="module")
+def october_root(states_dir):
+    """Published October C1 state (five quarters to 2026-03) with the VEH0135 that release was built from."""
+    root = str(states.build_october_env(os.path.join(states_dir, "oct")))
+    states.add_ev_source(root)
+    return root
+
+
+@pytest.fixture(scope="module")
+def june_root(states_dir, october_root):
+    """Published June 2026 C1 state (six quarters to 2026-06) after the sealed option B package."""
+    return str(states.build_june_env(os.path.join(states_dir, "jun"), os.path.join(states_dir, "jun-w"), template=october_root))
+
+
+GUARDED = (C.LIVE_INTEGRATION_REL, "experiments/ev_redistribution_c1/release/state", C.QUARTERLY_ARCHIVE_REL, "ev",
+           "experiments/ev_redistribution_c1/outputs")
+
+
+@pytest.fixture(scope="module")
+def ws(tmp_path_factory, october_root):
     if not os.path.exists(Q2) or sha(Q2) != Q2_SHA:
         pytest.skip("the validated 2026 Q2 VEH0135 download is not present on this machine")
     root = str(tmp_path_factory.mktemp("c1ws"))
+    saved = {k: os.environ.get(k) for k in ("LCT_C1_WORKSPACE", "LCT_C1_DATA_ROOT")}
     os.environ["LCT_C1_WORKSPACE"] = root
-    from data_manager.c1_refresh import cli, config as C
+    os.environ["LCT_C1_DATA_ROOT"] = october_root       # the refresh starts from the October release in this module
+    before = tree(october_root, *GUARDED)
+    from data_manager.c1_refresh import cli
     w = C.Workspace(root=root).ensure()
     reg = cli.register(w, Q2)
     base = cli.baseline(w)
     man = cli.generate(w, reg["label"])
-    return {"ws": w, "reg": reg, "baseline": base, "man": man, "cid": man["candidate_id"]}
+    yield {"ws": w, "reg": reg, "baseline": base, "man": man, "cid": man["candidate_id"], "root": october_root}
+    assert tree(october_root, *GUARDED) == before         # refresh commands never write the release state they read
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
 
 
 def cand(ws, *p):
@@ -153,7 +208,7 @@ def test_integration_structure_six_quarters(ws):
 
 def test_append_only_preserves_published_history_exactly(ws):
     for n in ("ev_actuals_dno.csv", "ev_actuals_la.csv", "ev_actuals_laep.csv"):
-        live = open(os.path.join(LIVE, n), "rb").read()
+        live = open(os.path.join(ws["root"], C.LIVE_INTEGRATION_REL, n), "rb").read()
         app = open(cand(ws, "integration", "append_only", n), "rb").read()
         res = open(cand(ws, "integration", "restated", n), "rb").read()
         assert app.startswith(live) and len(app) > len(live)
@@ -161,7 +216,7 @@ def test_append_only_preserves_published_history_exactly(ws):
         new_res = pd.read_csv(io.BytesIO(res)).query("period == '2026-06'").reset_index(drop=True)
         assert new_app.equals(new_res)                          # the new quarter is the same in both options
         assert app != res                                       # historical revisions exist and are isolated in option B
-    pub_path = os.path.join(REPO, "experiments", "ev_redistribution_c1", "outputs", "c1_lsoa_quarterly.csv")
+    pub_path = os.path.join(ws["root"], "experiments", "ev_redistribution_c1", "outputs", "c1_lsoa_quarterly.csv")
     app_bytes = open(cand(ws, "c1_lsoa_append_only.csv"), "rb").read()
     assert app_bytes.startswith(open(pub_path, "rb").read())             # published LSOA history kept byte for byte
     app_lsoa = pd.read_csv(io.BytesIO(app_bytes))
@@ -176,7 +231,7 @@ def test_restatement_report_is_consistent(ws):
     dno = geo[(geo.level == "DNO") & (geo.EV_Type == "Total")].groupby("period")[["published", "recalculated"]].sum()
     la = geo[(geo.level == "LA") & (geo.EV_Type == "Total")].groupby("period")[["published", "recalculated"]].sum()
     assert (uk[["published", "recalculated"]] == dno).all().all() and (dno == la).all().all()
-    live = pd.read_csv(os.path.join(LIVE, "ev_actuals_dno.csv")).groupby("period").install_count.sum()
+    live = pd.read_csv(os.path.join(ws["root"], C.LIVE_INTEGRATION_REL, "ev_actuals_dno.csv")).groupby("period").install_count.sum()
     assert (uk.published == live.reindex(uk.index)).all()                                           # "published" really is live
     assert ((uk.recalculated - uk.published) == uk["diff"]).all()
     lsoa = pd.read_csv(cand(ws, "reports", "restatement_lsoa_changes.csv"))
@@ -315,3 +370,154 @@ def test_web_generate_review_and_decide(ws, tmp_path):
     assert bad.status_code == 409
     ok = c.post(f"/api/c1-refresh/{new}/decision", json={"option": "C", "decided_by": "A", "evidence": "E", "confirmation": f"REJECT_OR_DEFER {new}"})
     assert ok.status_code == 200 and "REJECTED" in c.get(f"/c1-refresh/{new}").get_data(as_text=True)
+
+
+# ------------------------------------------------------------------ the release in force is resolved, never assumed
+def test_no_hard_coded_release_assumptions():
+    src = "".join(open(os.path.join(REPO, "data_manager", "c1_refresh", n), encoding="utf-8").read()
+                  for n in os.listdir(os.path.join(REPO, "data_manager", "c1_refresh")) if n.endswith(".py") and n != "archive.py")
+    for needle in ("LIVE_RELEASE_ID", "c1-20261014-ukpn-ev", '"2026 Q1"', "five published quarters", "the five quarters"):
+        assert needle not in src, needle
+
+
+def test_october_release_starts_a_refresh(ws):
+    from data_manager.c1_refresh import sources
+    cur = sources.current_release(ws["root"])
+    assert cur["release_id"] == states.OCTOBER_RELEASE_ID and cur["kind"] == "METHOD_A_TO_C1" and len(cur["periods"]) == 5
+    rs = sources.load(ws["ws"], ws["man"]["baseline_source_set_id"])
+    assert rs["live_release"]["release_id"] == cur["release_id"] and rs["quarters"][-1] == "2026 Q1"
+    assert rs["quarters"] == cur["quarters"] and rs["methodology"]["window"] == "the 5 quarters of the live release"
+    assert ws["man"]["periods"] == cur["periods"] + ["2026-06"]                     # appended, history kept, in order
+
+
+def test_june_release_starts_a_refresh_and_inherits_its_source(june_root, tmp_path, monkeypatch):
+    from data_manager.c1_refresh import cli, sources
+    monkeypatch.setenv("LCT_C1_DATA_ROOT", june_root)
+    cur = sources.current_release()
+    assert cur["release_id"] == states.JUNE_RELEASE_ID and cur["kind"] == "C1_TO_C1" and cur["periods"][-1] == "2026-06"
+    assert [r["release_id"] for r in cur["chain"]] == [states.OCTOBER_RELEASE_ID, states.JUNE_RELEASE_ID]
+    w = C.Workspace(root=str(tmp_path / "wsJ")).ensure()
+    rs = sources.from_release_source(w)                                       # the June release's own sealed source
+    assert rs["source"]["sha256"] == Q2_SHA and rs["live_release"]["release_id"] == states.JUNE_RELEASE_ID
+    assert rs["quarters"] == C.quarters_through("2026 Q2") and rs["reporting_quarter"] == "2026 Q2" and len(rs["periods"]) == 6
+    assert [v["release_id"] for v in rs["historical_vintages"]] == [states.OCTOBER_RELEASE_ID, states.JUNE_RELEASE_ID]
+    assert rs["historical_vintages"][0]["source_veh0135_sha256_prefix"] == "ba54465c0ebfb7bb"  # option B stays traceable
+    assert rs["historical_vintages"][1]["source_veh0135_sha256_prefix"] == Q2_SHA[:16]
+    with pytest.raises(ValueError, match="not the source the live release"):
+        sources.from_release_source(w, os.path.join(june_root, "ev", "df_VEH0135.csv"))       # never the older vintage
+    base = cli.baseline(w)                                                    # byte-for-byte reproduction of June
+    assert base["passed"] and base["release_id"] == states.JUNE_RELEASE_ID and all(base["integration_bytes_identical"].values())
+    assert base["totals"]["2026-06"]["UKPN"] == 953624 and base["totals"]["2026-03"]["UKPN"] == 898042
+    assert cli.release_set_id(w) == rs["source_set_id"]
+    # the 2026 Q2 source adds no quarter to the June release: refused before anything is generated
+    reg = cli.register(w, Q2)
+    with pytest.raises(ValueError, match="does not extend the current release"):
+        sources.from_registered_version(w, reg["label"])
+
+
+def test_a_future_release_id_is_discovered(states_dir, october_root, monkeypatch):
+    from data_manager.c1_refresh import sources
+    rid = "c1-20270115-ukpn-ev-2026q2-reissue"
+    root = os.path.join(states_dir, "future")
+    states.build_june_env(root, root + "-w", template=october_root, release_id=rid)
+    monkeypatch.setenv("LCT_C1_DATA_ROOT", root)
+    cur = sources.current_release()
+    assert cur["release_id"] == rid and [r["release_id"] for r in cur["chain"]][-1] == rid
+
+
+def _june_copy(states_dir, october_root, name):
+    root = os.path.join(states_dir, name)
+    states.build_june_env(root, root + "-w", template=october_root)
+    return root
+
+
+def _mutate(root, case):
+    import c1_quarterly_release as cq
+    import release_config as rcfg
+    integ = os.path.join(root, C.LIVE_INTEGRATION_REL)
+    rdir = os.path.join(root, *rcfg.STATE_REL.split("/"), "releases", states.JUNE_RELEASE_ID)
+    if case == "tampered release manifest":
+        p = os.path.join(rdir, "release_manifest.json")
+        m = json.load(open(p))
+        m["periods"] = m["periods"][:-1]
+        os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+        json.dump(m, open(p, "w"))
+    elif case == "live EV actuals differ from the release":
+        p = os.path.join(integ, "ev_actuals_dno.csv")
+        open(p, "ab").write(b"\r\n")
+    elif case == "wrong metadata latest_actual_period":
+        p = os.path.join(integ, "metadata.json")
+        open(p, "wb").write(open(p, "rb").read().replace(b'"2026-06"', b'"2026-03"'))
+    elif case == "archived LSOA output altered":
+        p = os.path.join(root, *C.QUARTERLY_ARCHIVE_REL.split("/"), states.JUNE_CANDIDATE_ID, "candidate", "c1_lsoa_latest_vintage.csv")
+        os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+        open(p, "ab").write(b"x")
+    elif case == "archived source missing":
+        d = os.path.join(root, *C.QUARTERLY_ARCHIVE_REL.split("/"), states.JUNE_CANDIDATE_ID, "source")
+        for n in os.listdir(d):
+            os.chmod(os.path.join(d, n), stat.S_IREAD | stat.S_IWRITE)
+            os.remove(os.path.join(d, n))
+    elif case == "incomplete release in the chain":
+        d = os.path.join(root, *rcfg.STATE_REL.split("/"), "releases", "c1-20270101-interrupted")
+        os.makedirs(d)
+        open(os.path.join(d, "release_manifest.json"), "w").write("{not json")
+    elif case == "packaged candidate manifest altered":
+        p = os.path.join(rdir, "package", "candidate_manifest.json")
+        os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+        open(p, "ab").write(b" ")
+
+
+@pytest.mark.parametrize("case", ["tampered release manifest", "live EV actuals differ from the release", "wrong metadata latest_actual_period",
+                                  "archived LSOA output altered", "archived source missing", "incomplete release in the chain",
+                                  "packaged candidate manifest altered"])
+def test_invalid_release_state_fails_closed(states_dir, october_root, case, tmp_path, monkeypatch):
+    from data_manager.c1_refresh import cli, sources
+    root = _june_copy(states_dir, october_root, f"bad-{uuid.uuid4().hex[:5]}")
+    try:
+        _mutate(root, case)
+        monkeypatch.setenv("LCT_C1_DATA_ROOT", root)
+        with pytest.raises(ValueError):
+            sources.current_release()
+        w = C.Workspace(root=str(tmp_path / "wsX")).ensure()
+        with pytest.raises((ValueError, SystemExit)):
+            cli.baseline(w)                                 # no source set, no reproduction, no older release instead
+        assert not os.listdir(w.path("source_sets")) and not os.listdir(w.path("baseline"))
+    finally:
+        states.remove_env(root)
+        states.remove_env(root + "-w")
+
+
+def test_disposable_chain_holds_the_complete_release_chain(states_dir, october_root, june_root):
+    """copy_release_chain reproduces the release in force with every record; a mismatching destination is refused."""
+    from data_manager.c1_refresh import release_readiness as rr, sources
+    import release_config as rcfg
+    dest = os.path.join(states_dir, "chain")
+    states.build_method_a_env(dest, october_root)
+    for n in C.INTEGRATION_NAMES + ("metadata.json",):           # the June live files
+        shutil.copyfile(os.path.join(june_root, C.LIVE_INTEGRATION_REL, n), os.path.join(dest, C.LIVE_INTEGRATION_REL, n))
+    cur = rr.copy_release_chain(june_root, dest)
+    got = sources.current_release(dest)
+    assert got["release_id"] == cur["release_id"] == states.JUNE_RELEASE_ID and got["manifest_sha256"] == cur["manifest_sha256"]
+    assert sorted(os.listdir(os.path.join(dest, *rcfg.STATE_REL.split("/"), "releases"))) == [states.OCTOBER_RELEASE_ID, states.JUNE_RELEASE_ID]
+    assert os.path.exists(os.path.join(dest, *rcfg.STATE_REL.split("/"), "pins", "pin_log.json"))
+    bad = os.path.join(states_dir, "chain-bad")
+    states.build_method_a_env(bad, october_root)                  # Method A live files: the June chain cannot be current
+    with pytest.raises((RuntimeError, ValueError)):
+        rr.copy_release_chain(june_root, bad)
+
+
+def test_live_chain_env_resolves_the_live_release(tmp_path):
+    """Operational integration test: needs this machine's release records (git-ignored release/state)."""
+    import release_config as rcfg
+    from data_manager.c1_refresh import release_readiness as rr, sources
+    if not os.path.isdir(os.path.join(REPO, *rcfg.STATE_REL.split("/"), "releases")):
+        pytest.skip("operational prerequisite: local release records (experiments/ev_redistribution_c1/release/state) not present")
+    live = sources.current_release(REPO, verify_inputs=False)
+    dest = os.path.join(C.short_tmp(), f"c1rc-{uuid.uuid4().hex[:6]}")
+    try:
+        rr.build_chain_env(dest)
+        got = sources.current_release(dest, verify_inputs=False)
+        assert (got["release_id"], got["manifest_sha256"]) == (live["release_id"], live["manifest_sha256"])
+        assert [r["release_id"] for r in got["chain"]] == [r["release_id"] for r in live["chain"]]
+    finally:
+        states.remove_env(dest)

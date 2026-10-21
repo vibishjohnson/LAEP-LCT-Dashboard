@@ -22,10 +22,13 @@ EXP = Path(__file__).resolve().parents[1]
 RELEASE_DIR = EXP / 'release'
 sys.path.insert(0, str(RELEASE_DIR))
 import c1_release as rel  # noqa: E402
+import c1_quarterly_release as cq  # noqa: E402
 import disposable_env as denv  # noqa: E402
 import release_config as cfg  # noqa: E402
 
 REPO = cfg.REPO
+sys.path.insert(0, str(REPO))
+from tests import release_state_fixtures as states  # noqa: E402
 TOOL = RELEASE_DIR / 'c1_release.py'
 BASE = Path(tempfile.gettempdir())            # short base: keeps planned paths under the Windows 260-character limit
 INTEG = cfg.INTEGRATION_REL
@@ -67,11 +70,15 @@ def production_guard():
 @pytest.fixture(scope='session')
 def template():
     dest = BASE / f'c1rT-{uuid.uuid4().hex[:6]}'
-    denv.build(dest)
+    states.build_method_a_env(dest)          # pre-release state: Method A targets, pinned dashboard and metadata
     yield dest
     targets = {f'{INTEG}/{n}': n for n in TARGETS}
-    for relpath, h in {r: denv.rel.sha256_file(dest.joinpath(*r.split('/'))) for r in denv.env_files()}.items():
-        expected = cfg.METHOD_A_TARGET_SHA256[targets[relpath]] if relpath in targets else digest(REPO.joinpath(*relpath.split('/')))
+    pinned = {'dashboard.html': cfg.PINNED_SHA256['dashboard.html'], f'{INTEG}/metadata.json': cfg.PINNED_SHA256[f'{INTEG}/metadata.json']}
+    pre_release = [r for r in denv.env_files() if not r.rsplit('/', 1)[-1].startswith('smmt_nowcast')]
+    assert not list(dest.joinpath(*INTEG.split('/')).glob('smmt_nowcast*'))       # no SMMT publication before the release
+    for relpath, h in {r: denv.rel.sha256_file(dest.joinpath(*r.split('/'))) for r in pre_release}.items():
+        expected = cfg.METHOD_A_TARGET_SHA256[targets[relpath]] if relpath in targets else \
+            pinned.get(relpath) or digest(REPO.joinpath(*relpath.split('/')))
         assert h == expected, f'template copy drifted: {relpath}'   # targets: pre-release Method A baseline
     _rmtree(dest)
 
@@ -79,7 +86,7 @@ def template():
 @pytest.fixture
 def env(template):
     dest = BASE / f'c1r-{uuid.uuid4().hex[:6]}'
-    denv.build(dest, template)
+    states.build_method_a_env(dest, template)
     yield dest
     _rmtree(dest)
 
@@ -214,16 +221,30 @@ def test_live_repository_cli_refused_and_status_is_read_only():
     r = run_cli(['promote', '--root', str(REPO), '--release-id', 'c1-20261012-live', '--confirm', 'PROMOTE c1-20261012-live x'])
     assert r.returncode == rel.LiveReleaseBlocked.exit_code and 'LIVE_RELEASE_BLOCKED' in r.stdout
     st = rel.verify_c1(str(REPO))                       # the Method A reversion detector, run read-only on production
-    assert st['ok'] and st['targets']['overall'] == 'C1', st['problems']          # production is the released C1
+    assert st['targets']['overall'] != 'METHOD_A', st['problems']                  # production is never Method A again
     assert st['targets']['signals']['ev_actuals_dno.csv']['first_period'] == '2025-03'
+    if _october_is_current():                           # the five-quarter release: verify-c1 recognises it exactly
+        assert st['ok'] and st['targets']['overall'] == 'C1', st['problems']
     assert state_snapshot() == _STATE_BEFORE
+
+
+def _october_is_current():
+    """True when the October release is the C1 release in force (verify-c1 recognises only that release; later
+    quarterly releases are verified with c1_quarterly_release.verify_current, see QUARTERLY_RELEASE.md)."""
+    return target_hashes(REPO) == cfg.SHADOW_SHA256
 
 
 def test_live_repository_preflight_passes_read_only():
     before = {str(p): digest(p) for p in PRODUCTION_FILES}
-    pf = rel.preflight(str(REPO), require='C1')        # post-release: live targets must be the released C1 bytes
-    assert pf['live'] and pf['ok'], [c for c in pf['checks'] if not c['pass']]
-    assert pf['target_state']['overall'] == 'C1'
+    pf = rel.preflight(str(REPO), require='C1')        # read-only on the live repository
+    assert pf['live']
+    if _october_is_current():                          # live targets are the released October C1 bytes
+        assert pf['ok'], [c for c in pf['checks'] if not c['pass']]
+        assert pf['target_state']['overall'] == 'C1'
+    else:                                              # a later C1 -> C1 release is in force: this tool must not act on it
+        assert not pf['ok'] and pf['target_state']['overall'] != 'METHOD_A'
+        if REPO_STATE.joinpath('releases').is_dir():
+            assert cq.verify_current(str(REPO))['ok']
     key_files = {'dashboard.html', f'{INTEG}/monthly_forecast_dno.csv', f'{INTEG}/monthly_forecast_la.csv', f'{INTEG}/metadata.json',
                  f'{INTEG}/hp_actuals_dno.csv', f'{INTEG}/hp_monthly_forecast_la.csv', 'lookups/LSOA to DNO.csv', 'ev/df_VEH0135.csv'}
     assert key_files <= set(pf['protected'])                       # count varies with untracked local state
@@ -339,7 +360,7 @@ def test_long_root_fails_closed_on_windows(template):
     if os.name != 'nt':
         pytest.skip('MAX_PATH limit applies to Windows only')
     dest = BASE / ('c1r-long-' + 'x' * 100)
-    denv.build(dest, template)
+    states.build_method_a_env(dest, template, verify=False)      # the root is deliberately over the path limit
     try:
         pf = rel.preflight(str(dest))
         assert not next(c for c in pf['checks'] if c['check'] == 'path_lengths')['pass'] and not pf['ok']
@@ -815,10 +836,16 @@ def test_live_production_is_the_sealed_c1_release():
         pytest.skip('release state of the production release is not present on this machine')
     m = rel.load_manifest(rel.canonical_root(str(REPO))[0], RELEASE_ID)   # verifies the manifest seal
     assert m['status'] == 'COMPLETE' and m['methodology_id'] == 'C1_DYNAMIC_PRIVATE_EV' and m['lpn_min_share'] == 0.2
-    for n in TARGETS:
-        assert digest(REPO / INTEG / n) == m['targets'][n]['new_sha256'] == cfg.SHADOW_SHA256[n]
+    for n in TARGETS:                                   # the October record stays intact: Method A -> C1 shadow bytes
+        assert m['targets'][n]['new_sha256'] == cfg.SHADOW_SHA256[n]
         assert m['targets'][n]['old_sha256'] == cfg.METHOD_A_TARGET_SHA256[n]
     assert not [r for r in rel.list_releases(rel.canonical_root(str(REPO))[0]) if r['status'] in rel.INCOMPLETE]
+    vc = cq.verify_current(str(REPO))                   # live production = the sealed release in force (October or later)
+    assert vc['ok'], vc['problems']
+    current = cq.load_release(str(REPO), vc['current_release']['release_id'])
+    assert current['status'] == 'COMPLETE'
+    for n in TARGETS:
+        assert digest(REPO / INTEG / n) == current['targets'][n]['new_sha256']
 
 
 def test_release_backup_and_git_history_preserve_method_a():
@@ -835,7 +862,9 @@ def test_c1_to_c1_update_is_refused_by_the_current_tool(template, tmp_path):
     """Future quarterly C1 -> C1 updates are not supported by this tool version: the old-state pins are Method A.
     A C1 baseline must fail preflight and the promotion must write nothing (fail closed until re-pinned)."""
     dest = BASE / f'c1rL-{uuid.uuid4().hex[:6]}'
-    denv.build(dest, template, baseline='live')
+    states.build_method_a_env(dest, template)
+    for n in TARGETS:                                   # an October C1 baseline (the shadow bytes), whatever release is live
+        tpath(dest, n).write_bytes((EXP / 'shadow_integration' / n).read_bytes())
     try:
         assert target_hashes(dest) == cfg.SHADOW_SHA256
         before = tree(dest)

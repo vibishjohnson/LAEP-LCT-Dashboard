@@ -23,9 +23,6 @@ from dataclasses import replace
 from . import config as C
 from . import engine, sources
 
-RELEASE_SOURCE = os.path.join(C.PROJECT_ROOT, "ev", "df_VEH0135.csv")      # read-only: the bytes the live release used
-
-
 def status(ws, job, **fields):
     if not job:
         return
@@ -63,15 +60,19 @@ def register(ws, path):
 
 
 def baseline(ws):
+    """Source set of the C1 release in force (its own sealed source bytes) and its byte-for-byte reproduction."""
     ws.ensure()
-    sm = sources.from_release_source(ws, RELEASE_SOURCE)
+    sm = sources.from_release_source(ws)
     return engine.reproduce_baseline(ws, sm["source_set_id"])
 
 
 def release_set_id(ws):
-    sets = [s for s in sources.list_sets(ws) if s["kind"] == "RELEASE_SOURCE" and s["live_release"]["release_id"] == C.LIVE_RELEASE_ID]
+    """The baseline source set of the release in force (never one made for an earlier release)."""
+    cur = sources.current_release(verify_inputs=False)
+    sets = [s for s in sources.list_sets(ws) if s["kind"] == "RELEASE_SOURCE" and s["live_release"]["release_id"] == cur["release_id"]
+            and s["live_release"]["manifest_sha256"] == cur["manifest_sha256"]]
     if not sets:
-        raise SystemExit("run the baseline reproduction first")
+        raise SystemExit(f"run the baseline reproduction first (current release {cur['release_id']})")
     return sets[0]["source_set_id"]
 
 

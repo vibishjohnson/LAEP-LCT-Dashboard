@@ -14,7 +14,10 @@ for p in (C1_DIR, RELEASE_DIR):
 
 # Approved design decisions (user, Phase 13A). Not configurable.
 FIRST_QUARTER = "2025 Q1"            # C1 history starts March 2025 and accumulates: never a rolling window
-LIVE_RELEASE_ID = "c1-20261014-ukpn-ev"
+# The release a refresh starts from is never configured: it is the single verified COMPLETE C1 release in force
+# (sources.current_release), resolved from the sealed release records each time.
+METHOD_A_TO_C1_SOURCE_REL = "ev/df_VEH0135.csv"           # VEH0135 the original Method A -> C1 release was built from
+QUARTERLY_ARCHIVE_REL = "experiments/ev_redistribution_c1/quarterly_archive"
 SOURCE_SET_SCHEMA = "c1-source-set/1"
 CANDIDATE_SCHEMA = "c1-candidate/1"
 INTEGRATION_NAMES = ("ev_actuals_dno.csv", "ev_actuals_la.csv", "ev_actuals_laep.csv")
@@ -32,6 +35,22 @@ def quarter_period(label):
     """'2026 Q2' -> '2026-06' (the integration period key)."""
     m = QUARTER_RE.match(label)
     return f"{m.group(1)}-{int(m.group(2)) * 3:02d}"
+
+
+def period_quarter(period):
+    """'2026-06' -> '2026 Q2' (inverse of quarter_period; quarter-end months only)."""
+    y, mth = period.split("-")
+    if int(mth) not in (3, 6, 9, 12):
+        raise ValueError(f"{period} is not a quarter-end period")
+    return f"{y} Q{int(mth) // 3}"
+
+
+def data_root():
+    """The repository state a refresh reads (current release records, published files, archive, release source).
+
+    This repository unless LCT_C1_DATA_ROOT names another root (tests use disposable release states). Refresh commands
+    only ever write inside the C1 workspace, never under this root. Method code identity always comes from PROJECT_ROOT."""
+    return os.path.abspath(os.environ.get("LCT_C1_DATA_ROOT") or PROJECT_ROOT)
 
 
 def quarters_through(latest_label, first=FIRST_QUARTER):

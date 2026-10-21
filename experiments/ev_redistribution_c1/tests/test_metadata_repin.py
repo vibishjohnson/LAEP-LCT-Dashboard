@@ -25,7 +25,9 @@ import repin_metadata as rp  # noqa: E402
 from dashboard_integration import publish_guard as guard  # noqa: E402
 
 sys.path.insert(0, str(EXP))
+sys.path.insert(0, str(REPO))
 from local_paths import runner_dir  # noqa: E402
+from tests import release_state_fixtures as states  # noqa: E402
 RUNNER_OUTPUTS = (runner_dir() or Path('__runner_not_configured__')) / 'outputs'
 BASE = Path(tempfile.gettempdir())
 META = f'{cfg.INTEGRATION_REL}/metadata.json'
@@ -38,7 +40,7 @@ def _rmtree(p):
 @pytest.fixture(scope='module')
 def template():
     d = BASE / f'c1rMT-{uuid.uuid4().hex[:6]}'
-    denv.build(d)
+    states.build_method_a_env(d)          # pre-October state: pinned dashboard and metadata, whatever is live
     yield d
     _rmtree(d)
 
@@ -46,7 +48,7 @@ def template():
 @pytest.fixture
 def env(template):
     d = BASE / f'c1rM-{uuid.uuid4().hex[:6]}'
-    denv.build(d, template)
+    states.build_method_a_env(d, template)
     yield d
     _rmtree(d)
 
@@ -181,9 +183,12 @@ def test_pin_log_cannot_repin_other_paths(env):
 
 
 def test_live_repository_repin_is_refused_and_writes_nothing():
-    state = REPO.joinpath(*cfg.STATE_REL.split('/'))           # holds the production release record since release
+    state = REPO.joinpath(*cfg.STATE_REL.split('/'))           # production release records and pin log, if any
     snapshot = lambda: {str(p): rel.sha256_file(p) for p in state.rglob('*') if p.is_file()} if state.exists() else {}
+    pin_log = REPO.joinpath(*rel.PIN_LOG_REL.split('/'))
+    pin_log_before = rel.sha256_file(pin_log) if pin_log.exists() else None
     before = snapshot()
     with pytest.raises(rel.LiveReleaseBlocked):
         rp.repin(str(REPO), 'REPIN anything')
-    assert not (REPO / rel.PIN_LOG_REL).exists() and snapshot() == before
+    # no new entry: the pin log (present after a release) and every other state file are byte-identical
+    assert snapshot() == before and (rel.sha256_file(pin_log) if pin_log.exists() else None) == pin_log_before

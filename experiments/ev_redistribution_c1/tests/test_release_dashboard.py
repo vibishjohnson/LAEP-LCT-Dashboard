@@ -4,8 +4,10 @@ The harness runs the environment's copy of dashboard.html with the environment a
 fetch (EV actuals, forecasts, HP, comparison files) is served from the promoted disposable files, not from the repository.
 Expected results: identical to the Phase 4 shadow-redirect run (independently validated by test_dashboard_regression.py),
 with independent spot checks here; after rollback, identical to the original Method A production run.
-"prod" is the original pre-release Method A production (immutable historical bytes, redirected); "live" is the
-current production (C1 since release c1-20261014-ukpn-ev), which the disposable promotion must reproduce exactly.
+"prod" is the original pre-release Method A production (immutable historical bytes, redirected) and "shadow" the C1
+shadow files (redirected), both run in the pre-release Method A state built by tests/release_state_fixtures.py (pinned
+dashboard.html and metadata.json, no later release or SMMT publication). "live" is the current production: while the
+October release is in force the disposable promotion must reproduce it exactly.
 """
 import json
 import os
@@ -27,6 +29,8 @@ import disposable_env as denv  # noqa: E402
 import release_config as cfg  # noqa: E402
 
 REPO = cfg.REPO
+sys.path.insert(0, str(REPO))
+from tests import release_state_fixtures as states  # noqa: E402
 HARNESS = EXP / 'dashboard_regression' / 'dashboard_harness.js'
 SHADOW = EXP / 'shadow_integration'
 MODES = ('ev', 'ev_local', 'nonev', 'path')
@@ -69,8 +73,8 @@ def runs(tmp_path_factory):
     tmp = tmp_path_factory.mktemp('dash')
     base = Path(tempfile.gettempdir())
     template, env = base / f'c1rDT-{uuid.uuid4().hex[:6]}', base / f'c1rD-{uuid.uuid4().hex[:6]}'
-    denv.build(template)
-    denv.build(env, template)
+    states.build_method_a_env(template)        # pre-release state, independent of the release in force
+    states.build_method_a_env(env, template)
     try:
         out = {'env': env}
         method_a = tmp / 'method_a_production'
@@ -78,8 +82,8 @@ def runs(tmp_path_factory):
             d.mkdir()
         for n in cfg.TARGET_NAMES:
             (method_a / n).write_bytes(denv.method_a_target_bytes(n))
-        out.update({('prod', m): harness(m, REPO, {n: method_a / n for n in cfg.TARGET_NAMES}, tmp / 'a') for m in MODES})
-        out.update({('shadow', m): harness(m, REPO, {n: SHADOW / n for n in cfg.TARGET_NAMES}, tmp / 's') for m in MODES})
+        out.update({('prod', m): harness(m, template, {n: method_a / n for n in cfg.TARGET_NAMES}, tmp / 'a') for m in MODES})
+        out.update({('shadow', m): harness(m, template, {n: SHADOW / n for n in cfg.TARGET_NAMES}, tmp / 's') for m in MODES})
         out.update({('live', m): harness(m, REPO) for m in MODES})
         pf = rel.preflight(env)
         out['promotion'] = rel.promote(env, 'c1-20261012-dash', rel.confirm_token('PROMOTE', 'c1-20261012-dash', pf['digest']))
@@ -171,6 +175,10 @@ def test_promoted_ev_series_independent_checks(runs):
 
 @pytest.mark.parametrize('mode', MODES)
 def test_disposable_promotion_reproduces_the_live_production_dashboard(runs, mode):
+    if {n: rel.sha256_file(REPO / cfg.INTEGRATION_REL / n) for n in cfg.TARGET_NAMES} != cfg.SHADOW_SHA256:
+        pytest.skip('a later C1 release is in force on the live repository, so live is not the October production; '
+                    'October-state equivalence: test_promoted_dashboard_equals_validated_shadow_run; live state: '
+                    'test_dashboard_regression.py::test_live_kpis_are_the_published_actuals')
     p, live = labels(runs[('promoted', mode)]), labels(runs[('live', mode)])
     assert list(p) == list(live) and p
     for label in p:

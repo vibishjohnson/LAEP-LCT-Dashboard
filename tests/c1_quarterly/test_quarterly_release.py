@@ -1,9 +1,11 @@
 """
 C1 -> C1 quarterly release tool: promotion, rollback, recovery and fault injection in disposable environments.
 
-Every environment is a copy of the live state (current C1 files + the sealed October release record) outside the
-repository. The approved option B package is read from the C1 workspace and copied before any tampering. A module
-guard proves the real production files, release state and candidate package are unchanged.
+Every environment is the October C1 starting state built by tests/release_state_fixtures.py: Method A -> C1 promoted by
+c1_release.py into a synthetic, sealed OCTOBER_RELEASE_ID record, independent of the live repository's release and of
+any local release records. The sealed June option B package (committed archive, or the local C1 workspace copy) is
+re-bound to that synthetic October manifest (only previous_manifest_sha256 and the package seal change) and copied before
+any tampering. A module guard proves the real production files, release state, pin log and candidate package are unchanged.
 """
 
 import hashlib
@@ -26,55 +28,70 @@ from data_manager.c1_refresh import config as C, release_readiness as rr  # noqa
 import c1_quarterly_release as cq  # noqa: E402
 import c1_release as rel  # noqa: E402
 import release_config as cfg  # noqa: E402
+from tests import release_state_fixtures as states  # noqa: E402
 
 CID = 'C1C-2026Q2-ce41d178-20261015T130154'
+OCT = states.OCTOBER_RELEASE_ID          # the October starting release of every fixture environment
 WS = C.Workspace()
-# The approved package: the local candidate workspace if present, else the committed archive copy (clean checkout).
-PKG = Path(WS.path('release_packages', f'{CID}-B'))
-if not (PKG / 'package_manifest.json').exists():
-    PKG = REPO / 'experiments' / 'ev_redistribution_c1' / 'quarterly_archive' / CID / 'package'
+# The sealed approved package: the local candidate workspace if present, else the committed archive copy (clean checkout).
+SEALED_PKG = Path(WS.path('release_packages', f'{CID}-B'))
+if not (SEALED_PKG / 'package_manifest.json').exists():
+    SEALED_PKG = REPO / 'experiments' / 'ev_redistribution_c1' / 'quarterly_archive' / CID / 'package'
+PKG = None                               # SEALED_PKG re-bound to the fixture's October release (set by `template`)
 INTEG = REPO / cfg.INTEGRATION_REL
 STATE = REPO / cfg.STATE_REL
 BASE = Path(C.short_tmp())
 sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
-pytestmark = pytest.mark.skipif(not (PKG / 'package_manifest.json').exists(), reason='approved option B package not prepared on this machine')
+pytestmark = pytest.mark.skipif(not (SEALED_PKG / 'package_manifest.json').exists(), reason='approved option B package not prepared on this machine')
 
 
 def tree_hashes(top):
-    return {str(p.relative_to(top)): sha(p) for p in Path(top).rglob('*') if p.is_file()}
+    return {str(p.relative_to(top)): sha(p) for p in Path(top).rglob('*') if p.is_file()} if Path(top).exists() else {}
 
 
 @pytest.fixture(scope='module', autouse=True)
 def production_untouched():
     watch = [*(INTEG / n for n in cq.ALL_TARGETS), INTEG / 'monthly_forecast_dno.csv', REPO / 'dashboard.html']
     before = {str(p): sha(p) for p in watch}
-    state_before, pkg_before = tree_hashes(STATE / 'releases'), tree_hashes(PKG)
+    state_before, pins_before, pkg_before = tree_hashes(STATE / 'releases'), tree_hashes(STATE / 'pins'), tree_hashes(SEALED_PKG)
     yield
     assert {str(p): sha(p) for p in watch} == before
-    assert tree_hashes(STATE / 'releases') == state_before and tree_hashes(PKG) == pkg_before
-    assert not (STATE / 'pins').exists()
+    assert tree_hashes(STATE / 'releases') == state_before and tree_hashes(SEALED_PKG) == pkg_before
+    assert tree_hashes(STATE / 'pins') == pins_before          # the live pin log (present after a release) is untouched
 
 
 @pytest.fixture(scope='module')
 def template():
+    global PKG
     t = BASE / f'c1qT-{uuid.uuid4().hex[:6]}'
-    rr.build_chain_env(t)
-    yield t
-    rr.remove_env(t)
+    p = BASE / f'c1qP-{uuid.uuid4().hex[:6]}'
+    try:
+        states.build_october_env(t)
+        PKG, _ = states.rebound_june_package(t, p)
+        yield t
+    finally:
+        states.remove_env(t)
+        states.remove_env(p)
 
 
 @pytest.fixture
 def env(template):
     e = BASE / f'c1qE-{uuid.uuid4().hex[:6]}'
-    rr.build_chain_env(e, template)
+    states.build_october_env(e, template)
     yield e
     rr.remove_env(e)
 
 
 @pytest.fixture(scope='module')
-def pm():
+def pm(template):
     return cq.load_package(PKG)
+
+
+@pytest.fixture(scope='module')
+def sealed_pm():
+    """The sealed package exactly as committed (bound to the production October release record)."""
+    return cq.load_package(SEALED_PKG)
 
 
 @pytest.fixture
@@ -123,7 +140,7 @@ def reseal(d, mutate):
 # ------------------------------------------------------------------ the approved path
 def test_promote_rollback_exact_and_chain(env, pm, auth_dir):
     oct_hashes = targets(env)
-    assert cq.status(env)['current_release']['release_id'] == C.LIVE_RELEASE_ID
+    assert cq.status(env)['current_release']['release_id'] == OCT
     rid = 'c1-20261015-q2-test'
     m = promote(env, PKG, auth(auth_dir, pm, rid), rid)
     assert m['status'] == 'COMPLETE' and m['option'] == 'B' and m['periods'][0] == '2025-03' and len(m['periods']) == 6
@@ -153,14 +170,14 @@ def test_promote_rollback_exact_and_chain(env, pm, auth_dir):
     # the October tool can no longer act on top of the new release
     assert not rel.preflight(env, require='C1')['ok']
     with pytest.raises(rel.ReleaseError):
-        o = rel.load_manifest(env, C.LIVE_RELEASE_ID)
-        rel.rollback(env, C.LIVE_RELEASE_ID, rel.confirm_token('ROLLBACK', C.LIVE_RELEASE_ID, o['manifest_sha256']))
+        o = rel.load_manifest(env, OCT)
+        rel.rollback(env, OCT, rel.confirm_token('ROLLBACK', OCT, o['manifest_sha256']))
     assert targets(env) == new
     # rollback restores October exactly
     mm = cq.load_release(env, rid)
     rb = cq.rollback(env, rid, rel.confirm_token('ROLLBACK', rid, mm['manifest_sha256']))
-    assert rb['status'] == 'ROLLED_BACK' and targets(env) == oct_hashes and rb['rollback']['restored_release'] == C.LIVE_RELEASE_ID
-    assert cq.verify_current(env)['current_release']['release_id'] == C.LIVE_RELEASE_ID
+    assert rb['status'] == 'ROLLED_BACK' and targets(env) == oct_hashes and rb['rollback']['restored_release'] == OCT
+    assert cq.verify_current(env)['current_release']['release_id'] == OCT
     assert [e['reason'][:8] for e in rel.read_pin_log(env)] == ['release ', 'rollback']
     allowed, latest = guard.allowed_hashes(env)
     assert allowed == {n: oct_hashes[n] for n in cfg.TARGET_NAMES}
@@ -180,10 +197,10 @@ def _refused_no_writes(e, pkg, a, rid, expect):
     assert not (Path(e) / cfg.STATE_REL / 'releases' / rid).exists() and not (Path(e) / cfg.STATE_REL / 'backups' / rid).exists()
 
 
-def test_wrong_starting_release_method_a(pm, auth_dir):
+def test_wrong_starting_release_method_a(template, pm, auth_dir):
     e = BASE / f'c1qM-{uuid.uuid4().hex[:6]}'
     try:
-        rr.build_chain_env(e)
+        states.build_october_env(e, template)
         sys.path.insert(0, str(REPO / 'experiments' / 'ev_redistribution_c1' / 'release'))
         import disposable_env as denv
         for n in cfg.TARGET_NAMES:
@@ -191,6 +208,13 @@ def test_wrong_starting_release_method_a(pm, auth_dir):
         _refused_no_writes(e, PKG, auth(auth_dir, pm, 'c1-20261015-wrong'), 'c1-20261015-wrong', {'release_chain'})
     finally:
         rr.remove_env(e)
+
+
+def test_package_bound_to_another_october_record_is_refused(env, sealed_pm, auth_dir):
+    """The committed package names the production October manifest; any other October record (here the fixture's own)
+    fails the starting-state binding with zero writes. (The fixtures re-bind a copy; the check itself is unchanged.)"""
+    assert sealed_pm['previous_manifest_sha256'] != rel.load_manifest(env, OCT)['manifest_sha256']
+    _refused_no_writes(env, SEALED_PKG, auth(auth_dir, sealed_pm, 'c1-20261015-unbound'), 'c1-20261015-unbound', {'starting_state'})
 
 
 def test_stale_start_and_unchanged_targets(env, pm, auth_dir):
@@ -246,13 +270,13 @@ def test_tampered_payload_missing_file_and_forged_packages(env, pm, auth_dir, tm
         _refused_no_writes(env, d, auth(auth_dir, pm, rid), rid, {'package'})
 
 
-def test_changed_forecast_or_metadata_blocks_release(env, pm, auth_dir):
+def test_changed_forecast_or_metadata_blocks_release(template, env, pm, auth_dir):
     f = env / cfg.INTEGRATION_REL / 'monthly_forecast_dno.csv'
     f.write_bytes(f.read_bytes() + b'\r\n')
     _refused_no_writes(env, PKG, auth(auth_dir, pm, 'c1-20261015-fc'), 'c1-20261015-fc', {'pinned_files'})
     e2 = BASE / f'c1qX-{uuid.uuid4().hex[:6]}'
     try:
-        rr.build_chain_env(e2)
+        states.build_october_env(e2, template)
         mp = e2 / cfg.INTEGRATION_REL / 'metadata.json'
         mp.write_bytes(mp.read_bytes().replace(b'"qa_pass": true', b'"qa_pass": false'))
         _refused_no_writes(e2, PKG, auth(auth_dir, pm, 'c1-20261015-md'), 'c1-20261015-md', {'pinned_files'})
@@ -347,7 +371,7 @@ def test_failures_auto_restore_previous_release(env, pm, auth_dir, monkeypatch, 
         cq.promote(env, str(PKG), a, rid, rel.confirm_token('PROMOTE', rid, pf['digest']))
     m = cq.load_release(env, rid)
     assert m['status'] == status and targets(env) == before
-    assert cq.verify_current(env)['current_release']['release_id'] == C.LIVE_RELEASE_ID
+    assert cq.verify_current(env)['current_release']['release_id'] == OCT
     assert not [p for p in (env / cfg.INTEGRATION_REL).iterdir() if p.name.startswith('.c1')]
     assert rel.effective_pins(env)[f'{cfg.INTEGRATION_REL}/metadata.json'] == before['metadata.json']
 
@@ -396,7 +420,7 @@ def test_interrupted_promotion_is_recovered(env, pm, auth_dir):
     assert 'error' in cq.status(env)['current_release'] and not cq.preflight(env, str(PKG), a, rid + 'x')['ok']
     r = cq.recover(env, rid, rel.confirm_token('RECOVER', rid))
     assert r['status'] == 'RECOVERED_TO_ORIGINAL' and targets(env) == before
-    assert cq.verify_current(env)['current_release']['release_id'] == C.LIVE_RELEASE_ID
+    assert cq.verify_current(env)['current_release']['release_id'] == OCT
 
 
 def test_interrupted_rollback_is_recovered_to_previous_release(env, pm, auth_dir):
@@ -428,7 +452,7 @@ def test_rollback_refusals(env, pm, auth_dir):
     m = cq.load_release(env, rid)
     tok = rel.confirm_token('ROLLBACK', rid, m['manifest_sha256'])
     with pytest.raises(rel.RollbackRefused, match='Method A'):                       # rollback to the Method A archive
-        cq.rollback(env, C.LIVE_RELEASE_ID, 'x')
+        cq.rollback(env, OCT, 'x')
     with pytest.raises(rel.ConfirmationMismatch):
         cq.rollback(env, rid, 'ROLLBACK wrong')
     b = env / cfg.STATE_REL / 'backups' / rid / 'ev_actuals_dno.csv'                 # corrupted backup
@@ -487,14 +511,17 @@ def test_live_repository_is_blocked(pm, auth_dir):
     assert 'release_operator' in detail and 'target_allowlist' in detail and 'outstanding governance' in detail
 
 
-def test_production_template_is_incomplete_until_filled(pm, auth_dir):
+def test_production_template_is_incomplete_until_filled(sealed_pm, auth_dir):
     tpl = json.loads((REPO / 'experiments' / 'ev_redistribution_c1' / 'release' / 'authorisation_template_C1C-2026Q2.json').read_text())
     for k in ('package_seal_sha256', 'candidate_id', 'source_set_id', 'restatement_report_sha256', 'decision_record_sha256', 'previous_release_id'):
-        assert tpl[k] == pm[k if k != 'package_seal_sha256' else 'seal_sha256'], k
+        assert tpl[k] == sealed_pm[k if k != 'package_seal_sha256' else 'seal_sha256'], k
     assert tpl['kind'] == 'PRODUCTION' and tpl['option'] == 'B' and tpl['release_approver'] is None and tpl['release_operator'] is None
     assert tpl['approval_reference'] is None and tpl['outstanding_governance']
     p = auth_dir / 'tpl.json'
     p.write_text(json.dumps(tpl))
     with pytest.raises(cq.AuthorisationInvalid):
-        cq.check_authorisation(cq.load_authorisation(p), pm, 'c1-20261020-ukpn-ev-2026q2', live=False)
-    assert cq.verify_current(str(REPO))['ok'] and cq.status(str(REPO))['current_release']['release_id'] == C.LIVE_RELEASE_ID
+        cq.check_authorisation(cq.load_authorisation(p), sealed_pm, 'c1-20261020-ukpn-ev-2026q2', live=False)
+    # Where the operational release records exist (git-ignored local state), the live chain must still verify,
+    # whichever release is current; a clean checkout has no release records to verify.
+    if (STATE / 'releases').is_dir():
+        assert cq.verify_current(str(REPO))['ok']

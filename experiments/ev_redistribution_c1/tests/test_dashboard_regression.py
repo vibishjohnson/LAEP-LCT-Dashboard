@@ -1,8 +1,11 @@
 """Regression tests: dashboard.html run against the original Method A production, the C1 shadow files and live.
 
 Run keys: "prod" = the original pre-release Method A production files (immutable historical bytes, redirected),
-"c1" = the C1 shadow files (redirected), "live" = the current production files (no redirect; C1 since release
-c1-20261014-ukpn-ev). Migration tests compare c1 with prod; current-state tests require live == c1.
+"c1" = the C1 shadow files (redirected), "live" = the current production files (no redirect).
+The migration runs (prod, c1) execute in the pre-release Method A state built by tests/release_state_fixtures.py (pinned
+dashboard.html and metadata.json, no later release, no SMMT publication), so they compare exactly Method A with the
+October C1 series whatever release is live. Current-state tests check that the live dashboard shows the currently
+published actuals (derived from the live files and metadata.json), for any C1 release in force.
 
 The page script runs headless in Node (dashboard_regression/dashboard_harness.js); the harness only reads files.
 Expected values are derived here independently from the shadow CSVs and the production DFES forecast rows.
@@ -34,21 +37,39 @@ LOCAL = [f'LA|{n}' for n in LA_CODES] + [f'LAEP|{n} LAEP' for n in ('Peterboroug
 SUBTYPES = ('Total', 'BEV', 'PHEV')
 sys.path.insert(0, str(EXP / 'release'))
 import disposable_env as denv  # noqa: E402
+sys.path.insert(0, str(REPO))
+from tests import release_state_fixtures as states  # noqa: E402
 digest = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 pytestmark = pytest.mark.skipif(shutil.which('node') is None, reason='node not installed')
 
 
-def run_harness(mode, redirect=None, tmp=None):
+def run_harness(mode, redirect=None, tmp=None, root=REPO):
+    """Run the page found in `root` with the files of `root` (redirects replace integration files by name)."""
     args = ['node', '--no-opt', '--no-sparkplug', str(HARNESS), mode]
     if redirect:
         rf = Path(tmp) / f'redirect_{mode}.json'
         rf.write_text(json.dumps({k: str(v) for k, v in redirect.items()}), encoding='utf-8')
         args.append(str(rf))
-    out = subprocess.run(args, cwd=REPO, capture_output=True, timeout=600)
+    out = subprocess.run(args, cwd=root, capture_output=True, timeout=600)
     data = json.loads(out.stdout.decode('utf-8'))
     assert 'fatal' not in data, data.get('fatal')
     return data
+
+
+@pytest.fixture(scope='module')
+def pre_release_root(tmp_path_factory):
+    """Pre-release Method A state (disposable): the migration baseline for the prod and c1 runs."""
+    import uuid
+    d = Path(tempfile_base()) / f'c1dr-{uuid.uuid4().hex[:6]}'
+    states.build_method_a_env(d)
+    yield d
+    states.remove_env(d)
+
+
+def tempfile_base():
+    import tempfile
+    return tempfile.gettempdir()
 
 
 def by_label(data):
@@ -60,7 +81,7 @@ def traces(result, chart):
 
 
 @pytest.fixture(scope='module')
-def runs(tmp_path_factory):
+def runs(tmp_path_factory, pre_release_root):
     tmp = tmp_path_factory.mktemp('harness')
     protected = [REPO / 'dashboard.html', *(PROD / f for f in EV_FILES), PROD / 'metadata.json', PROD / 'monthly_forecast_dno.csv',
                  PROD / 'monthly_forecast_la.csv', PROD / 'monthly_forecast_laep.csv', *(SHADOW / f for f in EV_FILES)]
@@ -74,8 +95,8 @@ def runs(tmp_path_factory):
         (method_a / f).write_bytes(denv.method_a_target_bytes(f))
     out = {}
     for mode in ('ev', 'ev_local', 'nonev', 'path'):
-        out[('prod', mode)] = run_harness(mode, {f: method_a / f for f in EV_FILES}, tmp / 'a')
-        out[('c1', mode)] = run_harness(mode, redirect, tmp / 'c')
+        out[('prod', mode)] = run_harness(mode, {f: method_a / f for f in EV_FILES}, tmp / 'a', root=pre_release_root)
+        out[('c1', mode)] = run_harness(mode, redirect, tmp / 'c', root=pre_release_root)
         out[('live', mode)] = run_harness(mode)
     out['unchanged'] = before == {p: digest(p) for p in protected}
     out['tmp'] = tmp
@@ -273,18 +294,18 @@ def handler_errors(data):
 
 
 @pytest.mark.parametrize('damage', ['missing_field', 'missing_file'])
-def test_damaged_dno_file_stops_whole_dashboard_at_startup(damage, tmp_path):
+def test_damaged_dno_file_stops_whole_dashboard_at_startup(damage, tmp_path, pre_release_root):
     """Promotion risk: the DNO EV file loads at startup, so a bad copy takes down HP, Solar and Chargers too."""
-    data = run_harness('nonev', damaged_redirect(tmp_path, 'ev_actuals_dno.csv', damage), tmp_path)
+    data = run_harness('nonev', damaged_redirect(tmp_path, 'ev_actuals_dno.csv', damage), tmp_path, root=pre_release_root)
     assert data['startup']['errorShown'] and data['results'] == []
 
 
 @pytest.mark.parametrize('name,level', [('ev_actuals_la.csv', 'LA'), ('ev_actuals_laep.csv', 'LAEP')])
-def test_malformed_local_file_blanks_ev_and_heat_pump_views_without_visible_error(runs, name, level, tmp_path):
+def test_malformed_local_file_blanks_ev_and_heat_pump_views_without_visible_error(runs, name, level, tmp_path, pre_release_root):
     """Promotion risk: the LA/LAEP files load lazily inside the level-button handler, which has no catch.
     A parse error is an unhandled rejection: no message is shown, and the HP LA/LAEP load that follows is skipped."""
     redirect = damaged_redirect(tmp_path, name, 'missing_field')
-    nonev, ev = run_harness('nonev', redirect, tmp_path), run_harness('ev_local', redirect, tmp_path)
+    nonev, ev = run_harness('nonev', redirect, tmp_path, root=pre_release_root), run_harness('ev_local', redirect, tmp_path, root=pre_release_root)
     assert not nonev['startup']['errorShown'] and not ev['startup']['errorShown']
     errors = handler_errors(nonev) + handler_errors(ev)
     assert errors and all(e.startswith(f'level {level}: Row 3: expected') for e in errors)
@@ -301,9 +322,9 @@ def test_malformed_local_file_blanks_ev_and_heat_pump_views_without_visible_erro
 
 
 @pytest.mark.parametrize('name,level', [('ev_actuals_la.csv', 'LA'), ('ev_actuals_laep.csv', 'LAEP')])
-def test_missing_local_file_silently_blanks_ev_views_only(runs, name, level, tmp_path):
+def test_missing_local_file_silently_blanks_ev_views_only(runs, name, level, tmp_path, pre_release_root):
     redirect = damaged_redirect(tmp_path, name, 'missing_file')
-    nonev, ev = run_harness('nonev', redirect, tmp_path), run_harness('ev_local', redirect, tmp_path)
+    nonev, ev = run_harness('nonev', redirect, tmp_path, root=pre_release_root), run_harness('ev_local', redirect, tmp_path, root=pre_release_root)
     assert not handler_errors(nonev) and not handler_errors(ev) and not ev['startup']['errorShown']
     clean = by_label(runs[('c1', 'nonev')])
     assert all(r['plots'] == clean[l]['plots'] and r['kpis'] == clean[l]['kpis'] for l, r in by_label(nonev).items())
@@ -311,19 +332,40 @@ def test_missing_local_file_silently_blanks_ev_views_only(runs, name, level, tmp
         assert (r['plots']['stockChart']['traces'] == []) == label.startswith(level + '|'), label
 
 
-# ---------------------------------------------------------------- current production (post-release)
+# ---------------------------------------------------------------- current production (whichever C1 release is in force)
+def _live_actual(label):
+    """{period: stock} of the published live actuals for a dashboard selection label."""
+    level, area, sub = label.split('|')
+    fuels = ['BEV', 'PHEV'] if sub == 'Total' else [sub]
+    if level == 'Network':
+        d = pd.read_csv(PROD / 'ev_actuals_dno.csv')
+        d = d[d.EV_Type.isin(fuels) & ((d.DNO == area) if area != 'UKPN Total' else True)]
+        return {p: int(v) for p, v in d.groupby('period').install_count.sum().items()}
+    f, col, key = (('ev_actuals_la.csv', 'LAD22CD', LA_CODES[area]) if level == 'LA' else ('ev_actuals_laep.csv', 'LAEP', area))
+    d = pd.read_csv(PROD / f, dtype={'LAD22CD': str})
+    d = d[(d[col] == key) & d.EV_Type.isin(fuels)]
+    return {p: int(v) for p, v in d.groupby('period').value.sum().items()}
+
+
 @pytest.mark.parametrize('mode', ['ev', 'ev_local', 'nonev', 'path'])
-def test_live_dashboard_equals_released_c1(runs, mode):
+def test_live_dashboard_reads_the_live_files_and_starts_clean(runs, mode):
     live, c1 = by_label(runs[('live', mode)]), by_label(runs[('c1', mode)])
-    assert list(live) == list(c1) and live
-    for label in live:
-        for field in ('plots', 'kpis', 'titles', 'caveats', 'cumulativeVisible', 'state'):
-            assert live[label][field] == c1[label][field], (label, field)
+    assert list(live) == list(c1) and live                                              # the same selections
+    assert runs[('live', mode)]['startup'] == {'error': '', 'errorShown': False}
+    assert not any(r['kpiError'] for r in runs[('live', mode)]['results'])
     fetched = {Path(f['url']).name: f['target'] for f in runs[('live', mode)]['fetched']}
     assert all('shadow' not in t and 'method_a' not in t for t in fetched.values())     # live files, no redirect
 
 
-def test_live_earliest_observation_is_march_2025(runs):
-    live = by_label(runs[('live', 'ev')])['Network|UKPN Total|Total']
-    assert kpi(live, 'Earliest Observation') == (719684, 'vehicles (2025-03)')
-    assert kpi(live, 'Latest Actual Stock') == (896098, 'vehicles (2026-03)')
+@pytest.mark.parametrize('label', C1_LABELS)
+def test_live_kpis_are_the_published_actuals(runs, label):
+    """Earliest Observation = published March 2025; Latest Actual Stock = published value at metadata.json's
+    latest_actual_period (C1 history only grows from March 2025, so never anything earlier)."""
+    latest = json.loads((PROD / 'metadata.json').read_text())['latest_actual_period']
+    actual = _live_actual(label)
+    assert min(actual) == '2025-03' and max(actual) == latest
+    r = {**by_label(runs[('live', 'ev')]), **by_label(runs[('live', 'ev_local')])}[label]
+    assert kpi(r, 'Earliest Observation') == (actual['2025-03'], 'vehicles (2025-03)')
+    assert kpi(r, 'Latest Actual Stock') == (actual[latest], f'vehicles ({latest})')
+    stock = traces(r, 'stockChart')[OS]
+    assert stock['x'][-1] == f'{latest}-01' and stock['y'][-1] == actual[latest] and stock['x'].count(f'{latest}-01') == 1

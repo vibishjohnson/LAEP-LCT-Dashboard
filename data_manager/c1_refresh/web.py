@@ -63,14 +63,18 @@ def page_list():
     st = _st()
     ws = st.ws.ensure()
     base = None
+    try:                                                 # the release in force, resolved from the sealed records
+        live_release = sources.current_release(verify_inputs=False)["release_id"]
+    except (OSError, ValueError, KeyError) as e:
+        live_release = f"none verified ({e})"
     for s in sources.list_sets(ws):
         p = ws.path("baseline", s["source_set_id"], "reproduction.json")
-        if s["kind"] == "RELEASE_SOURCE" and os.path.exists(p):
+        if s["kind"] == "RELEASE_SOURCE" and os.path.exists(p) and s["live_release"]["release_id"] == live_release:
             base = json.load(open(p, encoding="utf-8"))
     jobs = sorted((json.load(open(ws.path("jobs", n), encoding="utf-8")) for n in os.listdir(ws.path("jobs")) if n.endswith(".json")),
                   key=lambda j: j.get("started", ""), reverse=True)[:10]
     return render_template("c1_refresh.html", versions=registered_versions(ws), candidates=store.list_candidates(ws),
-                           baseline=base, live_release=C.LIVE_RELEASE_ID, jobs=jobs, running=st.running)
+                           baseline=base, live_release=live_release, jobs=jobs, running=st.running)
 
 
 @bp.route("/c1-refresh/<cid>")

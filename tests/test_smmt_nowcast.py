@@ -2,16 +2,18 @@
 SMMT provisional nowcast: the C1-anchored candidate generator (fixed licence-area shares), the data-manager workflow
 and the dashboard series (geography of the body-type file: tests/test_ev_bodytype_geography.py).
 
-Candidates are generated into a temporary folder; live integration files and dashboard.html are only read (and are
-checked unchanged). Run from the repository root: python -m pytest tests/test_smmt_nowcast.py -q -p no:cacheprovider
+Candidates are generated into temporary folders from explicit release states built in disposable environments
+(tests/release_state_fixtures.py): the published June 2026 C1 state for current-baseline tests, the October 2025-03..
+2026-03 state for March-baseline tests, and a deterministic SMMT database. Live integration files and dashboard.html are
+only read (and are checked unchanged). Run from the repository root: python -m pytest tests/test_smmt_nowcast.py -q -p no:cacheprovider
 """
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -22,12 +24,14 @@ sys.path.insert(0, REPO)
 from data_manager import smmt_dashboard_patch as patch  # noqa: E402
 from data_manager.smmt_candidate_builder import (FORECAST_SOURCE, INTEGRATION_REL, LIVE_WATCH,  # noqa: E402
                                                  SMmtCandidateBuilder, largest_remainder)
+from data_manager.c1_refresh import config as C  # noqa: E402
+from tests import release_state_fixtures as states  # noqa: E402
 
 OUT = os.path.join(REPO, "project", "output_processed")
-INTEG = os.path.join(REPO, *INTEGRATION_REL.split("/"))
+LIVE_INTEG = os.path.join(REPO, *INTEGRATION_REL.split("/"))
 HARNESS = os.path.join(REPO, "experiments", "ev_redistribution_c1", "dashboard_regression", "dashboard_harness.js")
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
-WATCH = [os.path.join(INTEG, n) for n in LIVE_WATCH] + [os.path.join(REPO, "dashboard.html"), os.path.join(OUT, "lsoa_ev_bodytype.csv")]
+WATCH = [os.path.join(LIVE_INTEG, n) for n in LIVE_WATCH] + [os.path.join(REPO, "dashboard.html"), os.path.join(OUT, "lsoa_ev_bodytype.csv")]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -37,10 +41,42 @@ def live_untouched():
     assert {p: (sha(p), os.path.getmtime(p)) for p in WATCH} == before
 
 
-# ---------------------------------------------------------------- candidate generator
+# ---------------------------------------------------------------- release states (disposable)
 @pytest.fixture(scope="module")
-def builder(tmp_path_factory):
-    b = SMmtCandidateBuilder(REPO)
+def states_dir():
+    base = os.path.join(C.short_tmp(), f"smmtnc-{uuid.uuid4().hex[:6]}")
+    os.makedirs(base)
+    yield base
+    states.remove_env(base)
+
+
+@pytest.fixture(scope="module")
+def october_env(states_dir):
+    """Published October C1 state (latest actual 2026-03), with the VEH0135 the March-baseline nowcast uses."""
+    env = states.build_october_env(os.path.join(states_dir, "oct"))
+    states.add_ev_source(env)
+    return str(env)
+
+
+@pytest.fixture(scope="module")
+def june_env(states_dir, october_env):
+    """Published June 2026 C1 state (six quarters to 2026-06)."""
+    return str(states.build_june_env(os.path.join(states_dir, "jun"), os.path.join(states_dir, "jun-w"), template=october_env))
+
+
+@pytest.fixture(scope="module")
+def smmt_db(states_dir):
+    return states.smmt_db(os.path.join(states_dir, "smmt.sqlite"))
+
+
+def integ(env, n=""):
+    return os.path.join(env, *INTEGRATION_REL.split("/"), n)
+
+
+# ---------------------------------------------------------------- candidate generator (June published baseline)
+@pytest.fixture(scope="module")
+def builder(tmp_path_factory, june_env, smmt_db):
+    b = SMmtCandidateBuilder(june_env, db_path=smmt_db)
     b.candidates_dir = str(tmp_path_factory.mktemp("smmt_candidates"))
     return b
 
@@ -65,8 +101,19 @@ def test_candidate_qa_all_pass_and_sealed(builder, cand):
     assert cand["published"] is False
 
 
-def test_candidate_months_are_exactly_the_supplied_contiguous_smmt_months(builder, cand):
-    meta = json.load(open(os.path.join(INTEG, "metadata.json"), encoding="utf-8"))
+def test_candidate_reproduces_the_published_june_nowcast(builder, cand):
+    """June 2026 baseline, July-August 2026, and the published August figures for every licence area."""
+    assert cand["baseline_period"] == "2026-06" and cand["nowcast_months"] == ["2026-07", "2026-08"]
+    geo, _, _ = _files(builder, cand)
+    a = geo["dno"][geo["dno"]["period"] == "2026-08"]
+    got = {d: {f: int(a[(a.DNO == d) & (a.EV_Type == f)].value.sum()) for f in ("BEV", "PHEV")} for d in ("EPN", "LPN", "SPN")}
+    got["UKPN"] = {f: int(a[a.EV_Type == f].value.sum()) for f in ("BEV", "PHEV")}
+    assert got == states.JUNE_NOWCAST_AUGUST
+    assert cand["inputs"]["c1_release"] == states.JUNE_RELEASE_ID and "/candidate/c1_lsoa_latest_vintage.csv" in cand["inputs"]["c1_lsoa_path"]
+
+
+def test_candidate_months_are_exactly_the_supplied_contiguous_smmt_months(builder, cand, june_env):
+    meta = json.load(open(integ(june_env, "metadata.json"), encoding="utf-8"))
     entries = builder.smmt_entries()
     have = {f"{e['year']}-{e['month']:02d}" for e in entries}
     p, expect = pd.Period(meta["latest_actual_period"], freq="M") + 1, []
@@ -81,9 +128,9 @@ def test_candidate_months_are_exactly_the_supplied_contiguous_smmt_months(builde
         assert (g["forecast_source"] == FORECAST_SOURCE).all()
 
 
-def test_candidate_baseline_is_the_live_c1_actual_and_additions_follow_smmt(builder, cand):
+def test_candidate_baseline_is_the_live_c1_actual_and_additions_follow_smmt(builder, cand, june_env):
     geo, lsoa, s = _files(builder, cand)
-    live = pd.read_csv(os.path.join(INTEG, "ev_actuals_dno.csv"))
+    live = pd.read_csv(integ(june_env, "ev_actuals_dno.csv"))
     base = live[live["period"] == cand["baseline_period"]].groupby("EV_Type")["install_count"].sum()
     assert {k: int(v) for k, v in base.items()} == cand["ukpn_baseline_stock"]
     dm = pd.read_csv(os.path.join(builder.folder(cand["candidate_id"]), "dno_monthly_summary.csv"))
@@ -109,7 +156,7 @@ def test_candidate_baseline_is_the_live_c1_actual_and_additions_follow_smmt(buil
             assert u["ukpn_nowcast_stock"] == cand["ukpn_baseline_stock"][f] + sum(cum.values())
 
 
-def test_candidate_reconciles_lsoa_dno_la_laep(builder, cand):
+def test_candidate_reconciles_lsoa_dno_la_laep(builder, cand, june_env):
     geo, lsoa, s = _files(builder, cand)
     assert not lsoa.duplicated(["period", "LSOA21CD", "EV_Type"]).any()
     ukpn = s.set_index(["period", "EV_Type"])["ukpn_nowcast_stock"]
@@ -118,8 +165,8 @@ def test_candidate_reconciles_lsoa_dno_la_laep(builder, cand):
     assert (geo["la"].groupby(["period", "EV_Type"])["value"].sum() == ukpn).all()
     laep_lsoa = lsoa[lsoa["LAEP"].notna()].groupby(["period", "EV_Type"])["nowcast_stock"].sum()
     assert (geo["laep"].groupby(["period", "EV_Type"])["value"].sum() == laep_lsoa).all()
-    # the same LAEP coverage as the live actuals at the baseline
-    live_laep = pd.read_csv(os.path.join(INTEG, "ev_actuals_laep.csv"))
+    # the same LAEP coverage as the published actuals at the baseline
+    live_laep = pd.read_csv(integ(june_env, "ev_actuals_laep.csv"))
     b = lsoa[lsoa["period"] == cand["nowcast_months"][0]]
     assert set(live_laep["LAEP"]) == set(b["LAEP"].dropna())
     assert (lsoa.sort_values("period").groupby(["LSOA21CD", "EV_Type"])["cumulative_addition"].diff().dropna() >= 0).all()
@@ -165,6 +212,7 @@ def test_rejected_state_requires_reason(builder):
     assert builder.status(m["candidate_id"])["state"] == "REJECTED"
 
 
+# ---------------------------------------------------------------- March-baseline edge cases (October C1 state)
 def _db_with(tmp_path, rows):
     p = str(tmp_path / "db.sqlite")
     con = sqlite3.connect(p)
@@ -176,8 +224,8 @@ def _db_with(tmp_path, rows):
     return p
 
 
-def test_failed_candidate_when_no_smmt_after_baseline(tmp_path):
-    b = SMmtCandidateBuilder(REPO, db_path=_db_with(tmp_path, [(1, 2026, 2, 10, 1, 5, 0, "x", "")]))
+def test_failed_candidate_when_no_smmt_after_baseline(tmp_path, october_env):
+    b = SMmtCandidateBuilder(october_env, db_path=_db_with(tmp_path, [(1, 2026, 2, 10, 1, 5, 0, "x", "")]))
     b.candidates_dir = str(tmp_path / "c")
     m = b.generate()
     assert m["status"] == "FAILED" and "first month after the latest C1 actual" in m["errors"][0]
@@ -185,61 +233,47 @@ def test_failed_candidate_when_no_smmt_after_baseline(tmp_path):
     assert b.status(m["candidate_id"])["state"] == "FAILED"
 
 
-def test_gap_in_smmt_months_stops_the_nowcast(tmp_path):
+def test_gap_in_smmt_months_stops_the_nowcast(tmp_path, october_env):
     rows = [(1, 2026, 4, 100, 10, 50, 0, "x", ""), (2, 2026, 5, 100, 10, 50, 0, "x", ""), (3, 2026, 7, 100, 10, 50, 0, "x", "")]
-    b = SMmtCandidateBuilder(REPO, db_path=_db_with(tmp_path, rows))
+    b = SMmtCandidateBuilder(october_env, db_path=_db_with(tmp_path, rows))
     b.candidates_dir = str(tmp_path / "c")
     m = b.generate()
     assert m["status"] == "VALIDATED" and m["nowcast_months"] == ["2026-04", "2026-05"]
     assert m["month_info"]["ignored_after_gap"] == ["2026-07"] and any("gap" in w for w in m["warnings"])
 
 
-def test_negative_smmt_values_fail(tmp_path):
-    b = SMmtCandidateBuilder(REPO, db_path=_db_with(tmp_path, [(1, 2026, 4, -5, 10, 50, 0, "x", "")]))
+def test_negative_smmt_values_fail(tmp_path, october_env):
+    b = SMmtCandidateBuilder(october_env, db_path=_db_with(tmp_path, [(1, 2026, 4, -5, 10, 50, 0, "x", "")]))
     b.candidates_dir = str(tmp_path / "c")
     assert b.generate()["status"] == "FAILED"
 
 
-def test_june_c1_publication_rebaselines_the_nowcast():
-    """Disposable environment: publishing the sealed June Option B package makes March-based candidates STALE, and a
-    regenerated candidate starts from the published June actuals using that release's own LSOA output and VEH0135."""
-    from data_manager.c1_refresh import config as C, release_readiness as rr
-    import c1_quarterly_release as cq
-    import c1_release as rel
-    from data_manager.db import DB_PATH
-    arch = "experiments/ev_redistribution_c1/quarterly_archive/C1C-2026Q2-ce41d178-20261015T130154"
-    if not os.path.isdir(os.path.join(REPO, *arch.split("/"))):
-        pytest.skip("sealed June C1 archive not present")
-    env = os.path.join(C.short_tmp(), f"smmtjune-{os.getpid()}")
-    work = env + "-auth"
-    os.makedirs(work, exist_ok=True)
+def test_june_c1_publication_rebaselines_the_nowcast(states_dir, october_env, smmt_db):
+    """Publishing the sealed June Option B package makes March-based candidates STALE, and a regenerated candidate
+    starts from the published June actuals using that release's own LSOA output and VEH0135."""
+    env = os.path.join(states_dir, "rebase")
+    work = os.path.join(states_dir, "rebase-w")
     try:
-        rr.build_chain_env(env)
-        os.makedirs(os.path.join(env, "ev"), exist_ok=True)
-        shutil.copyfile(os.path.join(REPO, "ev", "df_VEH0135.csv"), os.path.join(env, "ev", "df_VEH0135.csv"))
-        shutil.copytree(os.path.join(REPO, *arch.split("/")), os.path.join(env, *arch.split("/")))
-        b = SMmtCandidateBuilder(env, db_path=DB_PATH)
+        states.build_october_env(env, template=october_env)
+        states.add_ev_source(env)
+        states.add_archive(env)
+        b = SMmtCandidateBuilder(env, db_path=smmt_db)
         b.candidates_dir = os.path.join(env, "project", "dft_staging", "smmt_candidates")
         march = b.generate()
         assert march["status"] == "VALIDATED" and march["baseline_period"] == "2026-03"
-        pkg = os.path.join(env, *arch.split("/"), "package")
-        pm = cq.load_package(pkg)
         rid = "c1-20261019-smmt-rebaseline-test"          # release ids must be c1-YYYYMMDD-...
-        auth = rr.write_authorisation(os.path.join(work, "auth.json"), pm, rid)
-        pf = cq.preflight(env, pkg, auth, rid)
-        assert pf["ok"]
-        cq.promote(env, pkg, auth, rid, rel.confirm_token("PROMOTE", rid, pf["digest"]))
+        states.promote_june(env, work, rid)
         assert b.status(march["candidate_id"])["state"] == "STALE"
         june = b.generate()
         assert june["status"] == "VALIDATED", june.get("errors")
         assert june["baseline_period"] == "2026-06" and june["nowcast_months"][0] == "2026-07"
         assert june["inputs"]["c1_release"] == rid and "/candidate/c1_lsoa_latest_vintage.csv" in june["inputs"]["c1_lsoa_path"]
-        live = pd.read_csv(os.path.join(env, *INTEGRATION_REL.split("/"), "ev_actuals_dno.csv"))
+        live = pd.read_csv(integ(env, "ev_actuals_dno.csv"))
         assert {f: int(live[(live.period == "2026-06") & (live.EV_Type == f)].install_count.sum()) for f in ("BEV", "PHEV")} \
             == june["ukpn_baseline_stock"]
     finally:
-        rr.remove_env(env)
-        rr.remove_env(work)
+        states.remove_env(env)
+        states.remove_env(work)
 
 
 # ---------------------------------------------------------------- data manager
@@ -252,8 +286,26 @@ def test_no_hard_coded_candidate_values_in_ui():
         assert s not in src, s
 
 
-def test_flask_workflow_and_refusals(builder, cand):
-    import app_data_manager as A
+@pytest.fixture(scope="module")
+def admin_app(tmp_path_factory):
+    """The real Flask app. Its import-time candidate registry is created in a temporary folder, so importing the app
+    never writes into the repository (a clean checkout has no project/dft_staging/candidate_registry.json)."""
+    if "app_data_manager" in sys.modules:
+        return sys.modules["app_data_manager"]
+    import data_manager.candidate_registry as cr
+    real = cr.CandidateRegistry
+    root = str(tmp_path_factory.mktemp("admin_registry"))
+    cr.CandidateRegistry = lambda project_root: real(root)
+    try:
+        import app_data_manager as A
+    finally:
+        cr.CandidateRegistry = real
+    A.CandidateRegistry = real
+    return A
+
+
+def test_flask_workflow_and_refusals(builder, cand, admin_app):
+    A = admin_app
     st = A.app.extensions["lct_smmt"]
     saved = st.builder
     st.builder = builder
@@ -275,16 +327,29 @@ def test_flask_workflow_and_refusals(builder, cand):
         st.builder = saved
 
 
-# ---------------------------------------------------------------- proposed dashboard series (harness, no browser)
-def test_patch_only_applies_to_the_pinned_dashboard():
+# ---------------------------------------------------------------- dashboard patch (pinned <-> approved SMMT loader)
+def test_patch_and_revert_are_exact_inverses_and_fail_closed():
+    for fn in (patch.patched_dashboard, patch.original_dashboard):
+        with pytest.raises(ValueError):
+            fn("<html>not the dashboard</html>")
+    pinned = states.pinned_dashboard_bytes().decode("utf-8")
+    assert patch.dashboard_sha256(pinned) == patch.PINNED_DASHBOARD_SHA256
+    patched = patch.patched_dashboard(pinned)                       # original -> patched
+    assert patch.dashboard_sha256(patched) == patch.PATCHED_DASHBOARD_SHA256 and "showSmmt" in patched
+    assert patch.original_dashboard(patched) == pinned              # patched -> original, byte for byte
     with pytest.raises(ValueError):
-        patch.patched_dashboard("<html>not the dashboard</html>")
-    text = open(os.path.join(REPO, "dashboard.html"), encoding="utf-8", newline="").read()
-    assert patch.dashboard_sha256(text) == patch.PINNED_DASHBOARD_SHA256
-    assert "showSmmt" in patch.patched_dashboard(text)
+        patch.patched_dashboard(patched)                            # never patched twice
+    with pytest.raises(ValueError):
+        patch.original_dashboard(pinned)                            # nothing to revert
+    with pytest.raises(ValueError):
+        patch.original_dashboard(patched + "<!-- extra -->")        # any other version is refused
+    live = open(os.path.join(REPO, "dashboard.html"), encoding="utf-8", newline="").read()
+    assert patch.dashboard_sha256(live) in (patch.PINNED_DASHBOARD_SHA256, patch.PATCHED_DASHBOARD_SHA256)
 
 
-def _harness(tmp_path, html, mode, redirect=None):
+# ---------------------------------------------------------------- dashboard series (harness, no browser)
+def _harness(tmp_path, root, html, mode, redirect=None):
+    """Run the page in `html` with the integration files of `root` (a disposable release state)."""
     js = open(HARNESS, encoding="utf-8").read()
     old = "fs.readFileSync(path.join(REPO, 'dashboard.html'), 'utf8')"
     assert js.count(old) == 1
@@ -297,7 +362,7 @@ def _harness(tmp_path, html, mode, redirect=None):
         rj = tmp_path / "redirect.json"
         rj.write_text(json.dumps(redirect), encoding="utf-8")
         args.append(str(rj))
-    r = subprocess.run(args, cwd=REPO, capture_output=True, text=True, timeout=900, env={**os.environ, "DASHBOARD_HTML": str(page)})
+    r = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=900, env={**os.environ, "DASHBOARD_HTML": str(page)})
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
     return json.loads(r.stdout)
 
@@ -314,22 +379,22 @@ def _published_redirect(builder, cand, tmp_path):
 
 @pytest.fixture(scope="module")
 def html_pair():
-    text = open(os.path.join(REPO, "dashboard.html"), encoding="utf-8", newline="").read()
-    return text, patch.patched_dashboard(text)
+    """(pinned page 51fcb61f, approved SMMT loader f93b0b5c), whichever of the two the repository holds."""
+    return states.pinned_dashboard_bytes().decode("utf-8"), states.patched_dashboard_text()
 
 
 @pytest.mark.parametrize("mode", ["ev", "ev_local", "path", "nonev"])
-def test_patched_dashboard_is_unchanged_without_smmt_rows(tmp_path, html_pair, mode):
-    a = _harness(tmp_path, html_pair[0], mode)
-    b = _harness(tmp_path, html_pair[1], mode)
+def test_patched_dashboard_is_unchanged_without_smmt_rows(tmp_path, june_env, html_pair, mode):
+    assert not os.path.exists(integ(june_env, "smmt_nowcast_manifest.json"))     # nothing published in this state
+    a = _harness(tmp_path, june_env, html_pair[0], mode)
+    b = _harness(tmp_path, june_env, html_pair[1], mode)
     assert a["results"] == b["results"] and a["startup"] == b["startup"]
 
 
 @pytest.mark.parametrize("mode", ["ev", "ev_local", "path"])
-def test_patched_dashboard_shows_smmt_series_from_the_latest_actual(tmp_path, html_pair, builder, cand, mode):
-    folder = builder.folder(cand["candidate_id"])
+def test_patched_dashboard_shows_smmt_series_from_the_latest_actual(tmp_path, june_env, html_pair, builder, cand, mode):
     redirect = _published_redirect(builder, cand, tmp_path)
-    out = _harness(tmp_path, html_pair[1], mode, redirect)
+    out = _harness(tmp_path, june_env, html_pair[1], mode, redirect)
     first = cand["nowcast_months"][0]
     last = cand["latest_nowcast_month"]
     latest_actual = cand["baseline_period"]
@@ -344,21 +409,21 @@ def test_patched_dashboard_shows_smmt_series_from_the_latest_actual(tmp_path, ht
         assert s["x"][0] == f"{latest_actual}-01" and s["x"][1] == f"{first}-01" and s["x"][-1] == f"{last}-01"
         actual = stock["Estimated EV stock"]
         assert actual["x"][-1] == f"{latest_actual}-01" and s["y"][0] == actual["y"][-1]     # starts at the actual
+        assert actual["x"].count(f"{latest_actual}-01") == 1                                  # June not double counted
         assert all(y2 >= y1 for y1, y2 in zip(s["y"], s["y"][1:]))
         c = cum["SMMT provisional nowcast"]
         assert c["y"][0] == cum["Estimated cumulative net stock additions"]["y"][-1]
         for tr in plots["stockChart"]["traces"] + plots["evCumulativeChart"]["traces"]:
             assert max(tr["x"]) <= f"{last}-01"                     # nothing beyond the supplied SMMT months
-        b = bars["SMMT provisional nowcast"]
-        shown = [x for x, y in zip(b["x"], b["y"]) if y is not None]
-        assert shown == [f"{q}-01" for q in quarter_ends]
+        b = bars.get("SMMT provisional nowcast")
+        shown = [x for x, y in zip(b["x"], b["y"]) if y is not None] if b else []
+        assert shown == [f"{q}-01" for q in quarter_ends]           # no incomplete-quarter bar (July-August: none)
         assert "provisional estimate, not an observation" in snap["caveats"][2]
 
 
-def test_patched_dashboard_values_match_candidate_rows(tmp_path, html_pair, builder, cand):
-    folder = builder.folder(cand["candidate_id"])
+def test_patched_dashboard_values_match_candidate_rows(tmp_path, june_env, html_pair, builder, cand):
     redirect = _published_redirect(builder, cand, tmp_path)
-    out = _harness(tmp_path, html_pair[1], "ev", redirect)
+    out = _harness(tmp_path, june_env, html_pair[1], "ev", redirect)
     geo, lsoa, s = _files(builder, cand)
     dno = geo["dno"]
     for snap in out["results"]:
