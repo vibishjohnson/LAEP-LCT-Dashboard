@@ -6,3 +6,6 @@ output/
 
 # LCT Register source extract - downloaded/refreshed manually from Databricks
 lct/lct_register_latest.csv
+# Timestamped Databricks extracts and in-progress temp files (contain MPANs/addresses)
+lct/databricks_exports/
+lct/.lct_register_latest.*.tmp

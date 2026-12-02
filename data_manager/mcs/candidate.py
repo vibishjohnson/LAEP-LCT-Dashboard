@@ -1,0 +1,622 @@
+"""
+Expanding MCS history and DRAFT Heat Pump / Solar PV candidates (never publishable from this module).
+
+History: every month owned by exactly one active registered source (store.register enforces this), from the first
+to the last registered month. Missing months are listed; months whose UKPN volume is below half the median of the
+other months are flagged (a flag, not a decision). The latest registered month is never assumed complete.
+
+Candidate (deterministic for the same inputs and method; id = MCSC-<first>-<last>-<fingerprint>):
+  monthly_{lsoa,la,laep,dno}.csv     observed MCS installs, known kW, unknown capacity (UKPN, valid dates)
+  coverage.csv, periods.csv          month -> owning source; COMPLETE / PROVISIONAL with reasons
+  match_pairs.csv                    accepted MCS-LCT pairs with class and evidence (LCT Key kept as provenance)
+  match_window_evidence.csv          date-gap evidence behind the matching window
+  overlap.csv, lct_register_monthly.csv, lct_status_sensitivity.csv   classes by month; LCT by status and class
+  policy_totals_{lsoa,la,laep,dno}.csv   installs / kW for each documented policy (methodology.POLICIES)
+  published_comparison.csv           published dashboard values vs every policy, month by month
+  {hp,solar}_opening_{lsoa,la,laep,dno}.csv, *_opening_vs_published_la.csv, *_dfes_scenarios.csv   local DFES openings
+  hp_modelled_stock.csv, solar_modelled_capacity.csv   opening + cumulative flows (modelled, per policy)
+  ecr_solar_utility_monthly.csv, lct_solar_utility_scale.csv   utility-scale solar kept apart
+  flagged_records.csv, scope_and_exclusions.csv, unmatched_postcodes_in_ukpn_districts.csv, qa.csv, manifest.json
+"""
+import datetime as dt
+import hashlib
+import json
+import os
+import statistics
+
+import pandas as pd
+
+from . import connection as C
+from . import contract as K
+from . import dfes as D
+from . import ecr as E
+from . import matching as M
+from . import methodology as Y
+from .store import Store, now, replace_with_retry, sha256_file
+
+SCHEMA = "lct-mcs-candidate/2"
+OUTPUTS_VERSION = "20b.1"     # bump when output files change for the same inputs and method, so ids never collide
+DECISIONS = [   # proposed for methodology sign-off (Phase 19D); none is a publication authorisation
+    "1. Policy B: MCS + Connected LCT installations not CONFIRMED as MCS duplicates (A and C kept for comparison: "
+    "policy_totals_*.csv, published_comparison.csv)",
+    "2. Confirmed duplicates: the MCS record is preferred; the LCT Key is retained as provenance (match_pairs.csv)",
+    "3. Uncertain (POSSIBLE) matches stay identifiable and quantified: B - C, window_sensitivity_*.csv, premises_siblings.csv",
+    "4. LCT Register: 'Connected' only; 'Offered' / 'Accepted' are reported, never counted as actuals (lct_status_sensitivity.csv)",
+    "5. Heat Pump actuals labelled 'all heat pumps' (domestic + commercial, hybrids not identifiable); Domestic / Hybrid "
+    "selectors apply to DFES forecasts only",
+    "6. Heat Pump opening: DFES 2026 LSOA values aggregated to LA / LAEP / DNO; the 224 blank-parameter LSOAs stay UNAVAILABLE "
+    "(LAs PARTIAL / UNAVAILABLE) pending UKPN's DFES team (dfes_opening_requests.csv); never imputed, never a DNO total",
+    "7. Solar PV dashboard series: Domestic Rooftop PV = ALL in-scope MCS solar installations (project-specific assumption; "
+    "exact duplicate rows within a file removed), never filtered by connection class; additional Connected LCT G98 installations "
+    "not represented in MCS (Policy B) form a separately reported broader small-scale series; LCT G99 / UNKNOWN additions and "
+    "ECR >= 1 MW stay separate (solar_series_*.csv, recommended_solar_*). Benchmark proxy: DFES 2026 HolisticTransition <= 4 kW "
+    "rooftop band, regulatory year 2024 = stock at 2025-03-31 (the combined-rooftop benchmark is not used for domestic). G98 (approved thresholds: single-phase "
+    "<= 3.68 kW, three-phase <= 11.04 kW aggregate AC) is reported separately from G99 and UNKNOWN (solar_connection_*.csv); "
+    "the MCS connect-and-notify declaration is contradicted by AC evidence in 23% of testable cases, so it is a sensitivity "
+    "(g98_if_notify_accepted), not a designation; DFES has no G98 split, so the rooftop benchmark is not a G98 benchmark "
+    "(solar_g98_dfes_comparison.csv)",
+    "8. Postcodes: ADOPTED (Phase 20B) - lookups/postcode_lsoa21_ons_supplement.csv supplements only postcodes absent from the "
+    "spatial lookup with exact ONS PCD_OA21 (May 2025) matches; existing assignments never overridden; no district / sector "
+    "inference; provenance in lookups/postcode_lsoa21_ons_supplement.provenance.json; sources re-analysed with history kept",
+    "9. ECR connected solar >= 1 MW is a separate utility-scale series; nothing >= 1 MW and no ECR MPAN enters small-scale flows",
+    "10. PROVISIONAL months shown with reasons (periods.csv): latest MCS month, LCT reporting lag, LCT match edge and the "
+    "December 2025 MCS extract whose MPANs are unusable (a corrected extract can replace it through the uploader)",
+]
+
+
+# Labels a publication must use (dashboard.html is not changed here): what each series is, and what it is not.
+PRESENTATION = {
+    "Heat Pump": {
+        "actuals": "Heat pump installations (MCS-certified, plus LCT Register under the chosen policy): air, ground/water and "
+                   "exhaust-air source; domestic and commercial; hybrid systems are not identified in either source",
+        "domestic_hybrid_selector": "Domestic / hybrid split available for DFES forecasts only; actual installations cannot be split",
+        "opening": "DFES 2026 local opening (31 Mar 2025): domestic heat pumps + domestic hybrid heat pumps, HolisticTransition; "
+                   "PARTIAL where LSOAs have no DFES value; never a Network/DNO total",
+        "stock": "Modelled stock = local opening + cumulative installations since April 2025 (modelled, not observed)",
+        "benchmark": "DFES FY implied uptake = DFES 2026 HolisticTransition stock at 31 Mar 2026 minus stock at 31 Mar 2025 "
+                     "(domestic + hybrid), for the same local geography",
+        "caveats": ["Includes LCT Register installations not confirmed as MCS duplicates; uncertain matches are counted "
+                    "and quantified separately",
+                    "Some LSOAs have no DFES opening: the local opening and modelled stock are PARTIAL there, never estimated",
+                    "Actuals include commercial heat pumps; the DFES opening is domestic only"],
+    },
+    "Solar PV": {
+        "chart_title_monthly": "Domestic rooftop solar PV: monthly installations and capacity added",
+        "chart_title_capacity": "Domestic rooftop solar PV (MCS): cumulative capacity added since 1 April (kWp, DC)",
+        "actuals": "Domestic rooftop PV: all MCS-certified solar PV installations in the UK Power Networks area (treated as domestic "
+                   "for this dashboard)",
+        "actuals_trace": "MCS-certified installations (domestic rooftop, kWp DC)",
+        "broader_trace": "Broader small-scale: MCS plus additional LCT Register G98 installations (installation count)",
+        "separate_series": "LCT Register G99 and unclassified installations not certified by MCS are reported separately; "
+                           "ECR solar sites of 1 MW and above are utility-scale and reported separately in MW",
+        "capacity": "MCS capacity is array (DC) kWp; LCT Register capacity is registered AC kW. They are reported separately and "
+                    "never added into one installed-capacity total. Installations without a recorded capacity add no kW",
+        "dfes_reference": "DFES 2026 Holistic Transition rooftop size bands (<= 4 kW and 4-150 kW) are shown as separately labelled "
+                          "reference trajectories; they are not the same population as the MCS series, so no performance "
+                          "percentage is calculated",
+        "dfes_trace_le4": "DFES 2026 HT, rooftop <= 4 kW band (reference; different population)",
+        "dfes_trace_4_150": "DFES 2026 HT, rooftop 4-150 kW band (reference; different population)",
+        "stock": "No installed-capacity position is shown: there is no DFES opening for the MCS domestic-assumed population",
+        "utility_scale": "ECR connected solar sites >= 1 MW, by connection month (MW); not part of rooftop/small-scale flows",
+        "g98": "Connection class (supplementary): G98 = single-phase <= 3.68 kW or three-phase <= 11.04 kW aggregate registered AC "
+               "capacity at the premises (LCT Register notification); G99 above; UNKNOWN where phase or AC capacity is missing. "
+               "The class never decides whether an MCS installation is included",
+        "assumption": C.DOMESTIC_ASSUMPTION,
+        "caveats": ["All MCS solar PV installations are treated as domestic rooftop PV (project assumption); MCS also certifies "
+                    "some commercial and larger systems",
+                    "DFES rooftop size bands are reference trajectories for a different population (about 45% of MCS systems "
+                    "are above 4 kWp); no actual-versus-DFES percentage is shown",
+                    "MCS capacity is array (DC) kWp, LCT capacity is AC kW, and DFES does not state AC or DC: capacities are "
+                    "never combined",
+                    "Utility-scale (>= 1 MW) solar is excluded and shown separately",
+                    "DFES references use DFES 2026; the previously published series used DFES 2025 combined rooftop values"],
+    },
+    "periods": "PROVISIONAL months are shown with their reasons (periods.csv); the latest month is never presented as complete",
+    "period_reasons": {
+        "LATEST_MCS_MONTH": "Latest month received from MCS: late certifications are still expected",
+        "LCT_REPORTING_LAG": "LCT Register entries for this month may still be arriving",
+        "MCS_MPAN_UNUSABLE": "MCS supplied MPANs in an unusable format this month: duplicates with the LCT Register are "
+                             "matched on postcode, date and capacity only",
+        "LCT_MATCH_EDGE": "Near the start of the matched history: some LCT duplicates may fall outside the comparison window",
+    },
+}
+
+
+def _sha_json(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+HISTORY_COLUMNS = ["row", "technology", "technology_detail", "date", "date_status", "period", "postcode", "scope_status", "lsoa21cd",
+                   "dno", "lad22cd", "laep", "capacity_kw", "capacity_status", "mpan", "mpan_status", "duplicate_of_row",
+                   "unmatched_in_ukpn_district", "installation_type"]
+
+
+def history(store, records=True):
+    """(Heat Pump / Solar PV records, all scopes, in the months owned by active sources; coverage DataFrame).
+    records=False builds coverage from the stored source profiles only (same UKPN, valid-date counts; used by pages)."""
+    owners = store.month_owners()
+    frames, cov = [], []
+    if not records:
+        prof = {s["source_id"]: s["profile"]["ukpn_month_technology"] for s in store.active()}
+    for s in store.active() if records else []:
+        rec = pd.read_csv(store.records_path(s["source_id"]), dtype=str, keep_default_na=False, usecols=HISTORY_COLUMNS)
+        rec = rec[rec.period.isin(s["classification"]["months"]) & rec.technology.isin(K.CANDIDATE_TECHNOLOGIES)]
+        rec = rec.assign(source_id=s["source_id"])
+        frames.append(rec)
+    recs = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["period", "source_id", "technology"])
+    if owners:
+        first, last = min(owners), max(owners)
+        p, end = pd.Period(first, "M"), pd.Period(last, "M")
+        vols = {}
+        while p <= end:
+            m = str(p)
+            sid = owners.get(m)
+            if not records:
+                vols[m] = {t: int(prof[sid].get(f"{m}|{t}", 0)) if sid else 0 for t in K.CANDIDATE_TECHNOLOGIES}
+            else:
+                r = recs[(recs.period == m) & (recs.scope_status == "UKPN") & (recs.date_status == "VALID")] if sid else recs.iloc[0:0]
+                vols[m] = {t: int((r.technology == t).sum()) for t in K.CANDIDATE_TECHNOLOGIES}
+            src = store.source(sid) if sid else None
+            cov.append({"month": m, "source_id": sid or "", "kind": src["classification"]["kind"] if src else "",
+                        "original_filename": src["original_filename"] if src else "",
+                        **{f"ukpn_{t.replace(' ', '_').lower()}": vols[m][t] for t in K.CANDIDATE_TECHNOLOGIES},
+                        "status": "COVERED" if sid else "MISSING", "note": "" if sid else "no registered source for this month"})
+            p += 1
+        for t in K.CANDIDATE_TECHNOLOGIES:
+            col = f"ukpn_{t.replace(' ', '_').lower()}"
+            covered = [c[col] for c in cov if c["status"] == "COVERED"]
+            med = statistics.median(covered) if covered else 0
+            for c in cov:
+                if c["status"] == "COVERED" and med and c[col] < 0.5 * med:
+                    c["status"] = "LOW_VOLUME_FLAG"
+                    c["note"] = (c["note"] + f"{t} {c[col]} < half the median {med:.0f}; ").strip()
+        if cov:
+            cov[-1]["note"] = (cov[-1]["note"] + " latest registered month: completeness not established").strip()
+    return recs, pd.DataFrame(cov)
+
+
+# ------------------------------------------------------------------ candidate
+def default_dfes(repo):
+    d = os.path.join(repo, "dfes", "DFES 2026")
+    return {"Heat Pump": os.path.join(d, "UKPN-domestic-heating-scenarios-LSOA-w-LAEP.xlsx"),
+            "Solar PV": os.path.join(d, "UKPN-rooftop-PV-scenarios-LSOA-w-LAEP UPDATED.xlsx")}
+
+
+def _month_end(m):
+    y, mo = int(m[:4]), int(m[5:])
+    return (dt.date(y + (mo == 12), mo % 12 + 1, 1) - dt.timedelta(days=1)).isoformat()
+
+
+def resolve_paths(store, lct_path=None, published_dir=None, integration_dir=None, dfes_paths=None, ecr_path=None):
+    repo = store.repo_root
+    published_dir = published_dir or os.path.join(repo, "project", "output_processed")
+    return {"lct_path": lct_path or os.path.join(repo, "lct", "LCT Register.csv"), "published_dir": published_dir,
+            "integration_dir": integration_dir or os.path.join(published_dir, "integration"),
+            "dfes_paths": dfes_paths if dfes_paths is not None else default_dfes(repo),
+            "ecr_path": ecr_path or os.path.join(repo, "lct", "ecr_large.csv")}
+
+
+def method_spec():
+    """The methodology definition every candidate is fingerprinted with (approval is given to its SHA-256)."""
+    return {"schema": SCHEMA, "outputs": OUTPUTS_VERSION, "matching": M.METHOD_VERSION, "rules": M.RULES, "policies": list(Y.POLICIES),
+            "dfes_scenario": D.DASHBOARD_SCENARIO, "opening_year": D.OPENING_YEAR, "stock_start": Y.STOCK_START,
+            "lct_lag_days": Y.LCT_LAG_DAYS, "presentation_sha256": _sha_json(PRESENTATION),
+            "decisions_sha256": _sha_json(DECISIONS), "recommended": Y.RECOMMENDED,
+            "sensitivity_windows": list(Y.SENSITIVITY_WINDOWS),
+            "solar_series": {"assumption": C.DOMESTIC_ASSUMPTION, "series": C.SERIES},
+            "solar_connection": {"method": C.METHOD_VERSION, "thresholds_kw": C.THRESHOLDS_KW, "mcs_routes": C.MCS_ROUTES}}
+
+
+def method_sha256():
+    return _sha_json(method_spec())
+
+
+def current_inputs(store, **paths):
+    """(inputs, fingerprint, candidate id) of the candidate the current sources, lookups and files would give; used by
+    publication to prove that a candidate is current."""
+    pth = resolve_paths(store, **paths)
+    active = store.active()
+    sha_or_none = lambda p: sha256_file(p) if p and os.path.exists(p) else None
+    pub = [os.path.join(pth["published_dir"], n) for n in ("dashboard_comparison_dno_monthly.csv", "dashboard_comparison_la.csv",
+                                                             "dashboard_comparison_laep.csv")] + [os.path.join(pth["integration_dir"], "hp_actuals_dno.csv")]
+    inputs = {"sources": sorted(({"sha256": s["sha256"], "months": s["classification"]["months"], "kind": s["classification"]["kind"],
+                                  "records_sha256": s["profile"]["records_sha256"]} for s in active), key=lambda x: x["months"]),
+              "geography_lookups": store.geo.sha,
+              "lct_register_sha256": sha_or_none(pth["lct_path"]),
+              "dfes": {t: sha_or_none(p) for t, p in sorted(pth["dfes_paths"].items())},
+              "ecr_large_sha256": sha_or_none(pth["ecr_path"]),
+              "published": {os.path.basename(p): sha_or_none(p) for p in pub},
+              "method": method_spec()}
+    fp = _sha_json(inputs)
+    months = sorted(store.month_owners())
+    return inputs, fp, (f"MCSC-{months[0]}-{months[-1]}-{fp[:10]}" if months else None)
+
+
+def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_paths=None, ecr_path=None, progress=print):
+    store.ensure()
+    geo = store.geo
+    pth = resolve_paths(store, lct_path, published_dir, integration_dir, dfes_paths, ecr_path)
+    lct_path, published_dir, integration_dir = pth["lct_path"], pth["published_dir"], pth["integration_dir"]
+    dfes_paths, ecr_path = pth["dfes_paths"], pth["ecr_path"]
+    active = store.active()
+    if not active:
+        raise ValueError("no registered MCS sources")
+    progress("assembling history")
+    recs, cov = history(store)
+    # data files identify sources by content (SHA-256), not by workspace-local source ids, so the same files give the
+    # same candidate in any workspace or clone; the id -> sha mapping is in the manifest
+    sid_sha = {s["source_id"]: s["sha256"] for s in active}
+    recs = recs.assign(source_sha256=recs.source_id.map(sid_sha)).drop(columns=["source_id"])
+    cov_out = cov.assign(source_sha256=cov.source_id.map(sid_sha).fillna("")).drop(columns=["source_id"]) if len(cov) else cov
+    pub_file = os.path.join(published_dir, "dashboard_comparison_dno_monthly.csv")
+    pub_la = os.path.join(published_dir, "dashboard_comparison_la.csv")
+    pub_laep = os.path.join(published_dir, "dashboard_comparison_laep.csv")
+    hp_dno = os.path.join(integration_dir, "hp_actuals_dno.csv")
+    inputs, _, _ = current_inputs(store, **pth)
+    fingerprint = _sha_json(inputs)
+    months = sorted(store.month_owners())
+    cid = f"MCSC-{months[0]}-{months[-1]}-{fingerprint[:10]}"
+    final = store.path("candidates", cid)
+    if os.path.exists(os.path.join(final, "manifest.json")):
+        return json.load(open(os.path.join(final, "manifest.json"), encoding="utf-8"))
+    tmp = final + ".partial"
+    if os.path.exists(tmp):
+        import shutil
+        shutil.rmtree(tmp)
+    os.makedirs(tmp)
+    files, qa = {}, []
+
+    def put(name, df):
+        p = os.path.join(tmp, name)
+        df.to_csv(p, index=False, lineterminator="\n")
+        files[name] = sha256_file(p)
+
+    def check(name, ok, detail):
+        qa.append({"check": name, "passed": bool(ok), "detail": detail})
+
+    # ---- observed MCS aggregates (UKPN, valid dates, candidate technologies)
+    progress("aggregating MCS records")
+    r = recs[(recs.scope_status == "UKPN") & (recs.date_status == "VALID") & recs.technology.isin(K.CANDIDATE_TECHNOLOGIES)].copy()
+    r["kw"] = pd.to_numeric(r.capacity_kw, errors="coerce")
+    r["known"] = r.kw.notna()
+    keys = {"lsoa": ["period", "technology", "lsoa21cd", "dno", "lad22cd", "laep"], "la": ["period", "technology", "lad22cd"],
+            "laep": ["period", "technology", "laep"], "dno": ["period", "technology", "dno"]}
+    agg = {}
+    for lvl, k in keys.items():
+        src = r if lvl != "laep" else r[r.laep != ""]
+        g = src.groupby(k, sort=True).agg(installs=("row", "size"), kw_known=("kw", "sum"), installs_capacity_unknown=("known", lambda x: int((~x).sum())),
+                                           exact_duplicate_rows=("duplicate_of_row", lambda x: int((x != "").sum()))).reset_index()
+        g["kw_known"] = g.kw_known.round(6)
+        agg[lvl] = g
+        put(f"monthly_{lvl}.csv", g)
+    tot = lambda df: df.groupby(["period", "technology"]).installs.sum()
+    check("lsoa_equals_dno", tot(agg["lsoa"]).equals(tot(agg["dno"])), "MCS: LSOA totals = DNO totals for every month and technology")
+    check("la_equals_dno", tot(agg["la"]).equals(tot(agg["dno"])), "MCS: LA totals = DNO totals (every UKPN record has an LA)")
+    la_laep = agg["la"].assign(laep=agg["la"].lad22cd.map(lambda l: geo.lad_laep.get(l, "")))
+    via = la_laep[la_laep.laep != ""].groupby(["period", "technology", "laep"]).installs.sum()
+    check("laep_equals_sum_of_las", via.equals(agg["laep"].set_index(["period", "technology", "laep"]).installs), "MCS: each LAEP = sum of its mapped LAs")
+    kw_l, kw_d = agg["lsoa"].groupby(["period", "technology"]).kw_known.sum(), agg["dno"].groupby(["period", "technology"]).kw_known.sum()
+    check("kw_lsoa_equals_dno", ((kw_l - kw_d).abs() < 1e-6).all(), "MCS: known kW reconciles LSOA = DNO")
+    flagged = recs[recs.scope_status == "UKPN_GEOGRAPHY_INCOMPLETE"]
+    put("flagged_records.csv", flagged)
+    check("no_unflagged_geography_gaps", True, f"{len(flagged)} UKPN records without an LA are listed in flagged_records.csv (not dropped silently)")
+    excluded = recs.assign(in_ukpn_postcode_district=recs.unmatched_in_ukpn_district == "Y").groupby(
+        ["technology", "scope_status", "in_ukpn_postcode_district", "date_status"]).size().reset_index(name="rows")
+    put("scope_and_exclusions.csv", excluded)
+    maybe = recs[recs.unmatched_in_ukpn_district == "Y"]
+    put("unmatched_postcodes_in_ukpn_districts.csv", maybe)
+    check("possible_ukpn_losses_reported", True, f"{len(maybe)} Heat Pump / Solar PV records have postcodes missing from the lookup but in "
+          f"UKPN postcode districts (listed, not counted; review or update the lookup)")
+    put("coverage.csv", cov_out)
+    stale = [s["source_id"] for s in active if s.get("profile", {}).get("geography_lookups") != geo.sha]
+    check("sources_use_current_geography", not stale,
+          f"every registered source was analysed with the current geography lookups" if not stale else
+          f"{len(stale)} sources were analysed with other lookups ({', '.join(stale)}): re-analyse them before comparing months")
+
+    # ---- LCT Register (read-only) and installation-level matching
+    progress("reading the LCT Register (read-only)")
+    lct_info, lct = M.load_lct(lct_path, geo)
+    lct_info["sha256"] = inputs["lct_register_sha256"]
+    if lct_info.get("exists"):
+        lu = lct[(lct.scope_status == "UKPN") & (lct.date_status == "VALID")]
+        lct_info["latest_installation_date"] = lu.date.max() if len(lu) else ""
+        last_end = _month_end(months[-1])
+        check("lct_vintage_covers_mcs_history", lct_info["vintage_cutoff"] >= last_end,
+              f"LCT Register vintage {lct_info['latest_modified'] or 'unknown'} vs latest MCS month end {last_end} "
+              f"(an older register would understate LCT evidence for recent months)")
+    else:
+        lct = pd.DataFrame(columns=["source", "record_id", "technology", "technology_raw", "status", "domestic", "date", "period", "date_status",
+                                    "postcode", "scope_status", "lsoa21cd", "dno", "lad22cd", "laep", "native_dno", "mpan", "mpan_status", "kw",
+                                    "capacity_status"])
+        check("lct_register_available", False, f"LCT Register not found at {lct_path}: combined policies equal MCS only")
+    progress("classifying MCS / LCT matches (evidence-based, one-to-one)")
+    mcs_f = M.mcs_frame(r.assign(installation_type=r.get("installation_type", "")))
+    mcs_c, lct_c, acc, allp = M.classify(mcs_f, lct)
+    put("match_pairs.csv", acc)
+    put("match_window_evidence.csv", M.window_evidence(mcs_f, lct))
+    check("one_to_one_assignment", acc.mcs_id.is_unique and acc.lct_id.is_unique,
+          f"{len(acc)} accepted pairs from {len(allp)} candidates; each MCS and LCT record used at most once")
+    l_in = lct_c[(lct_c.scope_status == "UKPN") & (lct_c.date_status == "VALID") & lct_c.period.isin(months)]
+    ov = []
+    for (p_, t_), g in mcs_c.groupby(["period", "technology"]):
+        lg = l_in[(l_in.period == p_) & (l_in.technology == t_)]
+        ov.append({"period": p_, "technology": t_, "mcs_ukpn": len(g), "mcs_mpan_unusable": int((g.mpan_status != "VALID").sum()),
+                   "mcs_confirmed": int((g.match_class == "CONFIRMED").sum()), "mcs_possible": int((g.match_class == "POSSIBLE").sum()),
+                   "mcs_distinct": int((g.match_class == "DISTINCT").sum()), "lct_ukpn": len(lg),
+                   "lct_counted_status": int(lg.status.isin(M.RULES["lct_counted_status"]).sum()),
+                   "lct_confirmed": int((lg.match_class == "CONFIRMED").sum()), "lct_possible": int((lg.match_class == "POSSIBLE").sum()),
+                   "lct_distinct": int((lg.match_class == "DISTINCT").sum()),
+                   "lct_distinct_not_counted_status": int(((lg.match_class == "DISTINCT") & ~lg.status.isin(M.RULES["lct_counted_status"])).sum()),
+                   "lct_utility_scale": int((lg.capacity_status == "UTILITY_SCALE").sum())})
+    put("overlap.csv", pd.DataFrame(ov))
+    lm = l_in.groupby(["period", "technology", "dno", "status", "match_class"]).agg(
+        installs=("record_id", "size"), kw_known=("kw", lambda x: round(float(pd.to_numeric(x).sum()), 6)),
+        installs_capacity_unknown=("kw", lambda x: int(pd.isna(x).sum()))).reset_index()
+    put("lct_register_monthly.csv", lm)
+
+    # ---- policies (side by side; none adopted here)
+    progress("policy totals and reconciliation")
+    inst = Y.installations(mcs_c, lct_c, months)
+    totals = Y.policy_totals(inst)
+    for lvl, df in totals.items():
+        put(f"policy_totals_{lvl}.csv", df)
+    for name, ok, detail in Y.reconcile(totals):
+        check(name, ok, detail)
+    check("utility_scale_excluded_from_small_scale", not inst[inst.utility_scale.astype(bool) & inst[list(Y.POLICIES)].any(axis=1)].shape[0],
+          "no LCT solar record >= 1 MW is counted in any small-scale policy (ECR utility-scale kept separate)")
+    sens = l_in.assign(counted=l_in.status.isin(M.RULES["lct_counted_status"])).groupby(["period", "technology", "status", "match_class", "capacity_status"]).size().reset_index(name="lct_records")
+    put("lct_status_sensitivity.csv", sens)
+    put("published_comparison.csv", Y.published_comparison(totals["dno"], pd.read_csv(pub_file, low_memory=False) if os.path.exists(pub_file) else pd.DataFrame()))
+
+    # ---- matching-window sensitivity, gap-band evidence and same-premises siblings (evidence only; nothing adopted)
+    progress("matching-window sensitivity")
+    wtot, wcls = Y.window_sensitivity(mcs_f, lct, months, known={M.RULES["window_days"]: (inst, totals)})
+    for lvl, df in wtot.items():
+        put(f"window_sensitivity_{lvl}.csv", df)
+    put("window_sensitivity_classes.csv", wcls)
+    wt = wtot["dno"].groupby(["window_days", "policy", "technology"]).installs.sum().unstack("window_days")
+    ws_ = sorted(Y.SENSITIVITY_WINDOWS)
+    a_same = all((wt.loc["A_MCS_ONLY"][w] == wt.loc["A_MCS_ONLY"][ws_[0]]).all() for w in ws_) if "A_MCS_ONLY" in wt.index.get_level_values(0) else True
+    b_mono = all((wt.loc["B_MCS_PLUS_LCT_UNCONFIRMED"][x] >= wt.loc["B_MCS_PLUS_LCT_UNCONFIRMED"][y]).all() for x, y in zip(ws_, ws_[1:])) \
+        if "B_MCS_PLUS_LCT_UNCONFIRMED" in wt.index.get_level_values(0) else True
+    check("window_sensitivity_consistent", a_same and b_mono,
+          f"windows {ws_}: policy A unchanged; policy B never rises as the window widens (wider window = more confirmed duplicates)")
+    put("match_gap_bands.csv", Y.gap_band_evidence(mcs_f, lct))
+    put("premises_siblings.csv", Y.premises_siblings(inst, lct_c, Y.RECOMMENDED["policy"]))
+
+    # ---- local DFES openings (geography-correct) and modelled stock / capacity
+    dfes_info, openings, yearly, stocks, requests = {}, {}, {}, {}, []
+    pub_dno_openings = set()
+    for f_ in (hp_dno, pub_file):
+        if os.path.exists(f_):
+            pf = pd.read_csv(f_, low_memory=False)
+            if "dfes_opening_stock" in pf:
+                pub_dno_openings |= set(pf.dfes_opening_stock.dropna().round(3))
+    pla = pd.read_csv(pub_la, low_memory=False) if os.path.exists(pub_la) else pd.DataFrame()
+    if len(pla) and not {"tech_type", "LAD22CD", "dfes_opening_stock"} <= set(pla.columns):
+        pla = pd.DataFrame()
+    for tech, short, measure in (("Heat Pump", "hp", "installs"), ("Solar PV", "solar", "kw")):
+        path = dfes_paths.get(tech)
+        if not path or not os.path.exists(path):
+            check(f"{short}_dfes_available", False, f"{tech} DFES workbook not found: no local opening, no modelled stock")
+            continue
+        progress(f"{tech}: local DFES opening (LSOA workbook)")
+        try:
+            df, wsha = D.extract(path, tech, cache_dir=store.path("dfes_cache"))
+        except D.DFESError as e:
+            check(f"{short}_dfes_valid", False, str(e))
+            continue
+        dfes_info[tech] = {"path": path, "sha256": wsha, "scenario": D.DASHBOARD_SCENARIO, "opening_year": D.OPENING_YEAR,
+                           "year_convention": "regulatory year: 2024 = Apr 2024 - Mar 2025 (stock at 2025-03-31)",
+                           "unit": D.SPECS[tech]["unit"], "parameters": list(D.SPECS[tech]["parameters"])}
+        op = D.lsoa_opening(df, tech, geo)
+        put(f"{short}_opening_lsoa.csv", op)
+        aggs = {lvl: D.aggregate(op, lvl) for lvl in ("la", "laep", "dno")}
+        for lvl, a in aggs.items():
+            put(f"{short}_opening_{lvl}.csv", a)
+        s_ls = float(op.opening.dropna().sum())
+        s_la, s_dno = float(aggs["la"].opening_available.fillna(0).sum()), float(aggs["dno"].opening_available.fillna(0).sum())
+        laep_via = op[(op.laep != "") & (op.status == "AVAILABLE")].groupby("laep").opening.sum()
+        laep_ok = ((aggs["laep"].set_index("geography").opening_available.fillna(0).reindex(laep_via.index) - laep_via).abs() < 1e-6).all()
+        check(f"{short}_opening_reconciles", abs(s_ls - s_la) < 1e-6 and abs(s_ls - s_dno) < 1e-6 and laep_ok,
+              f"{tech} opening: LSOA {s_ls:,.1f} = LA {s_la:,.1f} = DNO {s_dno:,.1f}; each LAEP = sum of its LSOAs")
+        un = aggs["la"][aggs["la"].status != "COMPLETE"]
+        dnovals = set(aggs["dno"].opening_available.dropna().round(3))
+        la_eq_dno = D.broadcast_suspects(op, aggs)
+        check(f"{short}_no_network_totals_as_local", la_eq_dno.empty,
+              f"{tech}: no LA opening equals a DNO total; {int((op.status != 'AVAILABLE').sum())} LSOAs without DFES opening; "
+              f"{int((un.status == 'PARTIAL').sum())} LAs PARTIAL, {int((un.status == 'UNAVAILABLE').sum())} UNAVAILABLE ({', '.join(un[un.status == 'UNAVAILABLE'].geography)})")
+        put(f"{short}_dfes_scenarios.csv", D.scenario_table(df, tech, geo))
+        if len(pla):
+            pv_ = pla[pla.tech_type == tech].groupby("LAD22CD").dfes_opening_stock.first()
+            cmp_ = aggs["la"][["geography", "status", "opening_available"]].assign(
+                published_opening=lambda x: x.geography.map(pv_),
+                published_is_dno_total=lambda x: x.published_opening.round(3).isin(pub_dno_openings | dnovals))
+            put(f"{short}_opening_vs_published_la.csv", cmp_)
+        stocks[tech] = Y.stock(inst, op, tech, months, measure)
+        put(f"{short}_modelled_{'stock' if measure == 'installs' else 'capacity'}.csv", stocks[tech])
+        openings[tech] = aggs
+        ops = {y: (op if y == D.OPENING_YEAR else D.lsoa_opening(df, tech, geo, year=y)) for y in D.YEARS}
+        yearly[tech] = {y: {lvl: D.aggregate(op_y, lvl) for lvl in ("la", "laep", "dno")} for y, op_y in ops.items()}
+        vc = [c for c in ops[D.OPENING_YEAR].columns if c not in ("LSOA21CD", "dno", "lad22cd", "laep", "status")]
+        put(f"{short}_dfes_lsoa_years.csv", pd.concat([o_[["LSOA21CD", "dno", "lad22cd", "laep", "status", *vc]].assign(year=y)
+                                                       for y, o_ in ops.items()], ignore_index=True))
+        # missing openings (blank-parameter / absent LSOAs) vs genuinely observed zeros, for the DFES data request
+        zero = op[(op.status == "AVAILABLE") & (op.opening == 0)]
+        dfes_info[tech].update(lsoas_available=int((op.status == "AVAILABLE").sum()), lsoas_available_zero=len(zero),
+                               lsoas_unavailable=int((op.status != "AVAILABLE").sum()))
+        miss = op[op.status != "AVAILABLE"]
+        if len(miss):
+            raw = df[df.LSOA21CD.isin(set(miss.LSOA21CD))]
+            yc = [f"y{y}" for y in D.YEARS]
+            src = raw.groupby("LSOA21CD").agg(dfes_rows=("scenario", "size"), dfes_scenarios=("scenario", lambda s: ";".join(sorted(set(s)))),
+                                              dfes_parameters=("parameter", lambda s: ";".join(sorted(set(p or "(blank)" for p in s)))))
+            src["dfes_max_abs_value_all_years"] = raw.groupby("LSOA21CD")[yc].apply(lambda x: float(x.abs().max().max()))
+            ui = inst[inst.technology == tech]
+            for _, m_ in miss.iterrows():
+                c = m_.LSOA21CD
+                s_ = src.loc[c] if c in src.index else None
+                requests.append({"technology": tech, "LSOA21CD": c, "dno": m_.dno, "lad22cd": m_.lad22cd,
+                                 "lad22nm": geo.lsoa.get(c, ("", "", ""))[2], "laep": m_.laep, "status": m_.status,
+                                 "dfes_rows": int(s_.dfes_rows) if s_ is not None else 0,
+                                 "dfes_scenarios": s_.dfes_scenarios if s_ is not None else "",
+                                 "dfes_parameters": s_.dfes_parameters if s_ is not None else "",
+                                 "dfes_max_abs_value_all_years": float(s_.dfes_max_abs_value_all_years) if s_ is not None else None,
+                                 "mcs_installs_in_history": int(((ui.source == "MCS") & (ui.lsoa21cd == c)).sum()),
+                                 "request": "confirm the opening (stock at 2025-03-31) and forecast values for this UKPN LSOA"})
+
+    # ---- ECR utility-scale solar (>= 1 MW), separate from small-scale flows
+    progress("ECR utility-scale solar")
+    try:
+        ecr_info, ecr = E.load(ecr_path, geo)
+    except E.ECRError as e:
+        ecr_info, ecr = {"path": ecr_path, "error": str(e)}, pd.DataFrame()
+        check("ecr_valid", False, str(e))
+    ecr_info["sha256"] = inputs["ecr_large_sha256"]
+    if len(ecr):
+        put("ecr_solar_utility_monthly.csv", E.monthly(ecr, months))
+        ut = lct_c[(lct_c.capacity_status == "UTILITY_SCALE") & lct_c.period.isin(months)]
+        put("lct_solar_utility_scale.csv", E.match_lct(ut, ecr)[["record_id", "period", "date", "status", "dno", "lad22cd", "postcode", "kw", "ecr_match"]])
+    counted = set(inst.record_id[inst[list(Y.POLICIES)].any(axis=1)])
+    ecr_mpans = set(ecr.export_mpan) - {""} if len(ecr) else set()
+    hit = [x for f_ in (mcs_c, lct_c) for x in f_.record_id[f_.record_id.isin(counted) & f_.mpan.isin(ecr_mpans)]]
+    big = inst[inst[list(Y.POLICIES)].any(axis=1) & (inst.technology == "Solar PV") & (inst.kw >= M.RULES["solar_utility_kw"])]
+    check("no_ecr_site_in_small_scale", not hit and big.empty,
+          f"no counted small-scale record (any policy) shares one of the {len(ecr_mpans)} export MPANs of the {len(ecr)} ECR solar sites, and none is "
+          f">= {M.RULES['solar_utility_kw']:.0f} kW" + (f"; found {len(hit)} MPAN matches, {len(big)} records >= 1 MW" if hit or not big.empty else ""))
+    periods = Y.period_flags(months, cov, mcs_c, lct_info.get("vintage_cutoff", ""), months[0])
+    put("periods.csv", periods)
+    if requests:
+        put("dfes_opening_requests.csv", pd.DataFrame(requests))
+
+    # ---- Solar PV G98 / G99 / UNKNOWN (AC capacity and phase; never DC kWp), separate from ECR utility scale
+    progress("Solar PV G98 / G99 classification")
+    gen = C.load_lct_generation(lct_path)
+    routes = C.mcs_routes(store, active)
+    sol = C.classify_solar(inst, routes, gen)
+    sol["dfes_band"] = C.size_band(sol)
+    sol = C.assign_series(sol, set(mcs_c.record_id[mcs_c.exact_duplicate.astype(bool)]))
+    keep = ["source", "record_id", "period", "lsoa21cd", "dno", "lad22cd", "laep", "kw", "match_class", "partner", *Y.POLICIES,
+            "mcs_route", "phase", "own_ac_kw", "aggregate_ac_kw", "aggregate_complete", "ac_class", "ac_basis",
+            "connection_class", "connection_basis", "connection_flags", "g98_if_notify_accepted", "dfes_band",
+            "solar_series", "uncertain_match"]
+    put("solar_connection_records.csv", sol[keep])
+    ctot = C.class_totals(sol, Y.POLICIES, Y.LEVELS)
+    for lvl, df in ctot.items():
+        put(f"solar_connection_totals_{lvl}.csv", df)
+    ok_c = True
+    for lvl, keys in Y.LEVELS.items():
+        a = ctot[lvl].groupby(["policy", "period", *keys])[["installs", "kw_known"]].sum()
+        b = totals[lvl][totals[lvl].technology == "Solar PV"].groupby(["policy", "period", *keys])[["installs", "kw_known"]].sum()
+        ok_c &= a.index.equals(b.index) and (a.installs == b.installs).all() and ((a.kw_known - b.kw_known).abs() < 1e-6).all()
+    check("solar_connection_reconciles", ok_c, "Solar PV G98 + G99 + UNKNOWN = small-scale policy totals for every policy, month and "
+          "LSOA / LA / LAEP / DNO (installs, kW); ECR utility scale is outside both")
+    ms = sol[sol.source == "MCS"]
+    joined = int((ms.mcs_route != "").sum())
+    check("mcs_connection_route_joined", joined == len(ms), f"{joined:,} of {len(ms):,} counted MCS solar records joined to their "
+          f"'Connection To Electricity' value by source row")
+    dc = sol[(sol.connection_basis == "AC_THRESHOLD") & (sol.source == "MCS") & (sol.match_class != "CONFIRMED")]
+    check("no_dc_capacity_used_for_threshold", dc.empty, "the G98/G99 thresholds are applied only to LCT notification AC ratings "
+          "(own record or CONFIRMED partner); MCS kWp is never compared with them")
+    val = sol[(sol.source == "MCS") & sol.ac_class.isin(["G98", "G99"])]
+    ev_rows = [{"view": "route_vs_ac_evidence", "a": r, "b": c, "records": int(n)}
+               for (r, c), n in val.groupby(["mcs_route", "ac_class"]).size().items()]
+    for p in Y.POLICIES:
+        x = sol[sol[p].astype(bool)]
+        ev_rows += [{"view": f"basis|{p}", "a": c, "b": b, "records": int(n)} for (c, b), n in x.groupby(["connection_class", "connection_basis"]).size().items()]
+        ev_rows += [{"view": f"flags|{p}", "a": f, "b": "", "records": int(n)} for f, n in x[x.connection_flags != ""].connection_flags.value_counts().items()]
+        ev_rows += [{"view": f"dfes_band|{p}", "a": c, "b": b, "records": len(g), "kw_known": round(float(g.kw.sum()), 3),
+                     "ac_kw_known": round(float(pd.to_numeric(g.own_ac_kw, errors="coerce").sum()), 3)}
+                    for (c, b), g in x[x.period >= Y.STOCK_START].groupby(["connection_class", "dfes_band"])]
+    put("solar_connection_evidence.csv", pd.DataFrame(ev_rows))
+    put("solar_g98_dfes_comparison.csv", C.dfes_comparison(yearly.get("Solar PV", {}), sol, Y.RECOMMENDED["policy"], Y.STOCK_START))
+
+    # ---- dashboard solar series: domestic rooftop (all MCS) + separately reported LCT additions (user-approved assumption)
+    stot = C.series_totals(sol, Y.LEVELS)
+    for lvl, df in stot.items():
+        put(f"solar_series_totals_{lvl}.csv", df)
+    sv = lambda lvl: stot[lvl].groupby(["solar_series", "period"])[["installs", "kw_known"]].sum()
+    ok_s = all(sv(l_).index.equals(sv("dno").index) and ((sv(l_) - sv("dno")).abs() < 1e-6).all().all() for l_ in ("lsoa", "la"))
+    ls_ = stot["lsoa"][stot["lsoa"].laep != ""].groupby(["solar_series", "period", "laep"]).installs.sum()
+    ok_s &= ls_.sort_index().equals(stot["laep"].set_index(["solar_series", "period", "laep"]).installs.sort_index())
+    check("solar_series_reconciles", ok_s, "every solar series: LSOA = LA = DNO (installs, kW) and each LAEP = sum of its LSOAs, every month")
+    pa = totals["dno"][(totals["dno"].technology == "Solar PV")].groupby("policy").installs.sum()
+    st_ = stot["dno"].groupby("solar_series").installs.sum()
+    get = lambda k: int(st_.get(k, 0))
+    ms_ = sol[sol.source == "MCS"]
+    ok_dom = (ms_.solar_series != "").all() and get("DOMESTIC_ROOFTOP_MCS") + int((ms_.solar_series == "MCS_EXACT_DUPLICATE").sum()) == int(pa.get("A_MCS_ONLY", 0))
+    check("domestic_rooftop_includes_every_mcs_record", ok_dom,
+          f"domestic rooftop PV = all {get('DOMESTIC_ROOFTOP_MCS'):,} in-scope MCS solar records, whatever their G98/G99 class "
+          f"({int((ms_.solar_series == 'MCS_EXACT_DUPLICATE').sum()):,} exact duplicate rows within a file excluded); class UNKNOWN never excludes")
+    add = get("LCT_ADDITIONAL_G98") + get("LCT_ADDITIONAL_G99") + get("LCT_ADDITIONAL_UNKNOWN")
+    ok_b = add == int(pa.get("B_MCS_PLUS_LCT_UNCONFIRMED", 0)) - int(pa.get("A_MCS_ONLY", 0)) and         get("BROADER_SMALL_SCALE") == get("DOMESTIC_ROOFTOP_MCS") + get("LCT_ADDITIONAL_G98")
+    check("lct_additions_follow_policy_b", ok_b, f"LCT additions G98 {get('LCT_ADDITIONAL_G98'):,} + G99 {get('LCT_ADDITIONAL_G99'):,} + UNKNOWN "
+          f"{get('LCT_ADDITIONAL_UNKNOWN'):,} = Policy B minus MCS; broader small-scale = domestic + LCT G98")
+    put("solar_series_dfes_comparison.csv", C.series_dfes(yearly.get("Solar PV", {}), stot["dno"], Y.STOCK_START))
+
+    # ---- staging preview of the proposed policy in dashboard terms (not published; publication needs sign-off)
+    progress("recommended-policy staging preview")
+    rec = Y.recommended_series(totals, stocks, openings, yearly, periods, Y.RECOMMENDED["policy"], months)
+    rec = {lvl: df[df.technology == "Heat Pump"].reset_index(drop=True) for lvl, df in rec.items()}   # solar: recommended_solar_*
+    for lvl, df in rec.items():
+        put(f"recommended_{lvl}_monthly.csv", df)
+    for lvl, df in C.series_staging(stot, yearly.get("Solar PV", {}), periods, months, Y.STOCK_START).items():
+        put(f"recommended_solar_{lvl}_monthly.csv", df)
+    pb = Y.RECOMMENDED["policy"]
+    for lvl, key in (("dno", "dno"), ("la", "lad22cd"), ("laep", "laep")):
+        g = ctot[lvl][(ctot[lvl].policy == pb) & (ctot[lvl].period >= Y.STOCK_START)].rename(columns={key: "geography"})
+        g = g.drop(columns=[k for k in Y.LEVELS[lvl] if k != key and k in g.columns]).sort_values(["connection_class", "geography", "period"])
+        g["regulatory_year"] = g.period.map(Y.regulatory_year)
+        for c in ("installs", "kw_known", "ac_kw_known"):
+            g[f"fy_cumulative_{c}"] = g.groupby(["connection_class", "geography", "regulatory_year"])[c].cumsum().round(6)
+        put(f"recommended_solar_connection_{lvl}_monthly.csv", g.reset_index(drop=True))
+    rs = lambda lvl: rec[lvl].groupby(["technology", "period"])[["installs", "kw_known"]].sum()
+    ok_rec = all(((rs(l_) - rs("dno")).abs() < 1e-6).all().all() for l_ in ("la",)) and \
+        (rs("laep").reindex(rs("dno").index, fill_value=0) <= rs("dno") + 1e-6).all().all()
+    pol = totals["dno"][(totals["dno"].policy == Y.RECOMMENDED["policy"]) & (totals["dno"].period >= Y.STOCK_START) & (totals["dno"].technology == "Heat Pump")]
+    ok_tot = abs(pol.installs.sum() - rec["dno"].installs.sum()) < 1e-6
+    check("recommended_series_reconciles", ok_rec and ok_tot,
+          f"Heat Pump {Y.RECOMMENDED['policy']} staging series: LA = DNO, LAEP <= DNO and DNO = policy totals for every month from {Y.STOCK_START}")
+
+    put("qa.csv", pd.DataFrame(qa))
+    manifest = {"schema": SCHEMA, "candidate_id": cid, "created_at": now(), "status": "DRAFT (not publishable)",
+                "technologies": list(K.CANDIDATE_TECHNOLOGIES), "months": months, "inputs": inputs, "input_fingerprint": fingerprint,
+                "source_ids_in_this_workspace": {sid: sid_sha[sid] for sid in sorted(sid_sha)},
+                "lct_register": lct_info, "dfes": dfes_info, "ecr": ecr_info, "policies": Y.POLICIES, "matching_rules": M.RULES,
+                "geography_checks": geo.checks(), "files_sha256": files,
+                "data_sha256": _sha_json({k: v for k, v in files.items()}),
+                "qa": {"passed": sum(q["passed"] for q in qa), "total": len(qa)},
+                "coverage": {"missing_months": [c for c in cov.month[cov.status == "MISSING"]] if len(cov) else [],
+                             "low_volume_months": [c for c in cov.month[cov.status == "LOW_VOLUME_FLAG"]] if len(cov) else []},
+                "method_sha256": method_sha256(),
+                "outstanding_decisions": DECISIONS,
+                "solar_series": {"assumption": C.DOMESTIC_ASSUMPTION, "series": C.SERIES,
+                                 "dfes_proxy": "DFES 2026 HolisticTransition <=4 kW rooftop band (domestic and broader series)"},
+                "recommended": Y.RECOMMENDED,
+                "presentation": PRESENTATION,
+                "publication": "Disabled: methodology sign-off, release protections and user approval are not yet in place."}
+    manifest["seal_sha256"] = _sha_json({k: v for k, v in manifest.items() if k != "created_at"})
+    with open(os.path.join(tmp, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=1, default=str)
+    replace_with_retry(tmp, final)
+    store.event("candidate_built", None, candidate_id=cid, months=months, data_sha256=manifest["data_sha256"])
+    return manifest
+
+
+def load(store, cid):
+    if not cid.startswith("MCSC-") or "/" in cid or "\\" in cid or ".." in cid:
+        raise ValueError("invalid candidate id")
+    d = store.path("candidates", cid)
+    man = json.load(open(os.path.join(d, "manifest.json"), encoding="utf-8"))
+    bad = [n for n, h in man["files_sha256"].items() if sha256_file(os.path.join(d, n)) != h]
+    return man, d, bad
+
+
+def candidates(store):
+    d = store.path("candidates")
+    out = []
+    for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        p = os.path.join(d, n, "manifest.json")
+        if n.startswith("MCSC-") and os.path.exists(p):
+            out.append(json.load(open(p, encoding="utf-8")))
+    return sorted(out, key=lambda m: m["created_at"], reverse=True)

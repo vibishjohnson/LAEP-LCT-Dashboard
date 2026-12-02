@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}MCS Sources — LCT Data Manager{% endblock %}
+{% block extra_css %}
+<style>
+    table.grid { width: 100%; border-collapse: collapse; font-size: 0.85em; }
+    table.grid th, table.grid td { border-bottom: 1px solid #eee; padding: 6px 8px; text-align: left; vertical-align: top; }
+    table.grid th { background: #fafafa; color: #555; }
+    .num { text-align: right !important; font-variant-numeric: tabular-nums; }
+    .muted { color: #777; font-size: 0.85em; }
+    .steps { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .step { padding: 6px 12px; border-radius: 4px; background: #eef0fb; color: #5568d3; font-weight: 600; font-size: 0.85em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 0.8em; font-weight: 700; background: #eee; }
+    .b-ok { background: #d4edda; color: #155724; } .b-bad { background: #f8d7da; color: #721c24; } .b-wait { background: #fff3cd; color: #856404; }
+    .alert { padding: 10px 12px; border-radius: 4px; margin: 10px 0; font-size: 0.9em; }
+    .alert.info { background: #e8ebfb; border-left: 3px solid #667eea; } .alert.err { background: #ffe6e6; border-left: 3px solid #cc0000; }
+    button { padding: 7px 12px; border: none; border-radius: 4px; cursor: pointer; font-weight: 600; background: #667eea; color: white; }
+    button.secondary { background: #888; } button:disabled { background: #bbb; cursor: not-allowed; }
+    input[type=text], select { padding: 5px; font-size: 0.85em; }
+    pre#out { background: #f7f7f7; padding: 8px; font-size: 0.8em; max-height: 260px; overflow: auto; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="card">
+    <h2>MCS installation sources (Heat Pump, Solar PV)</h2>
+    <div class="steps"><span class="step">1 Upload files</span><span class="step">2 Review technology and months</span><span class="step">3 Classify if needed</span>
+        <span class="step">4 Register</span><span class="step">5 Generate draft candidate</span><span class="step">6 Review changes</span></div>
+    <div class="alert info">Uploaded files are stored unchanged (SHA-256) in an isolated workspace and analysed record by record. Nothing here changes the
+        dashboard: candidates are drafts and <strong>publication is disabled</strong> until the corrected technology rules, release protections and
+        approval are in place. Each month is owned by one registered source; a revised file must be registered explicitly as a replacement.</div>
+    <h3>Upload MCS files</h3>
+    <p><input type="file" id="files" multiple accept="{{ allowed }}"> <button id="upload">Upload and analyse</button>
+        <span class="muted">Accepted: {{ allowed }}; up to {{ max_mb }} MB each. Identical files are recognised, never stored twice.</span></p>
+    <pre id="out" style="display:none"></pre>
+</div>
+
+<div class="card">
+    <h2>Sources</h2>
+    <table class="grid"><tr><th>Source</th><th>File</th><th>Status</th><th>Kind / months</th><th class="num">Rows</th><th class="num">UKPN</th>
+        <th>Technologies</th><th>Flags</th><th>Actions</th></tr>
+    {% for s in sources|reverse %}{% set p = s.profile or {} %}{% set c = s.classification or s.proposed_classification or {} %}
+    <tr>
+        <td><a href="/mcs-sources/{{ s.source_id }}">{{ s.source_id }}</a><div class="muted">{{ s.sha256[:16] }} · {{ s.uploaded_at }}</div></td>
+        <td>{{ s.original_filename }}</td>
+        <td><span class="badge {{ 'b-ok' if s.status == 'REGISTERED' else ('b-bad' if s.status in ('INVALID','REJECTED') else 'b-wait') }}">{{ s.status }}</span>
+            {% if s.superseded_by %}<div class="muted">by {{ s.superseded_by }}</div>{% endif %}</td>
+        <td>{{ c.kind }}<div class="muted">{{ (c.months or [])|join(', ') }}</div>{% if c.reasons %}<div class="muted">{{ c.reasons|join('; ') }}</div>{% endif %}</td>
+        <td class="num">{{ '{:,}'.format(p.rows) if p.rows is not none else '' }}</td>
+        <td class="num">{{ '{:,}'.format(p.ukpn.rows) if p.ukpn else '' }}</td>
+        <td class="muted">{% for t, n in (p.technologies or {}).items() %}{{ t }} {{ '{:,}'.format(n) }}<br>{% endfor %}</td>
+        <td class="muted">{{ (p.flags or [])|join('; ') }}{% if s.error %}<div style="color:#a00">{{ s.error }}</div>{% endif %}</td>
+        <td>
+        {% if s.status == 'NEEDS_CLASSIFICATION' or s.status == 'ANALYSED' %}
+            <div><select id="kind-{{ s.source_id }}"><option>MONTHLY_EXTRACT</option><option>MULTI_MONTH_EXTRACT</option><option>CUMULATIVE_SNAPSHOT</option></select>
+            <input type="text" id="months-{{ s.source_id }}" value="{{ (c.months or [])|join(',') }}" size="18" title="months YYYY-MM, comma separated"></div>
+            <div><input type="text" id="reason-{{ s.source_id }}" placeholder="reason" size="18"> <button class="secondary" onclick="classify('{{ s.source_id }}')">Classify</button></div>
+        {% endif %}
+        {% if s.status == 'ANALYSED' %}
+            {% set clash = [] %}{% for m in (c.months or []) %}{% if owners.get(m) %}{% set _ = clash.append(owners[m]) %}{% endif %}{% endfor %}
+            {% if clash %}<div class="muted">overlaps {{ clash|unique|join(', ') }}</div>
+                <input type="text" id="rreason-{{ s.source_id }}" placeholder="replacement reason" size="18">
+                <button onclick="register('{{ s.source_id }}', {{ clash|unique|list|tojson }})">Register as replacement</button>
+            {% else %}<button onclick="register('{{ s.source_id }}', [])">Register</button>{% endif %}
+        {% endif %}
+        {% if s.status not in ('REGISTERED', 'SUPERSEDED', 'REJECTED') %}<button class="secondary" onclick="reject('{{ s.source_id }}')">Reject</button>{% endif %}
+        </td>
+    </tr>
+    {% else %}<tr><td colspan="9" class="muted">No MCS sources uploaded yet.</td></tr>{% endfor %}
+    </table>
+</div>
+
+<div class="card">
+    <h2>Registered history and coverage</h2>
+    <table class="grid"><tr><th>Month</th><th>Source</th><th>Kind</th><th class="num">UKPN Heat Pump</th><th class="num">UKPN Solar PV</th><th>Status</th><th>Note</th></tr>
+    {% for c in coverage %}<tr><td>{{ c.month }}</td><td class="muted">{{ c.source_id }}</td><td>{{ c.kind }}</td>
+        <td class="num">{{ c.ukpn_heat_pump }}</td><td class="num">{{ c.ukpn_solar_pv }}</td>
+        <td><span class="badge {{ 'b-ok' if c.status == 'COVERED' else 'b-wait' }}">{{ c.status }}</span></td><td class="muted">{{ c.note }}</td></tr>
+    {% else %}<tr><td colspan="7" class="muted">No registered sources.</td></tr>{% endfor %}
+    </table>
+</div>
+
+<div class="card">
+    <h2>Draft candidates</h2>
+    <p><button id="build" {{ 'disabled' if not owners }}>Generate draft candidate from registered sources</button>
+        <span id="jobstate" class="muted">{{ job.state }} {{ job.stage or '' }} {{ job.error or '' }}</span></p>
+    <table class="grid"><tr><th>Candidate</th><th>Months</th><th>QA</th><th>Status</th><th>Created</th></tr>
+    {% for m in candidates %}<tr><td><a href="/mcs-candidates/{{ m.candidate_id }}">{{ m.candidate_id }}</a></td><td>{{ m.months[0] }} – {{ m.months[-1] }}</td>
+        <td>{{ m.qa.passed }}/{{ m.qa.total }}</td><td>{{ m.status }}</td><td class="muted">{{ m.created_at }}</td></tr>
+    {% else %}<tr><td colspan="5" class="muted">None yet.</td></tr>{% endfor %}
+    </table>
+    <p class="muted">Publish: <button disabled>Publish (disabled)</button> — not available until the corrected Heat Pump / Solar PV rules, release protections and approval exist.</p>
+</div>
+{% endblock %}
+{% block extra_js %}
+<script>
+const out = document.getElementById('out');
+function show(x) { out.style.display = 'block'; out.textContent = typeof x === 'string' ? x : JSON.stringify(x, null, 1); }
+async function post(url, body) {
+    const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+    const j = await r.json(); if (!r.ok || j.ok === false) { show(j); throw new Error(j.error || r.status); } return j;
+}
+function who() { return prompt('Your name (recorded in the audit trail)'); }
+document.getElementById('upload').onclick = async () => {
+    const fs = document.getElementById('files').files; if (!fs.length) return;
+    const fd = new FormData(); for (const f of fs) fd.append('files', f);
+    show('Uploading and analysing ' + fs.length + ' file(s)...');
+    const r = await fetch('/api/mcs/upload', {method: 'POST', body: fd}); show(await r.json()); setTimeout(() => location.reload(), 1500);
+};
+async function classify(id) {
+    const by = who(); if (!by) return;
+    await post(`/api/mcs/${id}/classify`, {kind: document.getElementById('kind-' + id).value, months: document.getElementById('months-' + id).value,
+        reason: document.getElementById('reason-' + id).value, by}); location.reload();
+}
+async function register(id, replaces) {
+    const by = who(); if (!by) return;
+    const el = document.getElementById('rreason-' + id);
+    await post(`/api/mcs/${id}/register`, {by, replaces, reason: el ? el.value : null}); location.reload();
+}
+async function reject(id) {
+    const reason = prompt('Reason for rejecting this file'); if (!reason) return;
+    await post(`/api/mcs/${id}/reject`, {reason, by: who()}); location.reload();
+}
+document.getElementById('build').onclick = async () => {
+    await post('/api/mcs/candidates', {});
+    const poll = setInterval(async () => {
+        const j = await (await fetch('/api/mcs/candidates/status')).json();
+        document.getElementById('jobstate').textContent = `${j.state} ${j.stage || ''} ${j.error || ''}`;
+        if (j.state !== 'RUNNING') { clearInterval(poll); if (j.candidate_id) location.href = '/mcs-candidates/' + j.candidate_id; }
+    }, 2000);
+};
+</script>
+{% endblock %}

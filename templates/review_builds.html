@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Data Status and Review Builds — LCT Data Manager{% endblock %}
+{% block extra_css %}
+<style>
+    table.grid { width: 100%; border-collapse: collapse; font-size: 0.85em; }
+    table.grid th, table.grid td { border-bottom: 1px solid #eee; padding: 4px 6px; text-align: left; vertical-align: top; }
+    table.grid th { background: #fafafa; color: #555; } .muted { color: #777; font-size: 0.85em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 0.8em; font-weight: 700; background: #eee; }
+    .b-ok { background: #d4edda; color: #155724; } .b-wait { background: #fff3cd; color: #856404; } .b-bad { background: #f8d7da; color: #721c24; }
+    code { background: #f4f4f4; padding: 1px 4px; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="card">
+    <h2>Data status <span class="badge b-wait">read-only · review builds never publish</span></h2>
+    <p class="muted">Checked {{ s.generated_at }}. Upload new data on the source pages, build new candidates, then build a review dashboard below.
+        Step-by-step instructions: <code>HOW_TO_UPDATE_DATA.md</code> in the project folder.</p>
+    {% for w in s.warnings %}<p><span class="badge b-wait">ACTION</span> {{ w }}</p>{% endfor %}
+    <table class="grid"><tr><th>Technology</th><th>Source</th><th>Vintage</th><th>Latest period</th><th>Status</th><th>Refresh</th><th>Where to update</th></tr>
+    {% for r in s.rows %}<tr><td>{{ r.technology }}</td><td>{{ r.source }}</td><td class="muted">{{ r.vintage or '' }}</td><td>{{ r.latest or '—' }}</td>
+        <td>{{ r.state }}</td><td>{% if r.refresh %}<span class="badge {{ 'b-ok' if r.refresh == 'OK' else 'b-wait' }}">{{ r.refresh }}</span>{% endif %}</td>
+        <td class="muted">{{ r.where }}</td></tr>{% endfor %}</table>
+</div>
+<div class="card"><h2>Candidates (sealed review candidates — not approved for publication)</h2>
+<h3>MCS (Heat Pump + Solar PV)</h3>
+<table class="grid"><tr><th>Candidate</th><th>Built</th><th>Months</th><th>QA</th><th>Intact</th><th>Current sources</th><th>Provisional months</th></tr>
+{% for c in s.candidates.mcs %}<tr><td>{{ c.id }}</td><td class="muted">{{ c.created }}</td><td>{{ c.months }}</td>
+    <td><span class="badge {{ 'b-ok' if c.qa_ok else 'b-bad' }}">{{ c.qa }}</span></td><td><span class="badge {{ 'b-ok' if c.intact else 'b-bad' }}">{{ 'yes' if c.intact else 'NO' }}</span></td>
+    <td><span class="badge {{ 'b-ok' if c.current else 'b-wait' }}">{{ 'current' if c.current else 'stale' }}</span></td><td class="muted">{{ c.provisional }}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">No MCS candidates — build one on <a href="/mcs-sources">MCS SOURCES</a>.</td></tr>{% endfor %}</table>
+<h3>EV chargers</h3>
+<table class="grid"><tr><th>Candidate</th><th>Built</th><th>Months</th><th>QA</th><th>Intact</th><th>Current sources</th><th>LCT vintage</th><th>ZapMap listed to</th></tr>
+{% for c in s.candidates.chargers %}<tr><td>{{ c.id }}</td><td class="muted">{{ c.created }}</td><td>{{ c.months }}</td>
+    <td><span class="badge {{ 'b-ok' if c.qa_ok else 'b-bad' }}">{{ c.qa }}</span></td><td><span class="badge {{ 'b-ok' if c.intact else 'b-bad' }}">{{ 'yes' if c.intact else 'NO' }}</span></td>
+    <td><span class="badge {{ 'b-ok' if c.current else 'b-wait' }}">{{ 'current' if c.current else 'stale' }}</span></td><td>{{ c.lct_vintage }}</td><td>{{ c.zapmap }}</td></tr>
+{% else %}<tr><td colspan="8" class="muted">No charger candidates — build one on <a href="/ev-chargers">EV CHARGERS</a>.</td></tr>{% endfor %}</table>
+<p class="muted">EV vehicles (C1 actuals and the SMMT nowcast) are always taken from the current live release files; they are refreshed through their
+    own guarded release pages, never from here.</p>
+</div>
+<div class="card"><h2>Build Latest Review Dashboard</h2>
+<p class="muted">Writes a new folder <code>review_build\dm_&lt;timestamp&gt;\</code> (never overwrites), runs the embedded-data QA and writes the review
+    documents. It does not publish, change the live dashboard, release pins or candidates. Only intact, QA-passed candidates built from the current
+    sources are accepted.</p>
+<form id="bf" onsubmit="return go(event)">
+    <p>MCS candidate: <select name="mcs" id="mcs">{% for c in s.candidates.mcs if c.qa_ok and c.intact %}<option value="{{ c.id }}">{{ c.id }} ({{ c.months }}{{ '' if c.current else ', STALE' }})</option>{% endfor %}</select></p>
+    <p>Charger candidate: <select name="chg" id="chg">{% for c in s.candidates.chargers if c.qa_ok and c.intact %}<option value="{{ c.id }}">{{ c.id }} ({{ c.months }}{{ '' if c.current else ', STALE' }})</option>{% endfor %}</select></p>
+    <p>Type the MCS candidate id to confirm: <input id="cm" size="40"> &nbsp; Type the charger candidate id: <input id="cc" size="40"></p>
+    <p><label><input type="checkbox" id="ro"> I understand this is an internal review build of unapproved candidates, not a publication.</label></p>
+    <button type="submit">Build Latest Review Dashboard</button>
+</form>
+<pre id="job" class="muted" style="white-space:pre-wrap">{{ job | tojson(indent=1) }}</pre>
+<p class="muted">A successful build is <strong>not</strong> a browser test. To browser-test it (headless Edge, offline), run in the project folder:
+    <code>python -m data_manager.review_browser_test review_build\&lt;folder&gt;</code> then <code>python -m data_manager.review_docs review_build\&lt;folder&gt;</code>.</p>
+</div>
+<div class="card"><h2>Review builds</h2>
+<table class="grid"><tr><th>Folder</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th></tr>
+{% for b in s.builds %}<tr><td>{{ b.folder }}</td><td>{{ b.version }}</td><td class="muted">{{ b.built_at }}</td><td class="muted">{{ b.mcs }}</td><td class="muted">{{ b.chargers }}</td>
+    <td class="muted">{% if b.cutoffs %}HP {{ b.cutoffs.hp_actual }} · PV {{ b.cutoffs.solar_actual }} · EV {{ b.cutoffs.ev_actual }}{% endif %}</td>
+    <td>{{ b.data_qa }}</td><td>{{ b.browser }}</td><td class="muted">{{ b.sha256 }}</td></tr>{% endfor %}</table>
+</div>
+<script>
+async function go(e) {
+    e.preventDefault();
+    const body = { mcs_candidate: document.getElementById('mcs').value, charger_candidate: document.getElementById('chg').value,
+                   confirm_mcs: document.getElementById('cm').value.trim(), confirm_chargers: document.getElementById('cc').value.trim(),
+                   confirm_review_only: document.getElementById('ro').checked };
+    const r = await fetch('/api/review/build', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    document.getElementById('job').textContent = JSON.stringify(j, null, 1);
+    if (j.ok) poll();
+    return false;
+}
+async function poll() {
+    const j = await (await fetch('/api/review/build/status')).json();
+    document.getElementById('job').textContent = JSON.stringify(j, null, 1);
+    if (j.state === 'RUNNING') setTimeout(poll, 3000);
+}
+</script>
+{% endblock %}

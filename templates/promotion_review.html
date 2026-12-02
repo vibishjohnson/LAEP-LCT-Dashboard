@@ -56,8 +56,14 @@
                 <h2>Candidate to Promote</h2>
                 <div class="info-row">
                     <div class="info-item"><strong>Run ID</strong><span>{{ run_id }}</span></div>
-                    <div class="info-item"><strong>New DfT Vintage</strong><span>{{ metadata.new_vintage or 'Unknown' }}</span></div>
+                    <div class="info-item"><strong>Type</strong><span>{% if metadata.get('type') == 'nowcast' %}SMMT Nowcast{% else %}DfT Update{% endif %}</span></div>
                 </div>
+                {% if metadata.get('type') != 'nowcast' %}
+                <div class="info-row">
+                    <div class="info-item"><strong>Old DfT Vintage</strong><span>{{ metadata.get('old_vintage', current_vintage) }}</span></div>
+                    <div class="info-item"><strong>New DfT Vintage</strong><span>{{ metadata.get('new_vintage', 'Unknown') }}</span></div>
+                </div>
+                {% endif %}
 
                 <div style="margin-top: 15px;">
                     <h3 style="font-size: 14px; margin-bottom: 10px;">Validation Status</h3>
@@ -86,16 +92,94 @@
                 </div>
             </div>
 
+            {% if candidate_type == 'nowcast' %}
             <div class="section">
-                <h2>SMMT Impact</h2>
+                <h2>📊 SMMT Nowcast Impact</h2>
+                <p style="font-size: 14px; margin-bottom: 10px;">SMMT-only allocation (no new DfT data):</p>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom: 15px;">
+                    <div style="background: #f9f9f9; padding: 12px; border-radius: 4px;">
+                        <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">Authoritative DfT</strong>
+                        <div style="font-size: 16px; font-weight: 600;">{{ metadata.get('dft_vintage', '31 March 2026') }}</div>
+                    </div>
+                    <div style="background: #f9f9f9; padding: 12px; border-radius: 4px;">
+                        <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">Nowcast Period</strong>
+                        <div style="font-size: 16px; font-weight: 600;">{{ metadata.get('nowcast_start', '30 April 2026') }} → {{ metadata.get('nowcast_end', '31 August 2026') }}</div>
+                    </div>
+                </div>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 15px; margin-bottom: 15px;">
+                    <div style="background: #f9f9f9; padding: 12px; border-radius: 4px;">
+                        <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">BEV Share</strong>
+                        <div style="font-size: 16px; font-weight: 600;">{{ "%.6f%%" % (metadata.get('bev_share', 0) * 100) }}</div>
+                    </div>
+                    <div style="background: #f9f9f9; padding: 12px; border-radius: 4px;">
+                        <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">PHEV Share</strong>
+                        <div style="font-size: 16px; font-weight: 600;">{{ "%.6f%%" % (metadata.get('phev_share', 0) * 100) }}</div>
+                    </div>
+                    <div style="background: #f9f9f9; padding: 12px; border-radius: 4px;">
+                        <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">Mar Stock</strong>
+                        <div style="font-size: 16px; font-weight: 600;">{{ "{:,}".format(metadata.get('march_stock', 0)) }}</div>
+                    </div>
+                </div>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom: 15px;">
+                    <div style="background: #f9f9f9; padding: 12px; border-radius: 4px;">
+                        <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">Apr-Aug Additions</strong>
+                        <div style="font-size: 16px; font-weight: 600;">{{ "{:,}".format(metadata.get('april_august_additions', 0)) }}</div>
+                    </div>
+                    <div style="background: #f9f9f9; padding: 12px; border-radius: 4px;">
+                        <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">Aug Provisional Stock</strong>
+                        <div style="font-size: 16px; font-weight: 600;">{{ "{:,}".format(metadata.get('august_stock', 0)) }}</div>
+                    </div>
+                </div>
+
+                <div style="background: #f9f9f9; padding: 12px; border-radius: 4px; margin-bottom: 15px;">
+                    <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">August 2026 DNO Stock</strong>
+                    <table style="font-size: 13px;">
+                        <tr>
+                            <td><strong>EPN</strong></td>
+                            <td style="text-align: right;">{{ "{:,}".format(metadata.get('august_dno', {}).get('EPN', 0)) }}</td>
+                        </tr>
+                        <tr>
+                            <td><strong>LPN</strong></td>
+                            <td style="text-align: right;">{{ "{:,}".format(metadata.get('august_dno', {}).get('LPN', 0)) }}</td>
+                        </tr>
+                        <tr>
+                            <td><strong>SPN</strong></td>
+                            <td style="text-align: right;">{{ "{:,}".format(metadata.get('august_dno', {}).get('SPN', 0)) }}</td>
+                        </tr>
+                        <tr style="background: #ffffcc; font-weight: 600;">
+                            <td><strong>UKPN</strong></td>
+                            <td style="text-align: right;">{{ "{:,}".format(metadata.get('august_dno', {}).get('UKPN', 0)) }}</td>
+                        </tr>
+                    </table>
+                </div>
+
+                <div style="background: #f9f9f9; padding: 12px; border-radius: 4px;">
+                    <strong style="display: block; color: #666; font-size: 12px; margin-bottom: 4px;">QA Status</strong>
+                    <div style="font-size: 16px; font-weight: 600; color: #009900;">{{ metadata.get('qa_status', 'UNKNOWN') }}</div>
+                </div>
+
+                <div style="margin-top: 15px; padding: 12px; background: #e6ffe6; border-radius: 4px; font-size: 13px; line-height: 1.6;">
+                    <strong>Key Properties:</strong><br>
+                    No DfT supersession — Apr-Aug remain SMMT nowcast<br>
+                    No DfT interpolation — Rows marked is_interpolated=False<br>
+                    No DfT rebasing — Weight vintage stays {{ metadata.get('dft_vintage', '31 March 2026') }}
+                </div>
+            </div>
+            {% else %}
+            <div class="section">
+                <h2>📊 DfT Update Impact</h2>
                 <p style="font-size: 14px; margin-bottom: 10px;">Months marked for supersession or rebasing:</p>
                 <div style="font-size: 13px; line-height: 1.8;">
                     <strong>Superseded by DfT (actual):</strong> April, May, June<br>
                     <strong>Interpolated:</strong> None (use existing)<br>
                     <strong>Rebased (new weights):</strong> July onwards<br>
-                    <strong>Weight Vintage Change:</strong> 2026-03-31 → 2026-06-30
+                    <strong>Weight Vintage Change:</strong> {{ metadata.get('old_vintage', '2026-03-31') }} → {{ metadata.get('new_vintage', '2026-06-30') }}
                 </div>
             </div>
+            {% endif %}
 
             {% if not can_promote %}
             <div class="alert alert-warning">
@@ -104,15 +188,25 @@
             </div>
             {% else %}
             <div class="alert alert-success">
-                Candidate is validated and ready for promotion.
+                Candidate is validated and ready for review.
+                {% if metadata.get('type') == 'nowcast' and metadata.get('candidate_complete') %}
+                Complete production-schema cumulative dataset built: {{ metadata.get('candidate_lsoa_rows', 0) | int | format(',', '') }} rows.
+                {% endif %}
             </div>
 
             <div class="section">
                 <h2>Confirm Promotion</h2>
                 <p style="margin-bottom: 15px; font-size: 14px;">
-                    You are about to replace the current EV production dataset with this validated candidate.<br><br>
+                    {% if metadata.get('type') == 'nowcast' %}
+                    You are about to apply this SMMT-based allocation to the production dataset. This updates vehicle counts for April–August 2026 but does not change the underlying DfT vintage or weight base.<br><br>
+                    <strong>Current Weight Vintage:</strong> {{ current_vintage }}<br>
+                    <strong>SMMT Periods Updated:</strong> {{ ', '.join(metadata.get('months_included', [])) or 'April–August 2026' }}<br>
+                    <strong>UKPN Additions:</strong> {{ "{:,}".format(metadata.get('total_ukpn_additions', 0)) }} vehicles
+                    {% else %}
+                    You are about to replace the current EV production dataset with this validated candidate. This includes a new DfT vintage and updated weight base.<br><br>
                     <strong>Current:</strong> {{ current_vintage }} (Q1 2026)<br>
-                    <strong>New:</strong> {{ metadata.new_vintage or 'Unknown' }} (Q2 2026)
+                    <strong>New:</strong> {{ metadata.get('new_vintage', 'Unknown') }} (Q2 2026)
+                    {% endif %}
                 </p>
                 <div class="button-group">
                     <button class="button button-primary" onclick="confirmPromotion()">PROMOTE TO PRODUCTION</button>

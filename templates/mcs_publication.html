@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}HP / Solar Publication — LCT Data Manager{% endblock %}
+{% block extra_css %}
+<style>
+    table.grid { width: 100%; border-collapse: collapse; font-size: 0.8em; }
+    table.grid th, table.grid td { border-bottom: 1px solid #eee; padding: 4px 6px; text-align: left; vertical-align: top; }
+    table.grid th { background: #fafafa; color: #555; } .num { text-align: right !important; font-variant-numeric: tabular-nums; } .muted { color: #777; font-size: 0.85em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 0.8em; font-weight: 700; background: #eee; }
+    .b-ok { background: #d4edda; color: #155724; } .b-bad { background: #f8d7da; color: #721c24; } .b-wait { background: #fff3cd; color: #856404; }
+    .alert { padding: 10px 12px; border-radius: 4px; margin: 10px 0; font-size: 0.9em; } .alert.info { background: #e8ebfb; border-left: 3px solid #667eea; }
+    code { background: #f4f4f4; padding: 2px 4px; font-size: 0.85em; word-break: break-all; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="card">
+    <h2>Heat Pump / Solar PV publication preview — {{ cid }}</h2>
+    <p><a href="/mcs-candidates/{{ cid }}">← candidate</a></p>
+    <div class="alert info">Read-only preview. Publishing is done only from the command line with the exact approval token below, after methodology
+        approval, and is refused on the live repository while the release switch is off. Rollback restores every target byte for byte.</div>
+    <p class="muted">Target root: {{ root }} ·
+        Methodology approval: {% if approval %}<span class="badge b-ok">{{ approval.method_sha256[:16] }} by {{ approval.approved_by }} at {{ approval.approved_at }}</span>
+        {% else %}<span class="badge b-wait">not approved</span>{% endif %}</p>
+    <p><button onclick="fetch('/api/mcs/candidates/{{ cid }}/publication-plan', {method: 'POST'}).then(r => r.json()).then(() => location.reload())">Run publication plan (read-only)</button></p>
+</div>
+{% if plan %}
+<div class="card"><h2>Plan <span class="badge {{ 'b-ok' if plan.valid else 'b-bad' }}">{{ 'VALID' if plan.valid else 'BLOCKED' }}</span></h2>
+{% if plan.problems %}<h3>Problems</h3><ul>{% for p in plan.problems %}<li>{{ p }}</li>{% endfor %}</ul>{% endif %}
+{% if plan.warnings %}<h3>Warnings</h3><ul class="muted">{% for w in plan.warnings %}<li>{{ w }}</li>{% endfor %}</ul>{% endif %}
+<p class="muted">Seal {{ (plan.seal_sha256 or '')[:16] }} · method {{ (plan.method_sha256 or '')[:16] }} · {{ plan.protected_files }} protected files ({{ plan.protected_sha256[:16] }}) ·
+    C1: {{ plan.external_checks.c1 }} · SMMT: {{ plan.external_checks.smmt }}</p>
+{% if plan.preview %}
+<h3>Month status</h3>
+<table class="grid"><tr>{% for m, v in plan.preview.month_modes.items() %}<th class="num">{{ m }}</th>{% endfor %}</tr>
+<tr>{% for m, v in plan.preview.month_modes.items() %}<td class="num"><span class="badge {{ 'b-ok' if v == 'COMBINED' else 'b-wait' }}">{{ 'MCS + LCT' if v == 'COMBINED' else 'MCS only' }}</span></td>{% endfor %}</tr></table>
+<h3>Before / after by technology and DNO</h3>
+<table class="grid"><tr><th>Technology | DNO</th><th class="num">Months before</th><th class="num">Installations before</th><th class="num">kW before</th>
+    <th class="num">Months after</th><th class="num">Installations after</th><th class="num">kW after</th></tr>
+{% for k, a in plan.preview.totals_after.items() %}{% set b = plan.preview.totals_before.get(k, {}) %}<tr><td>{{ k }}</td><td class="num">{{ b.months }}</td>
+    <td class="num">{{ '{:,.0f}'.format(b.installs) if b.installs is defined and b.installs is not none else '' }}</td><td class="num">{{ '{:,.0f}'.format(b.kw) if b.kw is defined and b.kw is not none else '' }}</td>
+    <td class="num">{{ a.months }}</td><td class="num">{{ '{:,.0f}'.format(a.installs) }}</td><td class="num">{{ '{:,.0f}'.format(a.kw) }}</td></tr>{% endfor %}</table>
+<p class="muted">Solar PV after = domestic rooftop (all MCS), kWp DC. Solar DFES reference columns filled: {{ plan.preview.solar_reference_filled }}
+    (only with the approved dashboard presentation patch).</p>
+<h3>Rows kept byte for byte (EV, EV Charger)</h3>
+<table class="grid"><tr><th>File</th><th class="num">Rows</th><th>SHA-256</th></tr>
+{% for f, v in plan.preview.preserved_rows.items() %}<tr><td>{{ f }}</td><td class="num">{{ v[0] }}</td><td class="muted">{{ v[1][:16] }}</td></tr>{% endfor %}</table>
+{% endif %}
+<h3>Exact targets</h3>
+<table class="grid"><tr><th>Target</th><th>Before</th><th>After</th></tr>
+{% for t in targets %}<tr><td>{{ t }}</td><td class="muted">{{ (plan.targets_before.get(t) or 'absent')[:16] }}</td><td class="muted">{{ (plan.targets_after.get(t) or ('manifest, written last' if t.endswith('publication.json') else ''))[:24] }}</td></tr>{% endfor %}</table>
+<h3>Approval token</h3><p><code>{{ plan.approval_token }}</code></p>
+<p class="muted">python -m data_manager.mcs.publish publish --root "&lt;root&gt;" --candidate {{ cid }} --approve "&lt;token&gt;" [--allow-live]</p>
+</div>
+{% endif %}
+{% endblock %}

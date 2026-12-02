@@ -35,6 +35,12 @@ ingestion_web.init_app(app)   # /dft-ingest, /dft-sources, /api/ingest/* (stagin
 from data_manager.c1_refresh import web as c1_refresh_web
 c1_refresh_web.init_app(app)  # /c1-refresh (isolated C1 candidates; never publishes)
 smmt_web.init_app(app, PROJECT_ROOT)  # /smmt-nowcast (isolated SMMT nowcast candidates and preview; never publishes)
+from data_manager.mcs import web as mcs_web
+mcs_web.init_app(app)  # /mcs-sources, /api/mcs/* (MCS uploads and draft HP/Solar candidates; never publishes)
+from data_manager import chargers_web
+chargers_web.init_app(app)  # /ev-chargers (charger source uploads and review candidates; never publishes)
+from data_manager import review_web
+review_web.init_app(app)  # /data-status (source status, candidates, offline review builds; never publishes)
 db = Database()
 inspector = DftInspector(PROJECT_ROOT)
 smmt_manager = SMmtManager()

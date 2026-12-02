@@ -1,0 +1,217 @@
+{% extends "base.html" %}
+{% block title %}MCS Candidate — LCT Data Manager{% endblock %}
+{% block extra_css %}
+<style>
+    table.grid { width: 100%; border-collapse: collapse; font-size: 0.8em; }
+    table.grid th, table.grid td { border-bottom: 1px solid #eee; padding: 4px 6px; text-align: left; vertical-align: top; }
+    table.grid th { background: #fafafa; color: #555; } .num { text-align: right !important; font-variant-numeric: tabular-nums; } .muted { color: #777; font-size: 0.85em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 0.8em; font-weight: 700; background: #eee; }
+    .b-ok { background: #d4edda; color: #155724; } .b-bad { background: #f8d7da; color: #721c24; } .b-wait { background: #fff3cd; color: #856404; }
+    .alert { padding: 10px 12px; border-radius: 4px; margin: 10px 0; font-size: 0.9em; } .alert.info { background: #e8ebfb; border-left: 3px solid #667eea; }
+    .alert.err { background: #ffe6e6; border-left: 3px solid #cc0000; }
+    .scroll { max-height: 520px; overflow: auto; }
+    th.grp { background: #eef0fb; text-align: center; }
+</style>
+{% endblock %}
+{% macro n(v, d=0) %}{% if v is none or v == '' %}<span class="muted">—</span>{% else %}{{ ('{:,.' ~ d ~ 'f}').format(v|float) }}{% endif %}{% endmacro %}
+{% macro okbadge(v) %}<span class="badge {{ 'b-ok' if v in (True, 'True') else 'b-bad' }}">{{ 'PASS' if v in (True, 'True') else 'FAIL' }}</span>{% endmacro %}
+{% block content %}
+<div class="card">
+{% if not man %}<h2>Candidate not found</h2><p>{{ error }}</p>{% else %}
+    <h2>{{ man.candidate_id }} <span class="badge b-wait">{{ man.status }}</span></h2>
+    <p><a href="/mcs-sources">← MCS sources</a> · <a href="/mcs-candidates/{{ man.candidate_id }}/publication">Publication preview</a></p>
+    {% if tampered %}<div class="alert err">Files changed since the candidate was sealed: {{ tampered }}</div>{% endif %}
+    <div class="alert info">Draft for methodology review. Published dashboard values are shown for comparison and are <strong>not assumed correct</strong>.
+        {% if policies %}De-duplication policies are shown side by side; none is adopted.{% else %}No cross-source de-duplication is applied.{% endif %} {{ man.publication }}</div>
+    <p class="muted">Schema {{ man.schema }} · months {{ man.months[0] }} – {{ man.months[-1] }} · QA {{ man.qa.passed }}/{{ man.qa.total }} · data {{ man.data_sha256[:16] }} ·
+        seal {{ man.seal_sha256[:16] }} · LCT Register {{ (man.lct_register.sha256 or '')[:12] }} (vintage {{ man.lct_register.latest_modified }})</p>
+{% endif %}
+</div>
+
+{% if man and man.recommended %}
+<div class="card"><h2>Proposed methodology configuration <span class="badge b-wait">awaiting sign-off</span></h2>
+<table class="grid">{% for k, v in man.recommended.items() %}<tr><td>{{ k }}</td><td>{{ v|join(', ') if v is iterable and v is not string else v }}</td></tr>{% endfor %}</table>
+<p class="muted">Proposed, not adopted: every policy and window remains in the candidate, and nothing here authorises publication.</p></div>
+{% endif %}
+
+{% if man and policies %}
+<div class="card"><h2>Periods: complete vs provisional</h2>
+<table class="grid"><tr>{% for p in periods %}<th class="num">{{ p.period }}</th>{% endfor %}</tr>
+<tr>{% for p in periods %}<td class="num"><span class="badge {{ 'b-ok' if p.status == 'COMPLETE' else 'b-wait' }}">{{ 'C' if p.status == 'COMPLETE' else 'P' }}</span>
+    <div class="muted">{{ p.flags|replace(';', ' ') }}</div></td>{% endfor %}</tr></table>
+<p class="muted">LATEST_MCS_MONTH: completeness not established · LCT_REPORTING_LAG: within 60 days of the LCT Register vintage · MCS_MPAN_UNUSABLE: MPANs in scientific
+    notation, matching by postcode only · LCT_MATCH_EDGE: LCT records may match MCS months before the registered history.</p></div>
+
+<div class="card"><h2>Corrected totals by policy vs published (month by month)</h2>
+<p class="muted">{% for k, v in policies.items() %}<strong>{{ k[:1] }}</strong> = {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+<div class="scroll"><table class="grid">
+<tr><th rowspan="2">Month</th><th rowspan="2">Technology</th><th class="grp" colspan="4">Installations</th><th class="grp" colspan="4">Known capacity (kW)</th></tr>
+<tr><th class="num">Published</th><th class="num">A</th><th class="num">B</th><th class="num">C</th><th class="num">Published</th><th class="num">A</th><th class="num">B</th><th class="num">C</th></tr>
+{% for r in comparison %}<tr><td>{{ r.period }}</td><td>{{ r.technology }}</td>
+    <td class="num">{{ n(r.published_installs) }}</td><td class="num">{{ n(r.installs_A_MCS_ONLY) }}</td><td class="num">{{ n(r.installs_B_MCS_PLUS_LCT_UNCONFIRMED) }}</td>
+    <td class="num">{{ n(r.installs_C_MCS_PLUS_LCT_DISTINCT) }}</td><td class="num">{{ n(r.published_kw) }}</td><td class="num">{{ n(r.kw_known_A_MCS_ONLY) }}</td>
+    <td class="num">{{ n(r.kw_known_B_MCS_PLUS_LCT_UNCONFIRMED) }}</td><td class="num">{{ n(r.kw_known_C_MCS_PLUS_LCT_DISTINCT) }}</td></tr>{% endfor %}
+</table></div></div>
+
+<div class="card"><h2>Source overlap and de-duplication evidence</h2>
+<p class="muted">CONFIRMED = same technology, MPAN and postcode, dates within {{ man.matching_rules.window_days }} days (solar capacity not grossly inconsistent).
+    POSSIBLE = same MPAN with a different postcode, a longer gap (≤ {{ man.matching_rules.possible_days }} days) or a capacity conflict, or an unusable MCS MPAN with postcode and date agreeing.
+    Matching is one-to-one; MCS is preferred for a matched pair and the LCT Key is kept. LCT records count only when {{ man.matching_rules.lct_counted_status|join(', ') }}.</p>
+<h3>Date-gap evidence (same MPAN, postcode and technology)</h3>
+<table class="grid"><tr><th>Technology</th><th class="num">Pairs</th><th class="num">Median gap (days)</th><th class="num">≤31d</th><th class="num">≤62d</th><th class="num">≤92d</th><th class="num">≤183d</th><th class="num">≤366d</th></tr>
+{% for w in window %}<tr><td>{{ w.technology }}</td><td class="num">{{ n(w.pairs) }}</td><td class="num">{{ w.median_gap_days }}</td><td class="num">{{ n(w.share_within_31d|float * 100, 1) }}%</td>
+    <td class="num">{{ n(w.share_within_62d|float * 100, 1) }}%</td><td class="num">{{ n(w.share_within_92d|float * 100, 1) }}%</td><td class="num">{{ n(w.share_within_183d|float * 100, 1) }}%</td>
+    <td class="num">{{ n(w.share_within_366d|float * 100, 1) }}%</td></tr>{% endfor %}</table>
+<h3>Match classes by month</h3>
+<div class="scroll"><table class="grid"><tr><th>Month</th><th>Technology</th><th class="num">MCS</th><th class="num">MCS MPAN unusable</th><th class="num">MCS confirmed</th><th class="num">MCS possible</th>
+    <th class="num">MCS distinct</th><th class="num">LCT</th><th class="num">LCT confirmed</th><th class="num">LCT possible</th><th class="num">LCT distinct</th><th class="num">LCT distinct, status not counted</th></tr>
+{% for r in overlap %}<tr><td>{{ r.period }}</td><td>{{ r.technology }}</td><td class="num">{{ n(r.mcs_ukpn) }}</td><td class="num">{{ n(r.mcs_mpan_unusable) }}</td><td class="num">{{ n(r.mcs_confirmed) }}</td>
+    <td class="num">{{ n(r.mcs_possible) }}</td><td class="num">{{ n(r.mcs_distinct) }}</td><td class="num">{{ n(r.lct_ukpn) }}</td><td class="num">{{ n(r.lct_confirmed) }}</td>
+    <td class="num">{{ n(r.lct_possible) }}</td><td class="num">{{ n(r.lct_distinct) }}</td><td class="num">{{ n(r.lct_distinct_not_counted_status) }}</td></tr>{% endfor %}</table></div>
+<h3>LCT Register status × match class (all months)</h3>
+<table class="grid"><tr><th>Technology</th><th>Status</th><th>Class</th><th class="num">Records</th></tr>
+{% for s in sensitivity %}<tr><td>{{ s.technology }}</td><td>{{ s.status }}</td><td>{{ s.match_class }}</td><td class="num">{{ n(s.lct_records) }}</td></tr>{% endfor %}</table></div>
+
+{% if windows %}
+<div class="card"><h2>Matching-window sensitivity</h2>
+<p class="muted">The matching is re-run with each confirmation window; pairs beyond it (up to {{ man.matching_rules.possible_days }} days) become POSSIBLE. Policy A does not depend on the window.
+    By month, DNO, LA and LAEP: window_sensitivity_*.csv.</p>
+<table class="grid"><tr><th>Technology</th><th>Policy</th><th class="num">Window (days)</th><th class="num">Installations Apr 2025 – latest</th><th class="num">Known kW Apr 2025 – latest</th><th class="num">Installations, all months</th></tr>
+{% for w in windows %}<tr><td>{{ w.technology }}</td><td>{{ w.policy }}</td><td class="num">{{ w.window_days }}</td><td class="num">{{ n(w.installs) }}</td><td class="num">{{ n(w.kw_known) }}</td><td class="num">{{ n(w.installs_all_months) }}</td></tr>{% endfor %}</table>
+<h3>Date-gap bands (same technology, MPAN and postcode)</h3>
+<table class="grid"><tr><th>Technology</th><th>Gap (days)</th><th class="num">MCS–LCT pairs</th><th class="num">Pairs per day</th><th class="num">Median LCT/MCS capacity</th><th class="num">Capacity within ±25%</th>
+    <th class="num">Capacity within bounds</th><th class="num">Repeat MCS installations, same MPAN</th><th>Confirmed?</th></tr>
+{% for g in gaps %}<tr><td>{{ g.technology }}</td><td>{{ g.gap_band_days }}</td><td class="num">{{ n(g.mcs_lct_pairs) }}</td><td class="num">{{ g.pairs_per_day }}</td><td class="num">{{ g.median_capacity_ratio_lct_to_mcs }}</td>
+    <td class="num">{{ n(g.share_ratio_0_8_to_1_25|float * 100, 1) if g.share_ratio_0_8_to_1_25 != '' else '' }}%</td><td class="num">{{ n(g.share_ratio_within_bounds|float * 100, 1) if g.share_ratio_within_bounds != '' else '' }}%</td>
+    <td class="num">{{ n(g.mcs_repeat_installations_same_mpan) }}</td><td>{{ 'yes' if g.in_confirm_window in (True, 'True') else 'POSSIBLE' }}</td></tr>{% endfor %}</table>
+{% if siblings %}<h3>LCT records at a premises whose other LCT record is a confirmed duplicate (counted under {{ man.recommended.policy if man.recommended else 'B' }})</h3>
+<table class="grid"><tr><th>Technology</th><th>Period</th><th class="num">LCT records</th><th class="num">Same day</th><th class="num">Same day and same rating</th></tr>
+{% for s in siblings %}<tr><td>{{ s.technology }}</td><td>{{ 'Apr 2025 – latest' if s.fy in (True, 'True') else 'before Apr 2025' }}</td><td class="num">{{ n(s.lct_records) }}</td><td class="num">{{ n(s.sibling_same_day) }}</td>
+    <td class="num">{{ n(s.sibling_same_day_same_rating) }}</td></tr>{% endfor %}</table>
+<p class="muted">Either a second unit at the premises (MCS itself has same-day repeats at one MPAN) or a repeated register entry; counted, not removed, and listed by geography in premises_siblings.csv.</p>{% endif %}
+</div>
+{% endif %}
+
+{% if recommended %}
+<div class="card"><h2>Recommended policy — Heat Pump staging preview by DNO <span class="badge b-wait">not published</span></h2>
+{% for tech in ('Heat Pump',) %}{% set lab = (man.presentation or {}).get(tech, {}) %}
+<h3>{{ tech }}</h3>
+<p>{{ lab.actuals }}</p>{% if lab.caveats %}<ul class="muted">{% for c in lab.caveats %}<li>{{ c }}</li>{% endfor %}</ul>{% endif %}
+<div class="scroll"><table class="grid"><tr><th>DNO</th><th>Month</th><th class="num">Installations</th><th class="num">Known kW</th><th class="num">Capacity unknown</th><th class="num">FY cumulative installations</th>
+    <th class="num">FY cumulative known {{ 'MW' if tech == 'Solar PV' else 'kW' }}</th><th class="num">DFES opening (Mar 2025)</th><th>Opening status</th><th class="num">DFES FY benchmark {{ '(MW)' if tech == 'Solar PV' else '' }}</th><th class="num">Modelled stock</th><th>Period</th></tr>
+{% for r in recommended if r.technology == tech %}<tr><td>{{ r.geography }}</td><td>{{ r.period }}</td><td class="num">{{ n(r.installs) }}</td><td class="num">{{ n(r.kw_known) }}</td><td class="num">{{ n(r.installs_capacity_unknown) }}</td>
+    <td class="num">{{ n(r.fy_cumulative_installs) }}</td><td class="num">{{ n(r.fy_cumulative_kw_known|float / 1000, 1) if tech == 'Solar PV' else n(r.fy_cumulative_kw_known) }}</td><td class="num">{{ n(r.dfes_opening) }}</td><td>{{ r.dfes_opening_status }}</td>
+    <td class="num">{{ (n(r.dfes_fy_benchmark_flow|float / 1000, 1) if tech == 'Solar PV' else n(r.dfes_fy_benchmark_flow)) if r.dfes_fy_benchmark_flow != '' else n(none) }}</td><td class="num">{{ n(r.modelled_stock) }}</td>
+    <td><span class="badge {{ 'b-ok' if r.period_status == 'COMPLETE' else 'b-wait' }}" title="{{ r.period_flags }}">{{ r.period_status }}</span></td></tr>{% endfor %}</table></div>
+{% endfor %}
+<p class="muted">Solar opening, benchmark and modelled capacity are in kW (shown in MW on the dashboard). LA and LAEP series: recommended_la_monthly.csv, recommended_laep_monthly.csv.</p></div>
+{% endif %}
+
+{% if solar_series %}{% set lab = (man.presentation or {}).get('Solar PV', {}) %}
+<div class="card"><h2>Solar PV dashboard series — staging preview by DNO <span class="badge b-wait">not published</span></h2>
+<p><strong>{{ lab.chart_title_monthly }}</strong> — {{ lab.actuals }}</p>
+<p class="muted">Assumption: {{ lab.assumption }}</p>{% if lab.caveats %}<ul class="muted">{% for c in lab.caveats %}<li>{{ c }}</li>{% endfor %}</ul>{% endif %}
+<table class="grid"><tr><th>Series</th><th class="num">Installations Apr 2025 – latest</th><th class="num">Known kW</th><th class="num">Uncertain matches</th>
+    <th class="num">G98</th><th class="num">G99</th><th class="num">UNKNOWN</th></tr>
+{% for r in solar_series %}<tr><td>{{ r.solar_series }}</td><td class="num">{{ n(r.installs) }}</td><td class="num">{{ n(r.kw_known) }}</td><td class="num">{{ n(r.uncertain_matches) }}</td>
+    <td class="num">{{ n(r.class_g98) }}</td><td class="num">{{ n(r.class_g99) }}</td><td class="num">{{ n(r.class_unknown) }}</td></tr>{% endfor %}</table>
+{% if solar_dfes %}<h3>DFES 2026 Holistic Transition rooftop bands (regulatory year 2025, kW)</h3>
+<table class="grid"><tr><th>Area</th><th class="num">≤4 kW band, 31 Mar 2025 (reference)</th><th class="num">≤4 kW band FY uptake (reference)</th><th class="num">4–150 kW band, 31 Mar 2025 (reference)</th><th class="num">4–150 kW band FY uptake (reference)</th>
+    <th class="num">Domestic MCS kWp (DC)</th><th class="num">of which systems ≤4 kWp</th><th class="num">Domestic installations above 4 kWp</th></tr>
+{% for r in solar_dfes %}<tr><td>{{ r.geography }}</td><td class="num">{{ n(r.dfes_opening_le4) }}</td><td class="num">{{ n(r.dfes_fy_flow_le4) }}</td><td class="num">{{ n(r.dfes_opening_4_150) }}</td>
+    <td class="num">{{ n(r.dfes_fy_flow_4_150) }}</td><td class="num">{{ n(r.domestic_rooftop_mcs_kw_known) }}</td><td class="num">{{ n(r.domestic_rooftop_mcs_kw_recorded_le_4kw) }}</td>
+    <td class="num">{{ n(r.domestic_share_installs_above_4kw|float * 100, 1) }}%</td></tr>{% endfor %}</table>
+<p class="muted">{{ lab.dfes_reference }}. MCS capacity is DC kWp and LCT capacity is AC kW; they are never added together.
+    {{ lab.stock }}.</p>{% endif %}
+<p class="muted">By month, LA and LAEP: recommended_solar_{dno,la,laep}_monthly.csv; totals: solar_series_totals_*.csv.</p></div>
+{% endif %}
+
+{% if g98 %}
+<div class="card"><h2>Solar PV by connection class (G98 / G99 / unknown)</h2>
+<p class="muted">G98 = single-phase ≤ 3.68 kW or three-phase ≤ 11.04 kW aggregate registered AC capacity at the premises (LCT Register notifications);
+    above the threshold G99; otherwise UNKNOWN. MCS array kWp (DC) is never compared with the thresholds. ECR ≥ 1 MW is separate.
+    The last column counts unclassified installations whose MCS certificate declares connect-and-notify (a sensitivity, not G98). Records: solar_connection_records.csv.</p>
+<table class="grid"><tr><th>Policy</th><th>Months</th><th>Class</th><th class="num">Installations</th><th class="num">Known kW (as recorded)</th><th class="num">Known AC kW</th>
+    <th class="num">Without AC rating</th><th class="num">Unknown, MCS declares connect-and-notify</th></tr>
+{% for r in g98 %}<tr><td>{{ r.policy }}</td><td>{{ r.window }}</td><td>{{ r.connection_class }}</td><td class="num">{{ n(r.installs) }}</td><td class="num">{{ n(r.kw_known) }}</td>
+    <td class="num">{{ n(r.ac_kw_known) }}</td><td class="num">{{ n(r.installs_without_ac) }}</td><td class="num">{{ n(r.g98_if_notify_accepted) if r.connection_class == 'UNKNOWN' else '' }}</td></tr>{% endfor %}</table>
+{% if g98_dfes %}<h3>DFES 2026 rooftop bands vs G98 (regulatory year 2025, kW)</h3>
+<table class="grid"><tr><th>Area</th><th class="num">DFES opening ≤4 kW</th><th class="num">DFES opening all rooftop</th><th class="num">DFES flow ≤4 kW</th><th class="num">DFES flow 4–150 kW</th>
+    <th class="num">Observed G98 share ≤4 kW</th><th class="num">Observed G98 share 4–150 kW</th><th class="num">Illustrative G98 benchmark</th><th>G98 opening</th></tr>
+{% for r in g98_dfes %}<tr><td>{{ r.geography }}</td><td class="num">{{ n(r.dfes_opening_le4) }}</td><td class="num">{{ n(r.dfes_opening_bound_high_all_rooftop) }}</td>
+    <td class="num">{{ n(r.dfes_fy_flow_le4) }}</td><td class="num">{{ n(r.dfes_fy_flow_4_150) }}</td><td class="num">{{ n(r.observed_g98_share_le4|float * 100, 1) if r.observed_g98_share_le4 != '' else '' }}%</td>
+    <td class="num">{{ n(r.observed_g98_share_4_150|float * 100, 1) if r.observed_g98_share_4_150 != '' else '' }}%</td><td class="num">{{ n(r.illustrative_g98_benchmark) }}</td><td class="muted">{{ r.g98_opening_status }}</td></tr>{% endfor %}</table>
+<p class="muted">DFES rooftop bands are by size, not by connection standard: G98 lies across both bands and the 4–150 kW band also holds G99. The illustrative benchmark
+    apportions each band's DFES flow by the observed G98 share of its known capacity; it is not a DFES value.</p>{% endif %}
+</div>
+{% endif %}
+
+{% if requests %}
+<div class="card"><h2>DFES opening data requests ({{ requests_total }} LSOAs)</h2>
+<p class="muted">These UKPN LSOAs have DFES rows with a blank parameter and zero in every year and scenario, although installations are recorded there. They are missing data, not observed zeros:
+    their opening is UNAVAILABLE and is not estimated. LSOA detail: dfes_opening_requests.csv.</p>
+<div class="scroll"><table class="grid"><tr><th>Technology</th><th>DNO</th><th>LA</th><th></th><th class="num">LSOAs</th><th class="num">MCS installations recorded there</th></tr>
+{% for r in requests %}<tr><td>{{ r.technology }}</td><td>{{ r.dno }}</td><td>{{ r.lad22cd }}</td><td>{{ r.lad22nm }}</td><td class="num">{{ r.lsoas }}</td><td class="num">{{ n(r.mcs_installs) }}</td></tr>{% endfor %}</table></div></div>
+{% endif %}
+
+<div class="card"><h2>Capacity coverage</h2>
+<table class="grid"><tr><th>Technology</th><th>Policy</th><th class="num">Installations</th><th class="num">Unknown capacity</th><th class="num">Coverage</th><th class="num">Known kW</th></tr>
+{% for c in capacity %}<tr><td>{{ c.technology }}</td><td>{{ c.policy }}</td><td class="num">{{ n(c.installs) }}</td><td class="num">{{ n(c.installs_capacity_unknown) }}</td>
+    <td class="num">{{ c.capacity_coverage_pct }}%</td><td class="num">{{ n(c.kw_known) }}</td></tr>{% endfor %}</table>
+<p class="muted">Heat pump capacity is MCS installed (thermal) capacity, plus LCT ratings where counted; LCT heat pump "kW" above {{ man.matching_rules.hp_max_plausible_kw }} is treated as unknown.</p></div>
+
+<div class="card"><h2>Corrected opening stock / capacity (local DFES, 31 March 2025)</h2>
+{% for short, o in openings.items() %}
+<h3>{{ 'Heat Pump (installations)' if short == 'hp' else 'Solar PV (kW)' }} — LAs: {% for k, v in o.status.items() %}{{ k }} {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</h3>
+<table class="grid"><tr><th>DNO</th><th class="num">LSOAs</th><th class="num">Without DFES value</th><th class="num">Opening (available LSOAs)</th><th>Status</th></tr>
+{% for r in o.dno %}<tr><td>{{ r.geography }}</td><td class="num">{{ n(r.lsoas) }}</td><td class="num">{{ n(r.lsoas_unavailable) }}</td><td class="num">{{ n(r.opening_available, 1) }}</td><td>{{ r.status }}</td></tr>{% endfor %}</table>
+<p class="muted">Published LA openings equal to a Network/DNO total: <strong>{{ o.published_is_dno_total }}</strong> (corrected values below).</p>
+<div class="scroll"><table class="grid"><tr><th>LA</th><th>Status</th><th class="num">Corrected opening</th><th class="num">Published opening</th><th>Published = DNO total</th></tr>
+{% for r in o.vs_published %}<tr><td>{{ r.geography }}</td><td>{{ r.status }}</td><td class="num">{{ n(r.opening_available, 1) }}</td><td class="num">{{ n(r.published_opening, 1) }}</td><td>{{ r.published_is_dno_total }}</td></tr>{% endfor %}</table></div>
+{% if o.not_complete %}<p class="muted">Not complete: {% for r in o.not_complete %}{{ r.geography }} ({{ r.status }}, {{ r.lsoas_unavailable }}/{{ r.lsoas }} LSOAs){% if not loop.last %}; {% endif %}{% endfor %}</p>{% endif %}
+<details><summary class="muted">LAEP openings</summary><table class="grid"><tr><th>LAEP</th><th class="num">LSOAs</th><th class="num">Without value</th><th class="num">Opening</th><th>Status</th></tr>
+{% for r in o.laep %}<tr><td>{{ r.geography }}</td><td class="num">{{ r.lsoas }}</td><td class="num">{{ r.lsoas_unavailable }}</td><td class="num">{{ n(r.opening_available, 1) }}</td><td>{{ r.status }}</td></tr>{% endfor %}</table></details>
+{% endfor %}
+<h3>Modelled stock / capacity by DNO (opening and latest month)</h3>
+<table class="grid"><tr><th>Technology</th><th>DNO</th><th>Month</th><th class="num">A</th><th class="num">B</th><th class="num">C</th><th>Measure</th></tr>
+{% for s in stock %}<tr><td>{{ s.technology }}</td><td>{{ s.geography }}</td><td>{{ s.period }}</td><td class="num">{{ n(s.A_MCS_ONLY) }}</td><td class="num">{{ n(s.B_MCS_PLUS_LCT_UNCONFIRMED) }}</td>
+    <td class="num">{{ n(s.C_MCS_PLUS_LCT_DISTINCT) }}</td><td class="muted">{{ s.measure }} (modelled)</td></tr>{% endfor %}</table></div>
+
+<div class="card"><h2>Utility-scale solar (ECR ≥ 1 MW, connected) — kept separate</h2>
+<table class="grid"><tr><th>Month</th><th>DNO</th><th>LA</th><th>LAEP</th><th class="num">Sites</th><th class="num">MW</th></tr>
+{% for e in ecr %}<tr><td>{{ e.period }}</td><td>{{ e.dno }}</td><td>{{ e.lad22cd }}</td><td>{{ e.laep }}</td><td class="num">{{ e.sites }}</td><td class="num">{{ n(e.mw, 2) }}</td></tr>
+{% else %}<tr><td colspan="6" class="muted">No connected utility-scale solar in these months.</td></tr>{% endfor %}</table>
+<p class="muted">{{ man.ecr.connected }} connected sites ({{ n(man.ecr.connected_mw, 1) }} MW in total); {{ man.ecr.accepted_to_connect_pipeline }} accepted-to-connect sites are pipeline, not generation.</p></div>
+
+<div class="card"><h2>Presentation labels required for publication</h2>
+<table class="grid">{% for tech, labels in (man.presentation or {}).items() %}{% if labels is mapping %}{% for k, v in labels.items() %}<tr><td>{{ tech }}</td><td>{{ k }}</td><td>{% if v is mapping %}{% for a, b in v.items() %}<strong>{{ a }}</strong>: {{ b }}<br>{% endfor %}{% elif v is string %}{{ v }}{% else %}{{ v|join(' · ') }}{% endif %}</td></tr>{% endfor %}
+{% else %}<tr><td colspan="2">{{ tech }}</td><td>{{ labels }}</td></tr>{% endif %}{% endfor %}</table></div>
+{% elif man %}
+<div class="card"><h2>Month by month: published vs proposed</h2>
+<table class="grid"><tr><th>Month</th><th>Technology</th><th class="num">Published installs</th><th class="num">Published kW</th><th class="num">MCS installs</th>
+    <th class="num">MCS known kW</th><th class="num">LCT Register</th><th class="num">Confirmed MPAN overlap</th><th class="num">MCS + LCT − confirmed</th><th class="num">MCS − published</th></tr>
+{% for r in comparison %}<tr><td>{{ r.period }}</td><td>{{ r.technology }}</td><td class="num">{{ r.published_installs }}</td><td class="num">{{ r.published_kw }}</td>
+    <td class="num">{{ r.mcs_installs }}</td><td class="num">{{ r.mcs_kw_known }}</td><td class="num">{{ r.lct_installs }}</td><td class="num">{{ r.confirmed_overlap }}</td>
+    <td class="num">{{ r.variant_mcs_plus_lct_minus_confirmed }}</td><td class="num">{{ r.change_vs_published_mcs_only }}</td></tr>{% endfor %}
+</table><p class="muted">Schema 1 candidate (before the Phase 19C methodology).</p></div>
+{% endif %}
+
+{% if man %}
+<div class="card"><h2>Source coverage</h2>
+<table class="grid"><tr><th>Month</th><th>Source SHA-256</th><th>File</th><th class="num">Heat Pump</th><th class="num">Solar PV</th><th>Status</th><th>Note</th></tr>
+{% for c in coverage %}<tr><td>{{ c.month }}</td><td class="muted">{{ (c.source_sha256 or '')[:16] }}</td><td class="muted">{{ c.original_filename }}</td><td class="num">{{ c.ukpn_heat_pump }}</td>
+    <td class="num">{{ c.ukpn_solar_pv }}</td><td><span class="badge {{ 'b-ok' if c.status == 'COVERED' else 'b-wait' }}">{{ c.status }}</span></td><td class="muted">{{ c.note }}</td></tr>{% endfor %}
+</table></div>
+
+<div class="card"><h2>Geographic reconciliation and QA</h2>
+<table class="grid">{% for q in qa %}<tr><td>{{ okbadge(q.passed) }}</td><td>{{ q.check }}</td><td class="muted">{{ q.detail }}</td></tr>{% endfor %}</table>
+<h3>Scope and exclusions (candidate technologies)</h3>
+<table class="grid"><tr><th>Technology</th><th>Scope</th><th>Unmatched postcode in a UKPN district</th><th>Date</th><th class="num">Rows</th></tr>
+{% for e in exclusions %}<tr><td>{{ e.technology }}</td><td>{{ e.scope_status }}</td><td>{{ 'yes (possible UKPN, not counted)' if e.in_ukpn_postcode_district in (True, 'True') else '' }}</td>
+    <td>{{ e.date_status }}</td><td class="num">{{ e.rows }}</td></tr>{% endfor %}</table>
+<p class="muted">The postcode lookup covers England only; postcodes in Scotland, Wales and Northern Ireland are not in it and lie outside UKPN.</p></div>
+
+<div class="card"><h2>Outstanding decisions before publication</h2><ol>{% for d in man.outstanding_decisions %}<li>{{ d }}</li>{% endfor %}</ol>
+<p><button disabled>Publish (disabled)</button></p></div>
+{% endif %}
+{% endblock %}

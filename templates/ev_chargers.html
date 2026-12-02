@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}EV Charger Sources — LCT Data Manager{% endblock %}
+{% block extra_css %}
+<style>
+    table.grid { width: 100%; border-collapse: collapse; font-size: 0.85em; }
+    table.grid th, table.grid td { border-bottom: 1px solid #eee; padding: 4px 6px; text-align: left; vertical-align: top; }
+    table.grid th { background: #fafafa; color: #555; } .muted { color: #777; font-size: 0.85em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 0.8em; font-weight: 700; background: #eee; }
+    .b-ok { background: #d4edda; color: #155724; } .b-wait { background: #fff3cd; color: #856404; } .b-bad { background: #f8d7da; color: #721c24; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="card">
+    <h2>EV charger sources <span class="badge b-wait">review candidates only — never published from here</span></h2>
+    <p class="muted">Register a new LCT Register export or ZapMap snapshot when it arrives; the previous file is kept. Then build a sealed charger
+        candidate. Series are kept separate: domestic notified chargers (LCT Register, Connected), non-domestic / unknown, V2G, and public charging
+        (ZapMap locations, devices, connectors).</p>
+    <form id="up" onsubmit="return upload(event)">
+        <select name="kind">{% for k, v in kinds.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select>
+        <input type="file" name="file" accept=".csv" required>
+        <input type="text" name="by" placeholder="Your name" required>
+        <input type="text" name="reason" placeholder="Reason (needed when replacing)">
+        <button type="submit">Register source</button>
+    </form>
+    <p id="msg" class="muted"></p>
+</div>
+<div class="card"><h2>Current sources</h2>
+<table class="grid"><tr><th>Kind</th><th>File</th><th>SHA-256</th><th>Registered</th><th>Summary</th></tr>
+{% for k, label in kinds.items() %}{% set r = reg.current.get(k) %}
+<tr><td>{{ label }}</td>{% if r %}<td>{{ r.original_filename }}</td><td class="muted">{{ r.sha256[:16] }}</td><td>{{ r.registered_by }} · {{ r.registered_at }}</td>
+    <td class="muted">{{ r.summary }}</td>{% else %}<td colspan="4"><span class="badge b-wait">not registered</span></td>{% endif %}</tr>{% endfor %}</table>
+<p><button onclick="fetch('/api/ev-chargers/build', {method: 'POST'}).then(r => r.json()).then(j => { document.getElementById('msg').textContent = JSON.stringify(j); })">Build charger candidate</button>
+   <span class="muted">Job: {{ job }}</span></p>
+<details><summary class="muted">History ({{ reg.history|length }})</summary><table class="grid">
+{% for h in reg.history %}<tr><td>{{ h.kind }}</td><td>{{ h.original_filename }}</td><td class="muted">{{ h.sha256[:16] }}</td><td>{{ h.registered_at }}</td><td>{{ h.reason }}</td></tr>{% endfor %}
+</table></details></div>
+<div class="card"><h2>Charger candidates</h2>
+<table class="grid"><tr><th>Candidate</th><th>Months</th><th>QA</th><th>Seal</th><th>LCT vintage</th><th>ZapMap snapshot</th></tr>
+{% for c in candidates %}<tr><td>{{ c.candidate_id }}</td><td>{{ c.months[0] }} – {{ c.months[-1] }}</td>
+    <td><span class="badge {{ 'b-ok' if c.qa.passed == c.qa.total else 'b-bad' }}">{{ c.qa.passed }}/{{ c.qa.total }}</span></td>
+    <td class="muted">{{ c.seal_sha256[:16] }}</td><td>{{ c.lct_register.vintage }}</td><td>{{ c.zapmap.latest_added }}</td></tr>
+{% else %}<tr><td colspan="6" class="muted">No candidates yet.</td></tr>{% endfor %}</table>
+<p class="muted">Review build: <code>python -m data_manager.review_build --out review_build/&lt;name&gt; --charger-candidate &lt;EVCC-...&gt;</code></p></div>
+<script>
+async function upload(e) {
+    e.preventDefault();
+    const r = await fetch('/api/ev-chargers/upload', { method: 'POST', body: new FormData(document.getElementById('up')) });
+    const j = await r.json();
+    document.getElementById('msg').textContent = j.ok ? 'Registered.' : ('Refused: ' + j.error);
+    if (j.ok) setTimeout(() => location.reload(), 600);
+    return false;
+}
+</script>
+{% endblock %}
