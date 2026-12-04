@@ -10,10 +10,12 @@ only read (and are checked unchanged). Run from the repository root: python -m p
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import uuid
+from urllib.parse import urljoin
 
 import numpy as np
 import pandas as pd
@@ -325,6 +327,51 @@ def test_flask_workflow_and_refusals(builder, cand, admin_app):
         assert r.status_code == 200 and b"SMMT_NOWCAST" not in r.data      # forecasts are served unchanged
     finally:
         st.builder = saved
+
+
+@pytest.mark.parametrize("state", ["pinned", "patched", "other"])
+def test_preview_dashboard_serves_pinned_or_patched_page_with_candidate_data(tmp_path, builder, cand, admin_app,
+                                                                             html_pair, smmt_db, state):
+    """/smmt-preview/<cid>/dashboard.html: the pinned page (51fcb61f) gets the SMMT loader applied in memory; the page
+    that already holds it (f93b0b5c, live since the July-August publication) is served as is; any other page is 409.
+    The page fetches the nowcast through relative URLs, which the preview overlays with the candidate's files."""
+    pinned, patched = html_pair
+    page = {"pinned": pinned, "patched": patched, "other": patched + "<!-- tampered -->"}[state]
+    root = tmp_path / "root"
+    root.mkdir()
+    dash = root / "dashboard.html"
+    dash.write_text(page, encoding="utf-8", newline="")
+    before = (sha(dash), os.path.getmtime(dash))
+    b = SMmtCandidateBuilder(str(root), db_path=smmt_db)
+    b.candidates_dir = builder.candidates_dir
+    st = admin_app.app.extensions["lct_smmt"]
+    saved = st.builder
+    st.builder = b
+    try:
+        c = admin_app.app.test_client()
+        cid = cand["candidate_id"]
+        url = f"/smmt-preview/{cid}/dashboard.html"
+        r = c.get(url)
+        if state == "other":
+            assert r.status_code == 409 and b"neither the pinned" in r.data
+            return
+        assert r.status_code == 200, r.data[:500]
+        html = r.get_data(as_text=True)
+        assert 'id="smmtPreviewBanner"' in html and cid in html
+        # exactly the approved SMMT-loader page (the page the harness tests above render with candidate rows) + banner
+        assert re.sub(r'<div id="smmtPreviewBanner".*?</div>', "", html, count=1) == patched
+        assert "const SMMT_BASE = './project/output_processed/integration/';" in html
+        # relative nowcast URLs resolve under the preview and return the candidate's sealed files, not live ones
+        folder = builder.folder(cid)
+        m = c.get(urljoin(url, "./project/output_processed/integration/smmt_nowcast_manifest.json")).get_json()
+        assert m["candidate_id"] == cid and m["baseline_period"] == cand["baseline_period"]
+        for g in ("dno", "la", "laep"):
+            got = c.get(urljoin(url, f"./project/output_processed/integration/smmt_nowcast_{g}.csv")).data
+            assert got == open(os.path.join(folder, f"smmt_nowcast_{g}.csv"), "rb").read()
+            assert hashlib.sha256(got).hexdigest() == m["files"][f"smmt_nowcast_{g}.csv"]
+    finally:
+        st.builder = saved
+        assert (sha(dash), os.path.getmtime(dash)) == before          # the page is only read
 
 
 # ---------------------------------------------------------------- dashboard patch (pinned <-> approved SMMT loader)

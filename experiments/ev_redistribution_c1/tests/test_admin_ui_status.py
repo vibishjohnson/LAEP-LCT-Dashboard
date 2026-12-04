@@ -90,7 +90,8 @@ def test_quarantined_candidate_shows_ineligible_and_cannot_be_promoted(tmp_path,
     assert 'INELIGIBLE — QUARANTINED' in out['candidates'] and 'READY FOR PROMOTION' not in out['candidates']
     assert 'READY FOR PROMOTION' not in out['index']      # home lists SMMT nowcast candidates only, never legacy runs
     assert 'quarantined' in out['review'] and 'Candidate directory not found' not in out['review']
-    assert out['promote']['success'] is False and 'quarantined' in out['promote']['message']
+    # legacy /api/promote is disabled outright (approved 2026-12-02); quarantine is still shown on the review page above
+    assert out['promote']['success'] is False and 'Legacy promotion is disabled' in out['promote']['message']
     assert fx.tree(str(sandbox)) == before                                 # API refusal wrote nothing
 
 

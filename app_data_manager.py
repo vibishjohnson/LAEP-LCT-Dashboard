@@ -31,6 +31,20 @@ from data_manager.ingestion import web as ingestion_web
 from data_manager import smmt_web
 
 app = Flask(__name__)
+# App-wide request size limit (Sentinel follow-up, 2026-12-02). The largest legitimate multipart upload is the Databricks
+# LCT Register extract (lct/lct_register_latest.csv, 336 MiB / 352 MB); the largest DfT table (df_VEH0125.csv) is ~230 MiB;
+# MCS files are capped at 200 MB each in mcs/web.py. 512 MiB leaves ~50% headroom over the register. The DfT ingest upload
+# route (PUT /api/ingest/upload, data_manager/ingestion/web.py) reads the request stream directly via get_input_stream with
+# its own Settings.max_upload_bytes limit (1024 MB default), so it bypasses MAX_CONTENT_LENGTH for that route only.
+app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024
+# Legacy /api/promote is disabled (approved 2026-12-02); the same notice is shown on the promotion review page.
+LEGACY_PROMOTION_DISABLED_MESSAGE = ("Legacy promotion is disabled; the Data Manager currently produces review builds "
+                                     "only. Live publication requires the guarded release steps.")
+app.jinja_env.globals["LEGACY_PROMOTION_DISABLED_MESSAGE"] = LEGACY_PROMOTION_DISABLED_MESSAGE
+# Legacy /api/rollback is disabled (approved 2026-12-02, "4) okay"); the rollback options page shows the same notice.
+LEGACY_ROLLBACK_DISABLED_MESSAGE = ("Legacy rollback is disabled; the Data Manager currently produces review builds "
+                                    "only. Live restores require the guarded release steps.")
+app.jinja_env.globals["LEGACY_ROLLBACK_DISABLED_MESSAGE"] = LEGACY_ROLLBACK_DISABLED_MESSAGE
 ingestion_web.init_app(app)   # /dft-ingest, /dft-sources, /api/ingest/* (staging only; never writes production)
 from data_manager.c1_refresh import web as c1_refresh_web
 c1_refresh_web.init_app(app)  # /c1-refresh (isolated C1 candidates; never publishes)
@@ -45,6 +59,19 @@ db = Database()
 inspector = DftInspector(PROJECT_ROOT)
 smmt_manager = SMmtManager()
 candidate_registry = CandidateRegistry(PROJECT_ROOT)
+
+
+@app.errorhandler(413)
+def request_entity_too_large(e):
+    """Readable refusal for bodies above MAX_CONTENT_LENGTH: JSON for /api/ routes, a short HTML page otherwise."""
+    limit = request.max_content_length or app.config.get("MAX_CONTENT_LENGTH")
+    size = (f"{limit / 2**20:,.0f} MB" if limit >= 2**20 else f"{limit:,} bytes") if limit else "configured"
+    msg = f"Upload too large: the request exceeds the {size} limit for this server."
+    if request.path.startswith("/api/") or request.accept_mimetypes.best == "application/json":
+        return jsonify({"ok": False, "success": False, "error": msg, "message": msg, "limit_bytes": limit}), 413
+    from markupsafe import escape
+    return app.response_class(f"<!DOCTYPE html><title>Upload too large</title><h1>Upload too large</h1><p>{escape(msg)}</p>"
+                              f'<p><a href="javascript:history.back()">Back</a></p>', mimetype="text/html"), 413
 
 
 def smmt_candidate_card(row):
@@ -338,26 +365,13 @@ def promotion_review(run_id):
 
 @app.route("/api/promote", methods=["POST"])
 def api_promote():
-    """Execute promotion of candidate to production."""
-    data = request.get_json()
-    run_id = data.get("run_id")
+    """Legacy promotion is disabled (approved 2026-12-02): every request is refused and nothing is written.
 
-    if not run_id:
-        return jsonify({"success": False, "message": "Run ID required"}), 400
-    if run_id.startswith("SMMT-"):
-        return jsonify({"success": False, "run_id": run_id,
-                        "message": "SMMT nowcast candidates cannot be promoted here: the dashboard forecast files and "
-                                   "dashboard.html are pinned by the C1 release protections. Publication needs a "
-                                   "separately approved, governed change."}), 403
-
-    promoter = AtomicPromotion(PROJECT_ROOT)
-    success, message = promoter.promote(run_id)
-
-    return jsonify({
-        "success": success,
-        "message": message,
-        "run_id": run_id
-    })
+    AtomicPromotion (data_manager/promotion.py) is kept for its tests; it is deliberately not called from here."""
+    data = request.get_json(silent=True)
+    run_id = data.get("run_id") if isinstance(data, dict) else None
+    return jsonify({"success": False, "disabled": True, "run_id": run_id,
+                    "message": LEGACY_PROMOTION_DISABLED_MESSAGE}), 403
 
 
 @app.route("/promotion-history")
@@ -390,21 +404,13 @@ def rollback_options():
 
 @app.route("/api/rollback", methods=["POST"])
 def api_rollback():
-    """Execute manual rollback to previous state."""
-    data = request.get_json()
-    backup_id = data.get("backup_id")
+    """Legacy rollback is disabled (approved 2026-12-02): every request is refused and nothing is written.
 
-    if not backup_id:
-        return jsonify({"success": False, "message": "Backup ID required"}), 400
-
-    rollback = ManualRollback(PROJECT_ROOT)
-    success, message = rollback.rollback(backup_id)
-
-    return jsonify({
-        "success": success,
-        "message": message,
-        "backup_id": backup_id
-    })
+    ManualRollback (data_manager/promotion.py) is kept for its tests; it is deliberately not called from here."""
+    data = request.get_json(silent=True)
+    backup_id = data.get("backup_id") if isinstance(data, dict) else None
+    return jsonify({"success": False, "disabled": True, "backup_id": backup_id,
+                    "message": LEGACY_ROLLBACK_DISABLED_MESSAGE}), 403
 
 
 if __name__ == "__main__":

@@ -3,9 +3,16 @@ Four-technology OFFLINE REVIEW build (Phase 21): a standalone dashboard_review.h
 NOT a publication: it never writes to the live dashboard, published files, pins or release state.
 
   python -m data_manager.review_build --out review_build/<name> [--mcs-candidate MCSC-...] [--charger-candidate EVCC-...]
+                                      [--ev-split EVBT-...] [--c1-workspace <dir>]
+  (omitted ids default to the newest candidates built from the current inputs and the newest valid EV body-type split of
+  the C1 release in force; the selection is always checked by review_status.validate_selection and refused, exit code 2,
+  if missing, tampered, failed-QA or stale)
 
 Data (all embedded, gzip + base64, served to the page's own fetch() calls by an offline shim):
-  EV            live C1 actuals, forecasts and the current SMMT nowcast files (byte copies)
+  EV            live C1 actuals and the current SMMT nowcast WITHOUT BUSES AND HGVs (approved 2026-12-03, review builds only):
+                review value = live value - (Buses + HGV) of the selected EV body-type split (data_manager.ev_bodytype) at the same
+                period / geography / fuel; the nowcast months subtract the latest actual period's Buses + HGV (held flat);
+                data_manager.review_ev_exclusion. Forecasts (DFES / NESO) and metadata are byte copies.
   Heat Pump     the sealed MCS candidate staged exactly as data_manager.mcs.publish would publish it
   Solar PV      the same staging (MCS domestic rooftop kWp DC; DFES 2026 <=4 kW band as a labelled reference) plus the
                 separate LCT G98 / G99 / unknown series and the 4-150 kW band from the candidate's solar_pv_series files
@@ -42,7 +49,7 @@ VENDOR = {"plotly": ("plotly-1.58.5.min.js", "60f2b60a8b0e6f1212061db4cf56e1e456
           "papaparse": ("papaparse-5.4.1.min.js", "b8e870c5d2b29772f10c9fa9a693c8b896aac8540ed6701e3cc6304c683febdb",
                         '<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>')}
 BANNER_TEXT = "INTERNAL UKPN TEST BUILD — NOT LIVE"
-REVIEW_VERSION = "Review v1.5"
+REVIEW_VERSION = "Review v1.6"
 
 
 class BuildError(RuntimeError):
@@ -433,6 +440,7 @@ REVIEW_JS = r"""
         function reviewNote() {
             const el = document.getElementById('reviewNote'); if (!el) return;
             const m = __REVIEW_META, extra = [];
+            if (currentTech === 'EV Vehicles' && m.ev_exclusion) extra.push(m.ev_exclusion.note, m.ev_exclusion.source);
             const prov = (m.provisional || {})[currentTech];
             if (prov) extra.push(`Provisional months: ${prov}.`);
             if (currentGeographyLevel === 'LAEP') extra.push(`LAEPs cover ${m.laep_las} of ${m.ukpn_las} UKPN local authorities: LAEP figures are not compared with UKPN totals.`);
@@ -643,9 +651,14 @@ REVIEW_JS = r"""
             window.__reviewLt = out;
         }
         const reviewUpdateChartsBase = updateCharts;
+        function reviewEvCaveat() {   // review builds: EV actuals exclude buses and HGVs (note on every EV chart)
+            const x = __REVIEW_META.ev_exclusion; if (!x || currentTech !== 'EV Vehicles') return;
+            ['evCumulativeCaveat', 'monthlyCaveat', 'stockCaveat'].forEach(id => { const el = document.getElementById(id);
+                if (el && !el.textContent.includes(x.note)) el.textContent = x.note + ' ' + el.textContent; });
+        }
         updateCharts = function () {
             reviewUpdateChartsBase();
-            try { reviewSensCaveats(); reviewLongTerm(); } catch (e) { window.__reviewErrors.push('reviewLongTerm: ' + e.message); }
+            try { reviewEvCaveat(); reviewSensCaveats(); reviewLongTerm(); } catch (e) { window.__reviewErrors.push('reviewLongTerm: ' + e.message); }
         };
         // loaders run once even when a background preload and a click overlap (no duplicate selector entries)
         const reviewOnce = f => { let p = null; return function () { return p || (p = f.apply(this, arguments)); }; };
@@ -795,6 +808,23 @@ SELFTEST_JS = r"""
             res.checks.push({ check: 'Solar PV: no Ahead/Behind or % of DFES; MCS in kWp DC and LCT G98 in kW AC', passed: by('Solar PV').every(c => !/Ahead|Behind|% of DFES/.test(kp(c))) && by('Solar PV').filter(c => c.level !== 'LSOA').every(c => /kWp DC/.test(names(c)) && /kW AC/.test(names(c))) });
             res.checks.push({ check: 'EV Chargers: domestic series is notifications; ZapMap flows labelled first listed; no ZapMap "installed"', passed: by('EV Chargers').filter(c => c.level !== 'LSOA').every(c => /notifications/.test(names(c)) && /first listed/.test(names(c)) && !/ZapMap[^|]*installed/i.test(names(c))) });
             res.checks.push({ check: 'EV Vehicles: stock and nowcast labels present at network level', passed: by('EV Vehicles').filter(c => c.level === 'Network').every(c => /Stock|stock/.test(kp(c) + names(c))) });
+            {   // review builds exclude buses and HGVs: what the page plots = the embedded (adjusted) values, at every network area and EV Type
+                const EVX = __REVIEW_META.ev_exclusion, CUTX = __REVIEW_META.cutoffs, rt = (c, f) => (((c.raw || {}).stockChart) || []).find(f);
+                const evAll = by('EV Vehicles').filter(c => c.level === 'Network' && !/nowcast off|sensitivity off/.test(c.label));
+                const dfesAt = c => evForecastDno.filter(r => r.forecast_source === 'DFES' && r.period === '2025-03' && (c.area === 'UKPN Total' ? ['EPN', 'LPN', 'SPN'] : [c.area]).includes(r.DNO)
+                                                           && (c.subtype === 'Total' ? ['BEV', 'PHEV'] : [c.subtype]).includes(r.EV_Type)).reduce((a, r) => a + (parseFloat(r.value) || 0), 0);
+                res.checks.push({ check: 'EV Vehicles (Network, every area and EV Type): 31 March 2025 starting point = the DFES opening stock as published (exactly); estimated stock, SMMT nowcast points and Latest Actual Stock KPI = embedded values excluding buses and HGVs',
+                                  passed: !!EVX && evAll.length >= 12 && evAll.every(c => { const e = EVX.expected[c.area][c.subtype], st = rt(c, t => t.name === 'Estimated EV stock'); if (!st) return false;
+                                      const pts = Object.keys(e.actual).filter(p => p > '2025-03');
+                                      const okA = pts.length > 0 && pts.every(p => { const i = st.x.findIndex(x => x.slice(0, 7) === p); return i >= 0 && st.y[i] === e.actual[p]; });
+                                      const i0 = st.x.findIndex(x => x.slice(0, 7) === '2025-03');
+                                      const okO = i0 >= 0 && st.y[i0] === dfesAt(c) && st.y[i0] === EVX.anchor_dfes[c.area][c.subtype];
+                                      const nc = rt(c, t => t.name === 'SMMT provisional nowcast'), np = Object.keys(e.nowcast);
+                                      const okN = np.length === 0 ? !nc : !!nc && np.every(p => { const i = nc.x.findIndex(x => x.slice(0, 7) === p); return i >= 0 && nc.y[i] === e.nowcast[p]; });
+                                      return okA && okO && okN && kp(c).includes(e.actual[CUTX.ev_actual].toLocaleString()); }) });
+                res.checks.push({ check: 'EV Vehicles: every Network / LA / LAEP view carries the buses and HGVs note (About these figures and every chart caveat)',
+                                  passed: !!EVX && by('EV Vehicles').filter(c => c.level !== 'LSOA').every(c => (c.note || '').includes(EVX.note) && (c.caveat || '').includes(EVX.note) && (c.stockCaveat || '').includes(EVX.note)) });
+            }
             res.checks.push({ check: 'LAEP views carry the LAEP-coverage note (not compared with UKPN totals)', passed: res.cases.filter(c => ok(c) && c.level === 'LAEP').every(c => /LAEPs cover/.test(c.note || '')) });
             res.checks.push({ check: 'LSOA views (Heat Pump, Solar PV, EV Chargers) render KPIs and charts', passed: res.cases.filter(c => ok(c) && c.level === 'LSOA' && c.tech !== 'EV Vehicles').every(c => (c.kpis || []).length > 0 && (c.monthly || []).some(t => t.n > 0)) });
             res.checks.push({ check: 'EV Vehicles at LSOA shows no data (no C1 LSOA release)', passed: by('EV Vehicles').filter(c => c.level === 'LSOA').every(c => (c.monthly || []).every(t => t.n === 0) || !(c.kpis || []).length) });
@@ -1010,6 +1040,9 @@ PAGE_REPLACEMENTS = [
             if (!lsoaData || !currentLsoa) {""", """        function filterLsoaData() {
             if (currentTech === 'EV Vehicles') { filteredData = []; return; }   // review build: no C1 LSOA data published
             if (!lsoaData || !currentLsoa) {"""),
+    # EV vehicles: only from the embedded integration files (buses and HGVs excluded); never the EV rows of the comparison files
+    ("if (currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA' && evIntegrationLoaded) {",
+     "if (currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA') {   // review build: EV only from the embedded integration files (buses / HGVs excluded), never the comparison-file EV rows"),
     ("caveat = 'No DFES benchmark available (chargers vs vehicles are different measures). Chart shows cumulative installations since 1 April 2025.';",
      "caveat = 'Cumulative domestic notified chargers since 1 April (LCT Register, Connected), with public devices first listed on ZapMap shown separately (snapshot-based; removed devices absent). No DFES charger forecast exists.';"),
     ("""                kpis.push({
@@ -1101,11 +1134,21 @@ def _transform(page, data_js, extras_js, meta, vendor_dir):
 
 
 # ------------------------------------------------------------------ build
-def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=None, progress=print):
+def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=None, progress=print, ev_split=None, c1_workspace=None):
+    from data_manager import ev_bodytype as EB
+    from data_manager import review_ev_exclusion as EX
     from data_manager.mcs import candidate as CAND
     from data_manager.mcs import dashboard_patch as DP
     from data_manager.mcs import publish as PUB
     from data_manager.mcs.store import Store
+    if not ev_split:
+        raise BuildError("an EV body-type split (EVBT-...) is required: review builds exclude buses and HGVs from EV actuals")
+    c1_workspace = os.path.abspath(c1_workspace or EX.default_c1_workspace())
+    try:
+        split_man = EX.validate_split(ev_split, c1_workspace)          # sealed, intact, QA passed (currency: validate_selection)
+    except EX.ExclusionError as e:
+        raise BuildError(str(e))
+    split_dir = EX.split_dir(c1_workspace, ev_split)
     workspace = workspace or os.path.join(REPO, "lct_sources")
     vendor_dir = vendor_dir or os.path.join(REPO, "review_build", "vendor")
     st = Store(root=workspace)
@@ -1150,6 +1193,33 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
             files[rel], interp[rel] = linear_monthly(files[rel])
             if interp[rel]["without_anchors"]:
                 raise BuildError(f"{rel}: {interp[rel]['without_anchors']} monthly rows have no bracketing March anchors")
+        progress(f"EV: buses and HGVs excluded from the C1 actuals and the SMMT nowcast (split {ev_split})")
+        pre_ev = {r: _sha(b) for r, b in files.items()}
+        ev_live = EX.network_values(files)
+        try:
+            files, ev_rep = EX.apply(files, split_dir, split_man)
+        except EX.ExclusionError as e:
+            raise BuildError(f"EV body-type split {ev_split}: {e}")
+        if not EB.verify(c1_workspace, ev_split)[0]:
+            raise BuildError(f"EV body-type split {ev_split} changed during the build")
+        if [r for r in files if files[r] is not None and _sha(files[r]) != pre_ev[r] and r not in EX.adjusted_files()]:
+            raise BuildError("the EV exclusion changed a file other than the EV actuals / nowcast files")
+        ev_review = EX.network_values(files)
+        if ev_rep["nowcast"].get("state") != "adjusted":           # not shown by the page: no nowcast values expected
+            for d_ in (ev_live, ev_review):
+                for a_ in d_.values():
+                    for f_ in a_.values():
+                        f_["nowcast"] = {}
+        # Network opening point (the page's DFES 31 March 2025 stock): as published, not reduced (user decision 2026-12-03)
+        ev_dfes = EX.dfes_anchor(files)
+        # the comparison-file copies carry no EV rows (the page reads EV only from the integration files) (Sentinel P3)
+        cmp_drop = {}
+        for rel in EX.COMPARISON:
+            before = EX.non_ev_digest(files[rel])
+            files[rel], n_ev = EX.drop_ev_rows(files[rel])
+            if EX.non_ev_digest(files[rel]) != before:
+                raise BuildError(f"{rel}: non-EV rows changed while dropping the EV rows")
+            cmp_drop[rel] = {"ev_rows_dropped": n_ev, "non_ev_sha256": before}
         progress("Heat Pump: UKPN network-level DFES 2026 totals (workbook QC report sheet)")
         hp_info = man["dfes"]["Heat Pump"]
         if not os.path.exists(hp_info["path"]) or _sha_file(hp_info["path"]) != hp_info["sha256"]:
@@ -1237,12 +1307,15 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
             "provisional": {"Heat Pump": ", ".join(prov.period), "Solar PV": ", ".join(prov.period),
                             "EV Chargers": ", ".join(cper[cper.status == "PROVISIONAL"].period),
                             "EV Vehicles": f"SMMT nowcast months after {smmt.get('baseline_period')} (to {smmt_last})"},
-            "vintage_line": (f"EV C1 actuals to {ev_meta.get('latest_actual_period')} · SMMT nowcast to {smmt_last} (provisional) · "
+            "vintage_line": (f"EV C1 actuals to {ev_meta.get('latest_actual_period')} excl. buses & HGVs · SMMT nowcast to {smmt_last} (provisional) · "
                              f"MCS to {man['months'][-1]} · LCT Register {man['lct_register']['latest_modified']} · "
                              f"ZapMap listed at {cman['zapmap']['latest_added'][:10]} · DFES 2026 Holistic Transition"),
             "rows": [["Build", f"{built}; review only; not live"],
-                     ["EV (vehicles)", f"C1 actuals to {ev_meta.get('latest_actual_period')} (live release files); SMMT provisional nowcast "
-                                       f"{smmt.get('candidate_id')} (baseline {smmt.get('baseline_period')}); DFES / UKPN forecasts as live"],
+                     ["EV (vehicles)", f"C1 actuals to {ev_meta.get('latest_actual_period')} (live release files) EXCLUDING BUSES AND HGVs: EV body-type "
+                                       f"split {ev_split} (seal {split_man['seal_sha256'][:16]}; DfT VEH0142 shares); SMMT provisional nowcast "
+                                       f"{smmt.get('candidate_id')} (baseline {smmt.get('baseline_period')}; "
+                                       + ("buses and HGVs of the baseline period subtracted, held flat" if ev_rep["nowcast"].get("state") == "adjusted"
+                                          else "not shown: unchanged") + "); DFES / UKPN forecasts as published"],
                      ["Heat Pump / Solar PV", f"sealed candidate {mcs_candidate} (seal {man['seal_sha256'][:16]}, QA {man['qa']['passed']}/{man['qa']['total']}); "
                                               f"MCS sources to {man['months'][-1]}; LCT Register vintage {man['lct_register']['latest_modified']}; DFES 2026 HolisticTransition"],
                      ["Heat Pump / Solar provisional months", "; ".join(f"{r.period} ({r.flags})" for r in prov.itertuples())],
@@ -1251,17 +1324,31 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
                      ["EV Chargers", f"charger candidate {charger_candidate} (seal {cman['seal_sha256'][:16]}); LCT Register vintage {cman['lct_register']['vintage']}; "
                                      f"ZapMap snapshot {cman['zapmap']['latest_added'][:10]} (first-listing dates, not installation dates)"],
                      ["EV Charger provisional months", "; ".join(f"{r.period} ({r.flags})" for r in cper[cper.status == "PROVISIONAL"].itertuples())],
-                     ["Not shown", "LSOA-level extra series (public chargers, LCT G98) - LSOA view shows the main series only"]]}
+                     ["Not shown", "LSOA-level extra series (public chargers, LCT G98) - LSOA view shows the main series only"]],
+            "ev_exclusion": {"note": EX.NOTE, "split_id": ev_split, "seal": split_man["seal_sha256"], "excluded": list(EX.EXCLUDED),
+                             "nowcast": ev_rep["nowcast"].get("state"), "expected": ev_review, "live": ev_live,
+                             "anchor_period": EX.ANCHOR_PERIOD, "anchor_dfes": ev_dfes, "source": EX.source_text(split_man)}}
     page = _transform(page, json.dumps(emb), json.dumps(extras, separators=(",", ":")), meta, vendor_dir)
     os.makedirs(out_dir, exist_ok=True)
     html = os.path.join(out_dir, "dashboard_review.html")
     with open(html, "w", encoding="utf-8", newline="") as f:
         f.write(page)
     manifest = {"version": REVIEW_VERSION, "ukpn_las": meta["ukpn_las"], "laep_las": meta["laep_las"], "built_at": built, "command": f"python -m data_manager.review_build --out {os.path.relpath(out_dir, REPO)} "
-                                              f"--mcs-candidate {mcs_candidate} --charger-candidate {charger_candidate}",
+                                              f"--mcs-candidate {mcs_candidate} --charger-candidate {charger_candidate} --ev-split {ev_split}",
                 "mcs_candidate": {"id": mcs_candidate, "seal_sha256": man["seal_sha256"], "data_sha256": man["data_sha256"],
                                   "method_sha256": man["method_sha256"], "qa": man["qa"]},
                 "charger_candidate": {"id": charger_candidate, "seal_sha256": cman["seal_sha256"], "data_sha256": cman["data_sha256"], "qa": cman["qa"]},
+                "ev_bodytype": {"split_id": ev_split, "seal_sha256": split_man["seal_sha256"], "dir": split_dir, "qa": split_man["qa"],
+                                "c1_lsoa_sha256": split_man["inputs"]["c1_lsoa"]["sha256"], "c1_release": split_man.get("c1_release"),
+                                "veh0142": {k: (split_man.get("veh0142") or {}).get(k) for k in ("source", "label", "quarter", "sha256", "latest_quarter")},
+                                "carried_forward_periods": split_man.get("carried_forward_periods"), "note": EX.NOTE,
+                                "excluded_body_types": list(EX.EXCLUDED), "report": ev_rep,
+                                "qa_summary": EX.qa_summary(split_dir, split_man), "source": EX.source_text(split_man),
+                                "network_anchor": {"period": EX.ANCHOR_PERIOD, "method": "page opening point at Network level = the DFES "
+                                                   "31 March 2025 stock as published (not reduced; user decision 2026-12-03). " + EX.ANCHOR_NOTE,
+                                                   "dfes": ev_dfes}},
+                "comparison_ev_rows_dropped": cmp_drop,
+                "pre_ev_exclusion_sha256": pre_ev,
                 "live_inputs_sha256": live_before, "embedded_files_sha256": {r: _sha(b) for r, b in files.items()},
                 "embedded_uncompressed_bytes": sum(len(b) for b in files.values()),
                 "dashboard_source_sha256": DP.SOURCE_DASHBOARD_SHA256, "presentation_patch_sha256": DP.PATCHED_DASHBOARD_SHA256,
@@ -1289,16 +1376,44 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
 
 
 def main(argv=None):
+    """Explicit candidate / split ids, or (if omitted) the newest QA-passed candidates built from the current inputs and the newest
+    valid EV body-type split; either way the selection must pass review_status.validate_selection (sealed, intact, QA-passed,
+    current) before anything is built."""
     import argparse
+    from data_manager import review_status as RS
+    from data_manager.mcs.store import Store
     ap = argparse.ArgumentParser(description="Build the offline four-technology review dashboard (never touches live files)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--mcs-candidate", default="MCSC-2024-04-2026-03-1cdf909bb4")
-    ap.add_argument("--charger-candidate", required=True)
+    ap.add_argument("--mcs-candidate", default=None, help="default: the newest MCS candidate built from the current inputs")
+    ap.add_argument("--charger-candidate", default=None, help="default: the newest charger candidate built from the current files")
+    ap.add_argument("--ev-split", default=None, help="EV body-type split (EVBT-...) whose buses and HGVs are excluded from EV actuals; "
+                                                     "default: the newest valid split of the C1 release in force")
+    ap.add_argument("--c1-workspace", default=None, help="C1 workspace holding the EV body-type splits (default LCT_C1_WORKSPACE / c1_candidates)")
     ap.add_argument("--workspace")
     ap.add_argument("--vendor")
     a = ap.parse_args(argv)
-    m = build(os.path.abspath(a.out), a.mcs_candidate, a.charger_candidate, a.workspace, a.vendor)
-    print(json.dumps({k: m[k] for k in ("built_at", "output", "mcs_candidate", "charger_candidate")}, indent=1, default=str))
+    store = Store(root=a.workspace or os.path.join(REPO, "lct_sources"))
+    mcs_id, chg_id, split_id = a.mcs_candidate, a.charger_candidate, a.ev_split
+    try:
+        if not (mcs_id and chg_id):
+            new_mcs, new_chg = RS.newest_current(store, REPO)
+            mcs_id, chg_id = mcs_id or new_mcs, chg_id or new_chg
+            if not (mcs_id and chg_id):
+                raise RS.SelectionError("no current " + " or ".join(n for n, x in (("MCS", mcs_id), ("charger", chg_id)) if not x)
+                                        + " candidate: build one, or pass --mcs-candidate / --charger-candidate")
+            print(f"using the newest current candidates: {mcs_id}, {chg_id}", file=sys.stderr)
+        if not split_id:
+            split_id = RS.newest_valid_split(a.c1_workspace)
+            if not split_id:
+                raise RS.SelectionError("no valid EV body-type split of the C1 release in force: build one on /c1-refresh "
+                                        "(python -m data_manager.ev_bodytype build), or pass --ev-split")
+            print(f"using the newest valid EV body-type split: {split_id}", file=sys.stderr)
+        RS.validate_selection(mcs_id, chg_id, store, REPO, ev_split=split_id, c1_workspace=a.c1_workspace)
+    except RS.SelectionError as e:
+        print(f"refused: {e}", file=sys.stderr)
+        sys.exit(2)
+    m = build(os.path.abspath(a.out), mcs_id, chg_id, store.root, a.vendor, ev_split=split_id, c1_workspace=a.c1_workspace)
+    print(json.dumps({k: m[k] for k in ("built_at", "output", "mcs_candidate", "charger_candidate", "ev_bodytype")}, indent=1, default=str))
 
 
 if __name__ == "__main__":

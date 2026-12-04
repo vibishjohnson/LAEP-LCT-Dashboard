@@ -34,6 +34,16 @@ def status(ws, job, **fields):
     os.replace(p + ".tmp", p)
 
 
+def find_registered(ws, sha):
+    """The VEH0135 version in the isolated candidate registry holding exactly these bytes, or None (never creates it)."""
+    from data_manager.ingestion.config import Settings
+    from data_manager.ingestion.registry import Registry
+    if not os.path.exists(os.path.join(ws.registry_root, "registry.db")):
+        return None
+    reg = Registry(replace(Settings(), registry_root=ws.registry_root))
+    return next((v for v in reg.versions("VEH0135") if v["sha256"] == sha), None)
+
+
 def register(ws, path):
     """Run the Phase 12 ingestion pipeline (identify, validate, compare, stage) into the isolated registry."""
     from data_manager.ingestion.config import Settings
@@ -44,7 +54,7 @@ def register(ws, path):
     reg = Registry(s)
     reg.ensure()
     sha = sha256_file(path)
-    existing = next((v for v in reg.versions("VEH0135") if v["sha256"] == sha), None)
+    existing = find_registered(ws, sha)
     if existing:
         return {"reused": True, **existing}
     job = reg.create_job(os.path.basename(path), os.path.getsize(path))
@@ -59,10 +69,14 @@ def register(ws, path):
     return {"reused": False, **v, "validation": {c["check"]: c["status"] for c in res["checks"]}, "flags": res["flags"]}
 
 
-def baseline(ws):
+def baseline(ws, job=None):
     """Source set of the C1 release in force (its own sealed source bytes) and its byte-for-byte reproduction."""
     ws.ensure()
+    status(ws, job, stage="release source set")
     sm = sources.from_release_source(ws)
+    status(ws, job, stage="reproduction", source_set_id=sm["source_set_id"])
+    if job:
+        return engine.reproduce_baseline(ws, sm["source_set_id"], progress=lambda s: status(ws, job, stage=s))
     return engine.reproduce_baseline(ws, sm["source_set_id"])
 
 
@@ -92,9 +106,16 @@ def main(argv):
     job = os.environ.get("LCT_C1_JOB")
     try:
         if cmd == "register":
+            status(ws, job, state="RUNNING", stage="validate")
             out = register(ws, argv[2])
+            status(ws, job, state="COMPLETE", stage="done", finished=sources.now(), c1_version_label=out["label"],
+                   sha256=out["sha256"], reused=out["reused"])
         elif cmd == "baseline":
-            out = baseline(ws)
+            status(ws, job, state="RUNNING", stage="baseline")
+            out = baseline(ws, job)
+            status(ws, job, state="COMPLETE" if out["passed"] else "FAILED", stage="done", finished=sources.now(),
+                   baseline_passed=out["passed"], release_id=out["release_id"], source_set_id=out["source_set_id"],
+                   error=None if out["passed"] else "baseline reproduction does not match the live release (see reproduction.json)")
         elif cmd == "generate":
             out = generate(ws, argv[2], job)
             out = {k: out[k] for k in ("candidate_id", "qa", "restatements_detected", "timings_s", "resources", "publication_options")}
@@ -119,7 +140,7 @@ def main(argv):
             out = {k: r[k] for k in ("pass", "release_id", "seconds", "memory_mb")}
         else:
             raise SystemExit(__doc__)
-    except Exception as e:  # noqa: BLE001 - recorded for the UI, then re-raised
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - recorded for the UI, then re-raised (register refuses via SystemExit)
         status(ws, job, state="FAILED", error=f"{type(e).__name__}: {e}", finished=sources.now())
         raise
     print(json.dumps(out, indent=1, default=str))

@@ -32,6 +32,8 @@ import shutil
 
 import pandas as pd
 
+from . import lct_register as LR
+from .fsutil import os_replace as _os_replace
 from .mcs import contract as K
 
 SCHEMA = "lct-ev-charger-candidate/1"
@@ -70,12 +72,15 @@ def _band(kw):
 
 # ------------------------------------------------------------------ LCT Register chargers
 def lct_chargers(path, geo):
-    hdr = list(pd.read_csv(path, nrows=0).columns)
+    try:   # PascalCase export or lower-case Databricks extract (data_manager.lct_register adapter)
+        fmt, hdr = LR.columns(path)
+    except LR.LCTFormatError as e:
+        raise ChargerError(str(e))
     miss = [c for c in ("Key", "MPAN_Postcode", "Type", "Import_Rating", "Installation_Date", "Status") if c not in hdr]
     if miss:
-        raise ChargerError(f"LCT Register is missing {miss}")
+        raise ChargerError(f"LCT Register is missing {miss}" if fmt == LR.PASCAL else LR.missing_message(fmt, miss))
     parts, mods, raw = [], set(), 0
-    for ch in pd.read_csv(path, usecols=[c for c in LCT_COLS if c in hdr], dtype=str, keep_default_na=False, chunksize=200000):
+    for ch in LR.read(path, [c for c in LCT_COLS if c in hdr], fmt=fmt):
         raw += len(ch)
         mods.update(ch.DW_ModifiedDate.drop_duplicates()) if "DW_ModifiedDate" in ch else None
         parts.append(ch[ch.Type.str.strip().str.lower().isin(["ev charging point", "v2g - ev charging point"])])
@@ -117,7 +122,7 @@ def lct_chargers(path, geo):
         else:
             series.append("PRIVATE_NONDOMESTIC_OR_UNKNOWN")
     out["series"] = series
-    info = {"path": path, "sha256": _sha(path), "raw_rows": raw, "charger_rows": len(out), "vintage": vintage,
+    info = {"path": path, "sha256": _sha(path), "format": fmt, "raw_rows": raw, "charger_rows": len(out), "vintage": vintage,
             "type": e.Type.value_counts().to_dict(), "status": out.status.value_counts().to_dict(),
             "property_type": out.property_type.value_counts().to_dict(), "scope": out.scope_status.value_counts().to_dict(),
             "scope_field": "MPAN_Postcode -> postcode lookup (spatial + ONS supplement) -> LSOA21 -> majority licence area",
@@ -197,8 +202,11 @@ def build(lct_path, zapmap_path, geo, workspace, first="2025-04", progress=print
     # whole months only: the month containing the register vintage is incomplete and is not published
     last_full = str(pd.Period(li["vintage"][:7], "M") - 1) if li["vintage"] else first
     months = [str(p) for p in pd.period_range(first, max(last_full, first), freq="M")]
-    fp = _sha_json({"schema": SCHEMA, "lct": li["sha256"], "zapmap": zi["sha256"], "geo": geo.sha, "first": first,
-                    "rules": {"bands": RATING_BANDS, "dup": "kind+mpan+date+kw", "status": "Connected", "months": "whole months before the register vintage"}})
+    fp_in = {"schema": SCHEMA, "lct": li["sha256"], "zapmap": zi["sha256"], "geo": geo.sha, "first": first,
+             "rules": {"bands": RATING_BANDS, "dup": "kind+mpan+date+kw", "status": "Connected", "months": "whole months before the register vintage"}}
+    if li.get("format") != LR.PASCAL:     # PascalCase inputs keep their existing ids; adapted inputs record the adapter version
+        fp_in["lct_adapter"] = LR.ADAPTER_VERSION
+    fp = _sha_json(fp_in)
     cid = f"EVCC-{months[0]}-{months[-1]}-{fp[:10]}"
     final = os.path.join(workspace, "chargers", "candidates", cid)
     if os.path.exists(os.path.join(final, "manifest.json")):
@@ -271,7 +279,7 @@ def build(lct_path, zapmap_path, geo, workspace, first="2025-04", progress=print
     man["seal_sha256"] = _sha_json({k: v for k, v in man.items() if k != "created_at"})
     with open(os.path.join(tmp, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(man, f, indent=1, default=str)
-    os.replace(tmp, final)
+    _os_replace(tmp, final)
     return man
 
 
@@ -297,9 +305,19 @@ def register_source(workspace, src_path, kind, original_name, by, reason=""):
         raise ChargerError("a reviewer name is required")
     from .mcs import geography
     geo = geography.load(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if kind == "lct_register":   # one registration feeds both candidates: every column either of them needs must be present
+        try:
+            LR.require(src_path, LR.CORE)
+        except LR.LCTFormatError as e:
+            raise ChargerError(str(e))
     info = (lct_chargers if kind == "lct_register" else zapmap)(src_path, geo)[0]
+    lct_profile = LR.profile(src_path, geo) if kind == "lct_register" else None
     sha = _sha(src_path)
     d = os.path.join(workspace, "chargers", "originals")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    prot = LR.protected_tree(d, repo)   # C1-release protected trees must stay byte-identical: never store uploads there
+    if prot:
+        raise ChargerError(f"the source workspace {workspace} is inside the protected tree {prot}/; uploads must be stored elsewhere")
     os.makedirs(d, exist_ok=True)
     dst = os.path.join(d, f"{sha}.csv")
     if not os.path.exists(dst):
@@ -307,7 +325,7 @@ def register_source(workspace, src_path, kind, original_name, by, reason=""):
         if _sha(dst + ".part") != sha:
             os.remove(dst + ".part")
             raise ChargerError("stored copy does not match the upload")
-        os.replace(dst + ".part", dst)
+        _os_replace(dst + ".part", dst)
         os.chmod(dst, 0o444)
     reg = registry(workspace)
     prev = reg["current"].get(kind)
@@ -319,12 +337,14 @@ def register_source(workspace, src_path, kind, original_name, by, reason=""):
            "registered_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "reason": reason.strip(),
            "replaces": prev["sha256"] if prev else None,
            "summary": {k: info.get(k) for k in ("charger_rows", "vintage", "rows_connectors", "snapshot_period", "latest_added", "scope")}}
+    if lct_profile is not None:
+        rec["profile"] = lct_profile
     reg["current"][kind] = rec
     reg["history"].append(rec)
     os.makedirs(os.path.dirname(_reg_path(workspace)), exist_ok=True)
     with open(_reg_path(workspace) + ".tmp", "w", encoding="utf-8") as f:
         json.dump(reg, f, indent=1, default=str)
-    os.replace(_reg_path(workspace) + ".tmp", _reg_path(workspace))
+    _os_replace(_reg_path(workspace) + ".tmp", _reg_path(workspace))
     return reg
 
 
@@ -343,10 +363,15 @@ def main(argv=None):
     from .mcs import geography
     ap = argparse.ArgumentParser(description="Build a sealed EV charger review candidate from the LCT Register and a ZapMap snapshot")
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    ap.add_argument("--lct", default=os.path.join(repo, "lct", "LCT Register.csv"))
+    ap.add_argument("--lct", default=None, help="default: the LCT Register registered in the Data Manager (fallback lct/LCT Register.csv, with a warning)")
     ap.add_argument("--zapmap", default=os.path.join(repo, "lct", "zapmap.csv"))
     ap.add_argument("--workspace", default=os.environ.get("LCT_MCS_WORKSPACE") or os.path.join(repo, "lct_sources"))
     a = ap.parse_args(argv)
+    if not a.lct:
+        r = LR.resolve(a.workspace, repo)
+        if r["warning"]:
+            print("WARNING:", r["warning"])
+        a.lct = r["path"]
     m = build(a.lct, a.zapmap, geography.load(repo), a.workspace)
     print(json.dumps({k: m[k] for k in ("candidate_id", "seal_sha256", "data_sha256", "qa", "months")}, indent=1))
 

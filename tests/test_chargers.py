@@ -9,9 +9,13 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from data_manager import chargers as CH  # noqa: E402
+from data_manager import fsutil as FS  # noqa: E402
+from data_manager import lct_register as LR  # noqa: E402
 from data_manager.mcs.geography import Geography  # noqa: E402
+import mcs_fixtures as MF  # noqa: E402
 
 
 @pytest.fixture
@@ -27,7 +31,7 @@ def geo(tmp_path):
 def lct(path, rows):
     cols = ["Key", "MPAN", "MPAN_Postcode", "Type", "Category", "Import_Rating", "Unit", "Installation_Date", "DNO", "No_Phases", "Status",
             "Property_Type", "DW_ModifiedDate"]
-    pd.DataFrame([dict(zip(cols, r)) for r in rows]).to_csv(path, index=False)
+    pd.DataFrame([dict(zip(cols, r)) for r in rows]).assign(Generation_Rating="0").to_csv(path, index=False)   # MCS column: one registration feeds both
     return str(path)
 
 
@@ -75,7 +79,48 @@ def test_charger_series_units_dedup_and_reconciliation(tmp_path, geo):
     assert fl.loc["2025-04"].tolist() == [2, 2] and fl.loc["2025-05"].tolist() == [1, 2]     # a device counts in its first-listed month
     scope = pd.read_csv(d / "ukpn_scope.csv")
     assert set(scope.source) == {"LCT Register (EV chargers)", "ZapMap (connectors)"} and "field" in scope
-    assert CH.build(str(tmp_path / "lct.csv"), str(tmp_path / "zap.csv"), geo, str(tmp_path / "ws"))["seal_sha256"] == m["seal_sha256"]   # deterministic
+    # deterministic: an independent build into a second, empty workspace (not the cached manifest) gives identical outputs
+    m2 = CH.build(str(tmp_path / "lct.csv"), str(tmp_path / "zap.csv"), geo, str(tmp_path / "ws2"))
+    d2 = tmp_path / "ws2" / "chargers" / "candidates" / m2["candidate_id"]
+    assert d2 != d and (d2 / "manifest.json").exists()
+    for k in ("candidate_id", "files_sha256", "data_sha256", "seal_sha256", "input_fingerprint", "qa"):
+        assert m2[k] == m[k], k
+    assert sorted(os.listdir(d2)) == sorted(os.listdir(d))
+    for n in m["files_sha256"]:
+        assert (d2 / n).read_bytes() == (d / n).read_bytes(), n
+    assert CH.build(str(tmp_path / "lct.csv"), str(tmp_path / "zap.csv"), geo, str(tmp_path / "ws"))["seal_sha256"] == m["seal_sha256"]   # cached
+
+
+def test_candidate_directory_rename_retries_a_transient_windows_lock(tmp_path, geo, monkeypatch):
+    """A scanner/indexer briefly holding a just-written file makes the .partial -> final rename fail with PermissionError
+    on Windows; the build retries (as promotion._os_replace does) instead of failing."""
+    real, calls = os.replace, []
+
+    def flaky(src, dst):
+        if str(src).endswith(".partial"):
+            calls.append(src)
+            if len(calls) <= 2:
+                raise PermissionError(13, "Access is denied", str(src))
+        return real(src, dst)
+
+    monkeypatch.setattr(CH.os, "replace", flaky)
+    m = CH.build(lct(tmp_path / "lct.csv", LCT_ROWS), zap(tmp_path / "zap.csv", ZAP_ROWS), geo, str(tmp_path / "ws"))
+    d = tmp_path / "ws" / "chargers" / "candidates" / m["candidate_id"]
+    assert len(calls) == 3 and (d / "manifest.json").exists() and not os.path.exists(str(d) + ".partial")
+
+
+def test_candidate_directory_rename_reraises_a_persistent_lock(tmp_path, geo, monkeypatch):
+    real = os.replace
+
+    def locked(src, dst):
+        if str(src).endswith(".partial"):
+            raise PermissionError(13, "Access is denied", str(src))
+        return real(src, dst)
+
+    monkeypatch.setattr(CH.os, "replace", locked)
+    monkeypatch.setattr(FS.time, "sleep", lambda s: None)
+    with pytest.raises(PermissionError):
+        CH.build(lct(tmp_path / "lct.csv", LCT_ROWS), zap(tmp_path / "zap.csv", ZAP_ROWS), geo, str(tmp_path / "ws"))
 
 
 def test_bad_inputs_are_refused(tmp_path, geo):
@@ -126,3 +171,144 @@ def test_data_manager_upload_and_build(tmp_path, geo, monkeypatch):
     page = c.get("/ev-chargers").data
     assert b"EVCC-" in page and b"never published" in page
     assert c.post("/api/ev-chargers/publish").status_code in (404, 405)
+
+
+# ---------------------------------------------------------------- single LCT Register registration + column adapter
+LCT_COLS = ["Key", "MPAN", "MPAN_Postcode", "Type", "Category", "Import_Rating", "Unit", "Installation_Date", "DNO", "No_Phases", "Status",
+            "Property_Type", "DW_ModifiedDate"]
+
+
+def _dicts(rows, **extra):
+    return [{**dict(zip(LCT_COLS, r)), "Generation_Rating": "0", **extra} for r in rows]
+
+
+def test_adapter_detects_both_real_header_formats(tmp_path):
+    p = MF.lct_file_full(tmp_path / "p.csv", _dicts(LCT_ROWS), "PASCAL")
+    d = MF.lct_file_full(tmp_path / "d.csv", _dicts(LCT_ROWS), "DATABRICKS")
+    assert LR.columns(p) == ("PASCAL", MF.PASCAL_HEADER)
+    fmt, hdr = LR.columns(d)
+    assert fmt == "DATABRICKS" and set(MF.PASCAL_HEADER) <= set(hdr) and set(LR.DATABRICKS_ONLY) <= set(hdr)
+    a = pd.concat(LR.read(p, LCT_COLS))
+    b = pd.concat(LR.read(d, LCT_COLS))
+    assert set(a.columns) == set(b.columns) == set(LCT_COLS) and a[LCT_COLS].equals(b[LCT_COLS])   # same canonical values from either format
+
+
+def test_adapter_legacy_dates_mcs_import_and_vintage_field(tmp_path, geo):
+    rows = [{**MF.lct_row("A1", "Solar PV", "", "4", "kW", "1000000000001", "AB1 1AA", modified="2026-08-01 10:00:00.1"),
+             "Commissioning_Date": "2015-06-01", "_source": "LEGACY"},                           # LEGACY: date only in commissioning_date
+            {**MF.lct_row("A2", "Solar PV", "", "4", "kW", "1000000000002", "AB1 1AA", modified="2026-08-01 10:00:00.1"),
+             "Commissioning_Date": "2025-06-01", "_source": "SAP_CRM"},                          # not LEGACY: never back-filled
+            {**MF.lct_row("A3", "Heat Pump", "2025-05-02", "5", "kW", "1000000000003", "AB1 1AA", modified="2026-09-01 08:50:33.006781"),
+             "_source": "MCS_IMPORT"}]
+    d = MF.lct_file_full(tmp_path / "d.csv", rows, "DATABRICKS")
+    raw = pd.read_csv(d, dtype=str, keep_default_na=False)
+    raw.loc[:, "adls_last_merged"] = "2027-01-01 00:00:00.0"                                    # vintage must come from lct_modified_date
+    raw.to_csv(d, index=False)
+    x = pd.concat(LR.read(d, ["Key", "Installation_Date", "Initiate_Request", "Register_Source", "DW_ModifiedDate"])).set_index("Key")
+    assert x.Installation_Date.to_dict() == {"A1": "2015-06-01", "A2": "", "A3": "2025-05-02"}
+    assert x.Initiate_Request.to_dict() == {"A1": "", "A2": "", "A3": "MCS_Import"}
+    prof = LR.profile(d, geo)
+    assert prof["vintage"] == "2026-09-01" and prof["dates_from_commissioning"] == 1 and prof["mcs_import_rows"] == 1
+    assert prof["installation_date_blank_by_source"] == {"SAP_CRM": 1}
+    assert prof["scope"]["raw"] == 3 and prof["scope"]["EPN"] == 3 and prof["scope"]["excluded"] == 0
+
+
+def test_dates_from_commissioning_counts_only_rows_actually_filled(tmp_path, geo):
+    """A LEGACY row with a blank installation_date AND a blank commissioning_date is not filled; it must not be counted."""
+    mk = lambda k, comm, src: {**MF.lct_row(k, "Solar PV", "", "4", "kW", "10000000000" + k[-2:], "AB1 1AA",
+                                            modified="2026-08-01 10:00:00.1"), "Commissioning_Date": comm, "_source": src}
+    rows = [mk("B01", "2015-06-01", "LEGACY"),    # filled
+            mk("B02", "", "LEGACY"),              # blank in both: stays blank, not filled
+            mk("B03", "   ", "LEGACY"),           # whitespace only: stays blank, not filled
+            mk("B04", "2025-06-01", "SAP_CRM")]   # not LEGACY: never filled
+    d = MF.lct_file_full(tmp_path / "d.csv", rows, "DATABRICKS")
+    x = pd.concat(LR.read(d, ["Key", "Installation_Date"])).set_index("Key").Installation_Date.str.strip()
+    assert (x != "").sum() == 1
+    prof = LR.profile(d, geo)
+    assert prof["dates_from_commissioning"] == 1
+    assert prof["installation_date_blank_by_source"] == {"LEGACY": 2, "SAP_CRM": 1}
+
+
+def test_unrecognised_or_incomplete_register_fails_loudly(tmp_path, geo):
+    pd.DataFrame([{"id": "1", "postcode": "AB1 1AA"}]).to_csv(tmp_path / "x.csv", index=False)
+    with pytest.raises(LR.LCTFormatError) as e:
+        LR.columns(str(tmp_path / "x.csv"))
+    assert "Key" in str(e.value) and "lct_register_key" in str(e.value) and "mpan_postcode" in str(e.value)
+    with pytest.raises(CH.ChargerError, match="not recognised"):
+        CH.lct_chargers(str(tmp_path / "x.csv"), geo)
+    d = MF.lct_file_full(tmp_path / "d.csv", _dicts(LCT_ROWS), "DATABRICKS")
+    pd.read_csv(d, dtype=str).drop(columns=["mpan_postcode"]).to_csv(d, index=False)
+    with pytest.raises(CH.ChargerError, match="DATABRICKS format.*mpan_postcode"):
+        CH.lct_chargers(d, geo)
+    from data_manager.mcs import matching as M
+    with pytest.raises(M.LCTError, match="mpan_postcode"):
+        M.load_lct(d, geo)
+
+
+def test_registration_needs_columns_of_both_candidates(tmp_path, geo, monkeypatch):
+    from data_manager.mcs import geography
+    monkeypatch.setattr(geography, "load", lambda *a, **k: geo)
+    d = MF.lct_file_full(tmp_path / "d.csv", _dicts(LCT_ROWS), "DATABRICKS")
+    pd.read_csv(d, dtype=str).drop(columns=["generation_rating"]).to_csv(d, index=False)      # chargers could use it, MCS could not
+    with pytest.raises(CH.ChargerError, match="generation_rating"):
+        CH.register_source(str(tmp_path / "ws"), d, "lct_register", "lct.csv", "reviewer")
+    assert not os.path.exists(tmp_path / "ws" / "chargers" / "sources.json")
+
+
+def test_uploads_are_never_stored_in_protected_trees(tmp_path):
+    assert LR.protected_tree(str(tmp_path / "lct" / "store"), str(tmp_path)) == "lct"
+    assert LR.protected_tree(str(tmp_path / "project" / "x"), str(tmp_path)) == "project"
+    assert LR.protected_tree(str(tmp_path / "templates"), str(tmp_path)) == "templates"
+    assert LR.protected_tree(str(tmp_path / "lct_sources" / "chargers" / "originals"), str(tmp_path)) is None
+
+
+def test_lct_register_page_upload_and_charger_build_use_the_registration(tmp_path, geo, monkeypatch):
+    from flask import Flask
+    from data_manager import chargers_web
+    from data_manager.mcs import geography
+    monkeypatch.setattr(geography, "load", lambda *a, **k: geo)
+    app = Flask(__name__, template_folder=os.path.join(ROOT, "templates"))
+    ws = str(tmp_path / "ws")
+    chargers_web.init_app(app, ws)
+    c = app.test_client()
+    page = c.get("/lct-register").data
+    assert b"WARNING" in page and b"LCT Register.csv" in page                               # fallback is visible
+    rows = _dicts(LCT_ROWS) + [{**_dicts(LCT_ROWS[:1])[0], "Key": "M1", "Type": "Heat Pump", "_source": "MCS_IMPORT"}]
+    d1 = MF.lct_file_full(tmp_path / "d1.csv", rows, "DATABRICKS")
+    r = c.post("/api/lct-register/upload", data={"file": (open(d1, "rb"), "lct_register_latest.csv"), "by": "reviewer"},
+               content_type="multipart/form-data")
+    assert r.get_json()["ok"], r.get_json()
+    rec = CH.registry(ws)["current"]["lct_register"]
+    assert rec["profile"]["format"] == "DATABRICKS" and rec["profile"]["mcs_import_rows"] == 1 and rec["profile"]["rows"] == 10
+    assert rec["profile"]["scope"] == {"raw": 10, "in_scope_ukpn": 9, "EPN": 7, "SPN": 2, "LPN": 0, "excluded": 1,
+                                       "excluded_reasons": {"OUTSIDE_UKPN": 1}, "in_scope_geography_incomplete": 0}
+    assert not os.access(rec["path"], os.W_OK) and LR.protected_tree(rec["path"], ROOT) is None   # read-only, outside protected trees
+    page = c.get("/lct-register").data
+    assert b"DATABRICKS" in page and b"MCS_IMPORT" in page and b"OUTSIDE_UKPN" in page and b"WARNING" not in page
+    d2 = MF.lct_file_full(tmp_path / "d2.csv", rows[:-1], "DATABRICKS")
+    r = c.post("/api/lct-register/upload", data={"file": (open(d2, "rb"), "v2.csv"), "by": "reviewer"}, content_type="multipart/form-data")
+    assert r.status_code == 409 and "reason" in r.get_json()["error"]
+    r = c.post("/api/lct-register/upload", data={"file": (open(d2, "rb"), "v2.csv"), "by": "reviewer", "reason": "new extract"},
+               content_type="multipart/form-data")
+    assert r.get_json()["ok"]
+    reg = CH.registry(ws)
+    assert reg["current"]["lct_register"]["replaces"] == rec["sha256"] and os.path.exists(rec["path"]) and len(reg["history"]) == 2
+    assert c.post("/api/lct-register/upload", data={"file": (open(d2, "rb"), "v2.csv"), "by": ""},
+                  content_type="multipart/form-data").status_code == 409                    # name required
+    r = c.post("/api/ev-chargers/upload", data={"file": (open(zap(tmp_path / "z.csv", ZAP_ROWS), "rb"), "zapmap.csv"), "kind": "zapmap", "by": "reviewer"},
+               content_type="multipart/form-data")
+    assert r.get_json()["ok"]
+    r = c.post("/api/ev-chargers/build?wait=1")
+    assert r.get_json()["job"]["state"] == "COMPLETE", r.get_json()
+    m = CH.candidates(ws)[0]
+    assert m["lct_register"]["sha256"] == reg["current"]["lct_register"]["sha256"] and m["lct_register"]["format"] == "DATABRICKS"
+    assert LR.resolve(ws, ROOT)["path"] == reg["current"]["lct_register"]["path"]
+
+
+def test_charger_series_are_identical_from_either_format(tmp_path, geo):
+    z = zap(tmp_path / "z.csv", ZAP_ROWS)
+    mp = CH.build(MF.lct_file_full(tmp_path / "p.csv", _dicts(LCT_ROWS), "PASCAL"), z, geo, str(tmp_path / "ws"))
+    md = CH.build(MF.lct_file_full(tmp_path / "d.csv", _dicts(LCT_ROWS), "DATABRICKS"), z, geo, str(tmp_path / "ws"))
+    assert mp["candidate_id"] != md["candidate_id"]                                         # adapter version is part of the fingerprint
+    for n in mp["files_sha256"]:
+        assert mp["files_sha256"][n] == md["files_sha256"][n], n

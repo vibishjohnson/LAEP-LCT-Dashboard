@@ -42,16 +42,18 @@
     <h2>Version history</h2>
     <table class="grid">
         <tr><th>Version</th><th>Dataset</th><th>Period</th><th>Status</th><th>Original file</th><th>Format</th><th class="num">Rows</th>
-            <th class="num">Size</th><th>SHA-256</th><th>Supersedes</th><th>Restates</th><th>Staged</th></tr>
+            <th class="num">Size</th><th>SHA-256</th><th>Supersedes</th><th>Restates</th><th>Staged</th><th>C1 refresh</th></tr>
         {% for v in versions %}
         <tr><td><a href="/dft-sources/{{ v.id }}">{{ v.label }}</a></td><td>{{ v.dataset }}</td><td>{{ v.period_label }}</td>
             <td><span class="badge b-{{ v.status }}">{{ v.status }}</span></td><td>{{ v.original_filename }}</td><td>{{ v.format|upper }}{% if v.sheet %} / {{ v.sheet }}{% endif %}</td>
             <td class="num">{{ '{:,}'.format(v.rows or 0) }}</td><td class="num">{{ '{:,.1f} MB'.format(v.size_bytes / 1048576) }}</td>
             <td><code>{{ v.sha256[:16] }}</code></td><td>{{ v.supersedes_label or '' }}</td>
             <td>{{ v.restates_label or '' }}{% if v.restatement_reason %}<div class="muted">{{ v.restatement_reason }}</div>{% endif %}</td>
-            <td class="muted">{{ v.staged_at[:19].replace('T', ' ') if v.staged_at else '' }}</td></tr>
+            <td class="muted">{{ v.staged_at[:19].replace('T', ' ') if v.staged_at else '' }}</td>
+            <td>{% if v.dataset == 'VEH0135' and v.status == 'STAGED' and v.format == 'csv' %}<button class="c1reg" data-id="{{ v.id }}" data-label="{{ v.label }}">Register for C1 refresh</button>
+                <div class="muted c1reg-status" data-id="{{ v.id }}"></div>{% endif %}</td></tr>
         {% else %}
-        <tr><td colspan="12" class="muted">No staged versions yet.</td></tr>
+        <tr><td colspan="13" class="muted">No staged versions yet.</td></tr>
         {% endfor %}
     </table>
 </div>
@@ -66,4 +68,30 @@
         {% endfor %}
     </table>
 </div>
+{% endblock %}
+{% block extra_js %}
+<script>
+document.querySelectorAll('button.c1reg').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('Register ' + b.dataset.label + ' for C1 refresh?\n\nValidated again into the isolated C1 candidate registry; production is not changed.')) return;
+    const s = document.querySelector('.c1reg-status[data-id="' + b.dataset.id + '"]');
+    b.disabled = true;
+    const r = await fetch('/api/c1-refresh/register', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                     body: JSON.stringify({source_version_id: Number(b.dataset.id)})});
+    const d = await r.json();
+    if (!d.ok) { s.textContent = 'Not registered: ' + d.error; b.disabled = false; return; }
+    if (d.already_registered) { s.textContent = 'Already registered for C1 as ' + d.c1_version + '.'; return; }
+    const poll = async () => {
+        const j = (await (await fetch('/api/c1-refresh/jobs/' + d.job)).json()).job || {};
+        s.textContent = `C1 registration ${d.job}: ${j.state || ''} — ${j.stage || ''}`;
+        if ((j.state === 'COMPLETE' || j.state === 'FAILED') && 'worker_peak_commit_mb' in j) {
+            s.textContent = j.state === 'COMPLETE' ? `Registered for C1 as ${j.c1_version_label}${j.reused ? ' (already registered)' : ''}.`
+                                                   : 'Registration failed: ' + (j.error || '');
+            if (j.state === 'FAILED') b.disabled = false;
+            return;
+        }
+        setTimeout(poll, 1500);
+    };
+    poll();
+}));
+</script>
 {% endblock %}

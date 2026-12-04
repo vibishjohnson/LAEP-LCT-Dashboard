@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}LCT Register — LCT Data Manager{% endblock %}
+{% block extra_css %}
+<style>
+    table.grid { width: 100%; border-collapse: collapse; font-size: 0.85em; }
+    table.grid th, table.grid td { border-bottom: 1px solid #eee; padding: 4px 6px; text-align: left; vertical-align: top; }
+    table.grid th { background: #fafafa; color: #555; } .muted { color: #777; font-size: 0.85em; } td.num, th.num { text-align: right; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 0.8em; font-weight: 700; background: #eee; }
+    .b-ok { background: #d4edda; color: #155724; } .b-wait { background: #fff3cd; color: #856404; } .b-bad { background: #f8d7da; color: #721c24; }
+    .warn { background: #fff3cd; border: 1px solid #f0d78a; padding: 8px 10px; border-radius: 4px; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="card">
+    <h2>LCT Register <span class="badge b-wait">source registration only — never published from here</span></h2>
+    <p class="muted">Extract the LCT Register from Databricks, then register the CSV here. One registration feeds <b>both</b> the MCS
+        Heat Pump / Solar PV candidate (<a href="/mcs-sources">MCS SOURCES</a>) and the EV charger candidate (<a href="/ev-chargers">EV CHARGERS</a>).
+        Accepted formats: the PascalCase export (<code>Key, MPAN, MPAN_Postcode, Type, …, DW_ModifiedDate</code>) or the Databricks extract
+        (<code>lct_register_key, mpan, mpan_postcode, type, …, source, lct_modified_date</code>). The file is stored unchanged and read-only
+        (by SHA-256) in the Data Manager workspace; previous files are kept. A name is always required, and a reason when replacing.
+        After registering, rebuild both candidates: older candidates are marked stale.</p>
+    <form id="up" onsubmit="return upload(event)">
+        <input type="file" name="file" accept=".csv" required>
+        <input type="text" name="by" placeholder="Your name" required>
+        <input type="text" name="reason" placeholder="Reason (needed when replacing)" size="40">
+        <button type="submit" id="btn">Register LCT Register</button>
+    </form>
+    <p id="msg" class="muted">Large extracts take a few minutes to check (columns, scope, technologies).</p>
+</div>
+
+<div class="card"><h2>Current LCT Register</h2>
+{% if not cur.registered %}
+<p class="warn"><b>WARNING:</b> {{ cur.warning }}</p>
+{% else %}{% set r = cur.registration %}{% set p = r.profile or {} %}
+<table class="grid">
+<tr><th>File</th><td>{{ r.original_filename }}</td><th>SHA-256</th><td class="muted">{{ r.sha256 }}</td></tr>
+<tr><th>Registered</th><td>{{ r.registered_by }} · {{ r.registered_at }}</td><th>Reason</th><td>{{ r.reason or '—' }}</td></tr>
+<tr><th>Format detected</th><td>{{ p.format or 'not recorded' }} {% if p.adapter %}<span class="muted">({{ p.adapter }})</span>{% endif %}</td>
+    <th>Vintage</th><td>{{ p.vintage or r.summary.vintage }} <span class="muted">from {{ p.vintage_field }}</span></td></tr>
+<tr><th>Rows</th><td>{{ '{:,}'.format(p.rows) if p.rows is defined else '—' }} <span class="muted">({{ p.columns }} columns{% if p.unmapped_columns %}; not recognised by the adapter: {{ p.unmapped_columns|join(', ') }}{% endif %})</span></td>
+    <th>MCS_IMPORT rows</th><td>{{ '{:,}'.format(p.mcs_import_rows) if p.mcs_import_rows is defined else '—' }}</td></tr>
+</table>
+{% if p.scope %}
+<h3>UKPN scope (all rows)</h3>
+<table class="grid"><tr><th class="num">Raw</th><th class="num">In scope (UKPN)</th><th class="num">EPN</th><th class="num">SPN</th><th class="num">LPN</th><th class="num">Excluded</th><th>Excluded — reason</th></tr>
+<tr><td class="num">{{ '{:,}'.format(p.scope.raw) }}</td><td class="num">{{ '{:,}'.format(p.scope.in_scope_ukpn) }}</td><td class="num">{{ '{:,}'.format(p.scope.EPN) }}</td>
+    <td class="num">{{ '{:,}'.format(p.scope.SPN) }}</td><td class="num">{{ '{:,}'.format(p.scope.LPN) }}</td><td class="num">{{ '{:,}'.format(p.scope.excluded) }}</td>
+    <td>{% for k, v in p.scope.excluded_reasons.items() %}{{ k }} {{ '{:,}'.format(v) }}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr></table>
+<p class="muted">Scope field: {{ p.scope_field }}. The register's own DNO field (compared, not used): {{ p.native_dno }}.</p>
+<h3>Technologies, status and source</h3>
+<table class="grid"><tr><th>Technology (candidate classification)</th><th class="num">Rows</th></tr>
+{% for k, v in p.technology.items() %}<tr><td>{{ k }}</td><td class="num">{{ '{:,}'.format(v) }}</td></tr>{% endfor %}</table>
+<p class="muted">Type values: {{ p.type }}</p>
+<p class="muted">Status: {{ p.status }} · Source: {{ p.source }} · Blank installation dates by source: {{ p.installation_date_blank_by_source }}
+   {% if p.dates_from_commissioning %} · LEGACY rows dated from commissioning_date: {{ '{:,}'.format(p.dates_from_commissioning) }}{% endif %}</p>
+{% else %}<p class="muted">Profile not recorded for this registration (registered before the profile was added): {{ r.summary }}</p>{% endif %}
+{% endif %}
+</div>
+
+<div class="card"><details><summary class="muted">Registration history ({{ history|length }}; files are never deleted)</summary><table class="grid">
+<tr><th>File</th><th>SHA-256</th><th>Registered</th><th>By</th><th>Reason</th><th>Replaces</th></tr>
+{% for h in history|reverse %}<tr><td>{{ h.original_filename }}</td><td class="muted">{{ h.sha256[:16] }}</td><td>{{ h.registered_at }}</td><td>{{ h.registered_by }}</td>
+    <td>{{ h.reason }}</td><td class="muted">{{ (h.replaces or '')[:16] }}</td></tr>{% endfor %}
+</table></details></div>
+<script>
+async function upload(e) {
+    e.preventDefault();
+    document.getElementById('btn').disabled = true;
+    document.getElementById('msg').textContent = 'Uploading and checking…';
+    const r = await fetch('/api/lct-register/upload', { method: 'POST', body: new FormData(document.getElementById('up')) });
+    const j = await r.json();
+    document.getElementById('btn').disabled = false;
+    document.getElementById('msg').textContent = j.ok ? 'Registered.' : ('Refused: ' + j.error);
+    if (j.ok) setTimeout(() => location.reload(), 600);
+    return false;
+}
+</script>
+{% endblock %}

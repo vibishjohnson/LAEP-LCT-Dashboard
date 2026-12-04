@@ -29,7 +29,17 @@ print(json.dumps({k: [v[0], ("DFT INGEST" in v[1]), ("OPEN DFT INGESTION" in v[1
 """
 
 
+def _registry_snapshot():
+    """Existence and modification times of the repository's real source_registry/ (and its database) — read-only."""
+    root = os.path.join(REPO, "source_registry")
+    snap = {}
+    for p in (root, os.path.join(root, "registry.db")):
+        snap[p] = (os.path.getmtime(p), os.path.getsize(p)) if os.path.exists(p) else None
+    return snap
+
+
 def test_full_app_serves_ingestion_pages_with_disposable_registry(tmp_path):
+    before = _registry_snapshot()
     env = {**os.environ, "LCT_SOURCE_REGISTRY": str(tmp_path / "reg"), "OPENBLAS_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     p = subprocess.run([sys.executable, "-c", SMOKE], cwd=REPO, env=env, capture_output=True, text=True, timeout=300)
     assert p.returncode == 0, p.stderr[-2000:]
@@ -39,10 +49,11 @@ def test_full_app_serves_ingestion_pages_with_disposable_registry(tmp_path):
     assert res["/dft-ingest"][1] and res["/dft-sources"][1]             # navigation link present
     assert res["/dft-update"][2] and not res["/dft-update"][3]          # simulated upload removed, link to the real workflow
     assert os.path.exists(tmp_path / "reg" / "registry.db")            # the disposable registry was used
-    assert not os.path.exists(os.path.join(REPO, "source_registry"))   # the real one was not created by tests
+    assert _registry_snapshot() == before                              # the real one (if any) was not created or modified
 
 
-def test_default_registry_lives_outside_release_protected_trees():
+def test_default_registry_lives_outside_release_protected_trees(monkeypatch):
+    monkeypatch.delenv("LCT_SOURCE_REGISTRY", raising=False)           # test the default, not the operator's override
     root = os.path.relpath(Settings().registry_root, REPO).replace("\\", "/")
     sys.path.insert(0, os.path.join(REPO, "experiments", "ev_redistribution_c1", "release"))
     import release_config as cfg

@@ -42,6 +42,10 @@
         </div>
 
         <div class="section">
+            <div class="current-prod" id="legacyRollbackDisabled">
+                <strong>Rollback disabled</strong><br>{{ LEGACY_ROLLBACK_DISABLED_MESSAGE }}
+            </div>
+
             <div class="current-prod">
                 <strong>Current Production:</strong> Q2 2026 (30 June 2026)<br>
                 Last promoted: 30 September 2026 14:32
@@ -58,7 +62,7 @@
                             <div class="backup-id">{{ backup.backup_id }}</div>
                         </div>
                         <div style="text-align: right;">
-                            <button class="button button-secondary" onclick="showRollbackConfirm(event, '{{ backup.backup_id }}')">ROLLBACK</button>
+                            <button class="button button-secondary" disabled aria-disabled="true" title="{{ LEGACY_ROLLBACK_DISABLED_MESSAGE }}" style="opacity: 0.5; cursor: not-allowed;">ROLLBACK (DISABLED)</button>
                         </div>
                     </div>
                 </div>
@@ -75,54 +79,11 @@
         </div>
     </div>
 
-    <div class="modal-backdrop" id="confirmBackdrop"></div>
-    <div class="modal" id="confirmModal">
-        <h2>Confirm Rollback</h2>
-        <p>Restore to Q1 2026 (31 March 2026)?</p>
-        <p style="font-size: 12px; color: #999;">Current production will be backed up first.</p>
-        <div class="button-group" style="justify-content: center; margin-top: 15px;">
-            <button class="button button-primary" onclick="executeRollback()">CONFIRM ROLLBACK</button>
-            <button class="button button-secondary" onclick="closeConfirm()">CANCEL</button>
-        </div>
-    </div>
-
     <script>
-        let selectedBackupId = null;
-
+        // Legacy rollback is disabled (approved 2026-12-02): there is no confirm dialog and no call to /api/rollback.
         function selectBackup(element, backupId) {
             document.querySelectorAll('.backup-card').forEach(e => e.classList.remove('selected'));
             element.classList.add('selected');
-            selectedBackupId = backupId;
-        }
-
-        function showRollbackConfirm(event, backupId) {
-            event.stopPropagation();
-            selectedBackupId = backupId;
-            document.getElementById('confirmBackdrop').classList.add('active');
-            document.getElementById('confirmModal').classList.add('active');
-        }
-
-        function closeConfirm() {
-            document.getElementById('confirmBackdrop').classList.remove('active');
-            document.getElementById('confirmModal').classList.remove('active');
-        }
-
-        function executeRollback() {
-            fetch('/api/rollback', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ backup_id: selectedBackupId })
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
-                    alert('Rollback successful: ' + data.message);
-                    location.href = '/promotion-history';
-                } else {
-                    alert('Rollback failed: ' + data.message);
-                }
-            })
-            .catch(err => alert('Error: ' + err.message));
         }
     </script>
 </body>

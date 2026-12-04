@@ -126,6 +126,38 @@ def write(out_dir):
     prov = "; ".join(f"{r.period} ({r.flags})" for r in per[per.status == "PROVISIONAL"].itertuples())
     cprov = "; ".join(f"{r.period} ({r.flags})" for r in cper[cper.status == "PROVISIONAL"].itertuples())
     st = bt.get("selftest") or {}
+    # ---------------------------------------------------------------- EV exclusion (review builds only, approved 2026-12-03)
+    evb = bm.get("ev_bodytype") or {}
+    evr = evb.get("report") or {}
+    ev_note = evb.get("note") or "EV actuals exclude buses and HGVs (DfT VEH0142 body-type split of the C1 release); forecasts are DFES/NESO as published."
+
+    def ev_table(rows, kind):
+        if not rows:
+            return f"_No {kind} adjusted._"
+        d = pd.DataFrame(rows)
+        uk = d.groupby(["period", "fuel"], as_index=False)[["live", "excluded", "review"]].sum().assign(geo="UKPN Total")
+        tot = d.groupby(["period", "geo"], as_index=False)[["live", "excluded", "review"]].sum().assign(fuel="BEV + PHEV")
+        utot = d.groupby("period", as_index=False)[["live", "excluded", "review"]].sum().assign(geo="UKPN Total", fuel="BEV + PHEV")
+        a = pd.concat([utot, uk, tot, d], ignore_index=True)
+        order = {"UKPN Total": 0, "EPN": 1, "LPN": 2, "SPN": 3}
+        a = a.assign(o1=a.geo.map(order), o2=a.fuel.map({"BEV + PHEV": 0, "BEV": 1, "PHEV": 2})).sort_values(["period", "o1", "o2"])
+        return "| Period | Area | Fuel | Live | Buses + HGVs excluded | Review |\n|---|---|---|---|---|---|\n" + "\n".join(
+            f"| {r.period} | {r.geo} | {r.fuel} | {int(r.live):,} | {int(r.excluded):,} | {int(r.review):,} |" for r in a.itertuples())
+    ev_nc = evr.get("nowcast") or {}
+    anc_v = ((evb.get("network_anchor") or {}).get("dfes")) or {}
+    anchor_txt = "; ".join(f"{a} {v['Total']:,.0f}" for a, v in anc_v.items()) or "not recorded"
+    anchor_note = ("The 31 March 2025 starting point is the DFES opening stock as published. DFES EV stock covers cars, vans, taxis, PHVs and "
+                   "motorcycles and excludes buses and HGVs (the DFES HGV/bus workbook is not used), so it is on the same basis as the review "
+                   "actuals, which exclude buses and HGVs.")
+    cmp_txt = ", ".join(f"{os.path.basename(k)} {v.get('ev_rows_dropped')}" for k, v in (bm.get("comparison_ev_rows_dropped") or {}).items()) or "none recorded"
+    ev_section = (f"Split `{evb.get('split_id')}` (seal `{evb.get('seal_sha256')}`), built from the C1 LSOA output SHA-256 "
+                  f"`{(evb.get('c1_lsoa_sha256') or '')[:16]}...` of release `{(evb.get('c1_release') or {}).get('release_id') if isinstance(evb.get('c1_release'), dict) else evb.get('c1_release')}`; "
+                  f"VEH0142 {(evb.get('veh0142') or {}).get('source')} {(evb.get('veh0142') or {}).get('label') or ''} (latest quarter "
+                  f"{(evb.get('veh0142') or {}).get('latest_quarter')}; carried forward: {evb.get('carried_forward_periods') or 'none'}). Split QA: {evb.get('qa_summary')}.\n\n"
+                  f"{evb.get('source') or ''}\n\n**{ev_note}**\n\n### C1 actuals (network level)\n{ev_table(evr.get('dno_table'), 'actuals')}\n\n"
+                  f"### Network 31 March 2025 starting point (DFES opening stock as published, BEV + PHEV)\n{anchor_txt}\n\n{anchor_note}\n\n"
+                  f"Comparison-file copies: EV rows dropped {cmp_txt}.\n\n"
+                  f"### SMMT nowcast ({ev_nc.get('state', 'n/a')})\n{ev_nc.get('method', '')}\n\n{ev_table(ev_nc.get('dno_table'), 'nowcast months')}\n") if evb else "_No EV body-type split recorded._\n"
     # ---------------------------------------------------------------- README
     readme = f"""# Four-technology dashboard — {bm.get('version', 'Review')} — INTERNAL UKPN TEST BUILD — NOT LIVE
 
@@ -152,13 +184,16 @@ or publication.
 - Built {bm['built_at']} with: `{bm['command']}`
 - Heat Pump / Solar PV candidate `{mid}` (seal `{bm['mcs_candidate']['seal_sha256'][:16]}`, QA {bm['mcs_candidate']['qa']['passed']}/{bm['mcs_candidate']['qa']['total']})
 - EV Charger candidate `{cid}` (seal `{bm['charger_candidate']['seal_sha256'][:16]}`, QA {bm['charger_candidate']['qa']['passed']}/{bm['charger_candidate']['qa']['total']})
+- EV body-type split `{evb.get('split_id')}` (seal `{(evb.get('seal_sha256') or '')[:16]}`, QA {evb.get('qa_summary')}): {ev_note}
+  {evb.get('source') or ''} {anchor_note}
 - Output `dashboard_review.html` SHA-256 `{out['sha256']}`
 - Full input and embedded-file hashes: `build_manifest.json`.
 
 ## Regenerating after a data refresh
 ```
 python -m data_manager.chargers                                   # new charger candidate if the LCT Register or ZapMap file changed
-python -m data_manager.review_build --out review_build/<name> --mcs-candidate <MCSC-...> --charger-candidate <EVCC-...>
+python -m data_manager.ev_bodytype build                          # EV body-type split of the C1 release in force (buses / HGVs excluded)
+python -m data_manager.review_build --out review_build/<name> --mcs-candidate <MCSC-...> --charger-candidate <EVCC-...> --ev-split <EVBT-...>
 python -m data_manager.review_data_qa review_build/<name>
 python -m data_manager.review_browser_test review_build/<name>
 python -m data_manager.review_docs review_build/<name>
@@ -177,9 +212,19 @@ Status: **review only.** The Heat Pump / Solar PV methodology is PROPOSED (data_
 not been approved; the EV Charger series are a new review candidate. Nothing here is published.
 
 ## EV (vehicles)
-- Actuals: current live C1 release (latest actual {ev_meta.get('latest_actual_period')}), byte-identical to the live files.
+- **{ev_note}** (review builds only; approved 2026-12-03. The live dashboard is unchanged.)
+- Actuals: current live C1 release (latest actual {ev_meta.get('latest_actual_period')}) minus the buses and HGVs of the sealed EV body-type
+  split `{evb.get('split_id')}` (C1 LSOA stock x DfT VEH0142 local-authority body-type shares, data_manager/ev_bodytype.py) at the same period,
+  geography (network / licence area / LA / LAEP) and fuel. Cars, vans, motorcycles, other and unallocated vehicles are kept. The split's own
+  totals equal the live C1 values exactly (checked before subtracting).
 - Provisional SMMT nowcast `{smmt.get('candidate_id')}` (baseline {smmt.get('baseline_period')}, to {smmt.get('latest_nowcast_month')}); shown as provisional.
-- Forecasts: DFES / UKPN Holistic Transition trajectories as on the live dashboard.
+  {'The buses and HGVs of the baseline period are subtracted from every nowcast month (held flat; the nowcast is not split by body type).' if ev_nc.get('state') == 'adjusted' else 'Not shown by the page (stale baseline): unchanged.'}
+- Forecasts: DFES / UKPN Holistic Transition trajectories as published (not changed).
+- **Network starting point:** {anchor_note} At Network level (UKPN Total, EPN, LPN, SPN) the EV charts start on 31 March 2025 from that
+  DFES value ({anchor_txt}); LA and LAEP charts start from their C1 31 March 2025 actual (buses and HGVs excluded as above).
+- **Split source:** {evb.get('source') or 'not recorded'} Split QA: {evb.get('qa_summary') or 'n/a'}.
+- The embedded copies of the `dashboard_comparison_*` files carry **no EV rows** (the page reads EV only from the adjusted integration
+  files); their non-EV rows are byte-identical.
 
 ## Heat Pump
 - Candidate `{mid}`: MCS + LCT Register (Connected only), Policy B: LCT records not confirmed as MCS duplicates are counted; confirmed
@@ -316,6 +361,10 @@ Output `dashboard_review.html`: {out['bytes']:,} bytes, SHA-256 `{out['sha256']}
 ## Source candidates
 - Heat Pump / Solar PV `{mid}`: QA {bm['mcs_candidate']['qa']['passed']}/{bm['mcs_candidate']['qa']['total']}, seal `{bm['mcs_candidate']['seal_sha256']}`
 - EV Charger `{cid}`: QA {bm['charger_candidate']['qa']['passed']}/{bm['charger_candidate']['qa']['total']}, seal `{bm['charger_candidate']['seal_sha256']}`
+- EV body-type split `{evb.get('split_id')}`: QA {evb.get('qa_summary') or str((evb.get('qa') or {}).get('passed')) + '/' + str((evb.get('qa') or {}).get('total'))}, seal `{evb.get('seal_sha256')}`
+
+## EV body-type exclusion (buses and HGVs)
+{ev_section}
 
 ## Data integrity (decoded from the packaged HTML: `python -m data_manager.review_data_qa`) - {sum(q['passed'] for q in dq['checks'])}/{len(dq['checks'])} passed
 | Result | Check | Detail |
@@ -371,7 +420,8 @@ Heat pump model coverage (source evidence, Phase 21C investigation; no values im
 Mark each item Agree / Comment. Note the technology, area and month for anything that looks wrong.
 
 1. [ ] The "INTERNAL UKPN TEST BUILD — NOT LIVE" banner, vintages and provisional months are clear.
-2. [ ] EV vehicles look the same as the live dashboard (C1 actuals, SMMT provisional nowcast, forecasts).
+2. [ ] EV vehicles: C1 actuals and the SMMT provisional nowcast exclude buses and HGVs (lower than the live dashboard by the excluded
+       amounts in QA_REPORT.md); forecasts unchanged. The note "{ev_note}" is clear.
 3. [ ] Heat Pump: installations reported as "domestic heat pump installations" (reporting convention), with Actual vs DFES shown side by side
        (no percentage, no Ahead / Behind), is acceptable.
 4. [ ] Heat Pump: UKPN Total DFES lines use the DFES 2026 network-level totals; EPN / LPN / SPN, LA and LAEP lines use the source model's local

@@ -15,6 +15,8 @@
     <p class="muted">Register a new LCT Register export or ZapMap snapshot when it arrives; the previous file is kept. Then build a sealed charger
         candidate. Series are kept separate: domestic notified chargers (LCT Register, Connected), non-domestic / unknown, V2G, and public charging
         (ZapMap locations, devices, connectors).</p>
+    <p class="muted">The LCT Register is one registration shared with the MCS candidate: register or replace it on <a href="/lct-register">LCT REGISTER</a>
+        (format, scope and technology checks shown there). Registering it below with kind "LCT Register" is the same registration.</p>
     <form id="up" onsubmit="return upload(event)">
         <select name="kind">{% for k, v in kinds.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select>
         <input type="file" name="file" accept=".csv" required>

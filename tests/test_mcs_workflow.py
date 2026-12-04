@@ -556,3 +556,198 @@ def test_real_mcs_file_profile(tmp_path):
     src, _ = s.add_upload(files[-1], os.path.basename(files[-1]))
     assert src["status"] == "ANALYSED", src.get("profile", {}).get("classification")
     assert src["profile"]["ukpn"]["rows"] > 0
+
+
+# ---------------------------------------------------------------- single LCT Register registration (shared with the charger candidate)
+def _comparison_lct_rows(tmp_path):
+    return pd.read_csv(tmp_path / "LCT Register.csv", dtype=str, keep_default_na=False).to_dict("records")
+
+
+def test_mcs_candidate_reads_the_registered_lct_register(store, tmp_path, comparison_inputs, monkeypatch):
+    from data_manager import chargers as CH
+    from data_manager.mcs import geography
+    monkeypatch.setattr(geography, "load", lambda *a, **k: store.geo)
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    kw = {k: v for k, v in comparison_inputs.items() if k != "lct_path"}
+    m0 = CAND.build(store, progress=lambda *_: None, **kw)                                  # nothing registered: fallback, visible
+    assert m0["lct_register"]["registration"]["state"] == "FALLBACK" and "fallback" in m0["warnings"][0]
+    assert m0["lct_register"]["registration"]["path"] == os.path.join(str(tmp_path), "lct", "LCT Register.csv")
+    rows = _comparison_lct_rows(tmp_path)
+    p1 = MF.lct_file_full(tmp_path / "pascal.csv", rows, "PASCAL")
+    CH.register_source(store.root, p1, "lct_register", "LCT Register.csv", "reviewer")
+    reg1 = CH.registry(store.root)["current"]["lct_register"]
+    assert CAND.resolve_paths(store)["lct_path"] == reg1["path"]
+    m1 = CAND.build(store, progress=lambda *_: None, **kw)
+    assert m1["lct_register"]["sha256"] == reg1["sha256"] == m1["inputs"]["lct_register_sha256"] and m1["warnings"] == []
+    assert m1["lct_register"]["registration"]["state"] == "REGISTERED" and m1["lct_register"]["format"] == "PASCAL"
+    assert "lct_register_adapter" not in m1["inputs"]                                       # PascalCase: ids as before
+    assert CAND.current_inputs(store, **kw)[1] == m1["input_fingerprint"]                   # current
+    # a new Databricks extract with the same records replaces it: the old candidate becomes stale; the new one is equivalent
+    p2 = MF.lct_file_full(tmp_path / "databricks.csv", rows, "DATABRICKS")
+    CH.register_source(store.root, p2, "lct_register", "lct_register_latest.csv", "reviewer", "new Databricks extract")
+    assert CAND.current_inputs(store, **kw)[1] != m1["input_fingerprint"]
+    m2 = CAND.build(store, progress=lambda *_: None, **kw)
+    reg2 = CH.registry(store.root)["current"]["lct_register"]
+    assert m2["lct_register"]["sha256"] == reg2["sha256"] and m2["lct_register"]["format"] == "DATABRICKS"
+    assert m2["inputs"]["lct_register_adapter"]["version"] == "lct-register-adapter/1" and m2["candidate_id"] != m1["candidate_id"]
+    assert m2["qa"]["passed"] == m2["qa"]["total"]
+    same = [n for n in m1["files_sha256"] if n != "qa.csv"]
+    assert [n for n in same if m1["files_sha256"][n] != m2["files_sha256"].get(n)] == []   # identical outputs from either format
+    assert {k: m1["lct_register"][k] for k in ("rows", "hp_solar_rows", "latest_modified", "scope", "status", "date_status")} == \
+           {k: m2["lct_register"][k] for k in ("rows", "hp_solar_rows", "latest_modified", "scope", "status", "date_status")}
+
+
+def _mcs_import_register(tmp_path, extra=()):
+    R = MF.lct_row
+    rows = [{**R("MI1", "Heat Pump", "2025-04-01", "5", "kW", "1000000000001", "AB1 1AA", modified="2026-01-02 08:00:00.5"), "_source": "MCS_IMPORT"},
+            {**R("MI2", "Heat Pump", "2025-04-02", "5", "kW", "1000000000002", "AB1 1AA", modified="2026-01-02 08:00:00.5"), "_source": "MCS_IMPORT"},
+            {**R("MI0", "Heat Pump", "2024-01-02", "5", "kW", "1000000000077", "AB1 1AA", modified="2026-01-02 08:00:00.5"), "_source": "MCS_IMPORT"},  # outside the months
+            {**R("S1", "Heat Pump", "2025-04-16", "6", "kW", "1000000000099", "AB1 1AB", dno="SPN", modified="2026-01-02 08:00:00.5"), "_source": "SAP_CRM"},
+            *extra]
+    return MF.lct_file_full(tmp_path / "lct_register_latest.csv", rows, "DATABRICKS")
+
+
+def test_mcs_import_rows_qa_metric_and_threshold(store, tmp_path):
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    kw = dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"), progress=lambda *_: None)
+    m = CAND.build(store, lct_path=_mcs_import_register(tmp_path), **kw)
+    d = store.path("candidates", m["candidate_id"])
+    qa = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check")
+    assert qa.passed["lct_mcs_import_rows_matched"]
+    mi = m["lct_register"]["mcs_import"]
+    assert (mi["rows_in_mcs_covered_months"], mi["confirmed"], mi["unmatched_not_confirmed"], mi["match_rate_confirmed"]) == (2, 2, 0, 1.0)
+    assert mi["threshold_max_unmatched_share"] == CAND.MCS_IMPORT_MAX_UNMATCHED_SHARE == 0.05
+    t = pd.read_csv(os.path.join(d, "lct_mcs_import_matching.csv"))
+    assert t.mcs_import_rows.sum() == 2 and t.month_covered_by_mcs_source.all()          # MI0 (Jan 2024) is outside the candidate months
+    # an MCS_IMPORT row with no MCS partner in a covered month: 1 of 3 unconfirmed (33%) > 5% -> the check fails (Policy B unchanged)
+    R = MF.lct_row
+    bad = {**R("MI3", "Heat Pump", "2025-04-20", "5", "kW", "1999999999991", "AB1 1AB", dno="SPN", modified="2026-01-02 08:00:00.5"), "_source": "MCS_IMPORT"}
+    m2 = CAND.build(store, lct_path=_mcs_import_register(tmp_path, [bad]), **kw)
+    qa2 = pd.read_csv(os.path.join(store.path("candidates", m2["candidate_id"]), "qa.csv")).set_index("check")
+    assert not qa2.passed["lct_mcs_import_rows_matched"] and "33.3%" in qa2.detail["lct_mcs_import_rows_matched"]
+    mi2 = m2["lct_register"]["mcs_import"]
+    assert (mi2["rows_in_mcs_covered_months"], mi2["confirmed"], mi2["distinct"], mi2["unmatched_share"]) == (3, 2, 1, 0.3333)
+    pol = pd.read_csv(os.path.join(store.path("candidates", m2["candidate_id"]), "policy_totals_dno.csv"))
+    b = pol[(pol.policy == "B_MCS_PLUS_LCT_UNCONFIRMED") & (pol.technology == "Heat Pump")].installs.sum()
+    a = pol[(pol.policy == "A_MCS_ONLY") & (pol.technology == "Heat Pump")].installs.sum()
+    assert b - a == 2                                                                       # MI3 and S1: same treatment as any register row
+    # PascalCase register (no source column): no MCS_IMPORT check
+    p = MF.lct_file(tmp_path / "pascal.csv", [MF.lct_row("K1", "Heat Pump", "2025-04-01", "5", "kW", "1000000000001", "AB1 1AA")])
+    m3 = CAND.build(store, lct_path=p, **kw)
+    qa3 = pd.read_csv(os.path.join(store.path("candidates", m3["candidate_id"]), "qa.csv")).set_index("check")
+    assert "lct_mcs_import_rows_matched" not in qa3.index and "mcs_import" not in m3["lct_register"]
+
+
+def test_mcs_import_per_month_rate_flag_and_warning(store, tmp_path, monkeypatch):
+    """Per-month rate and flag in lct_mcs_import_matching.csv; a WARNING-level QA item (never failing) lists months above
+    the per-month limit; the aggregate 5% check is unchanged. (Fixture months are tiny: the minimum row count is lowered.)"""
+    monkeypatch.setattr(CAND, "MCS_IMPORT_MONTH_MIN_ROWS", 1)
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    kw = dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"), progress=lambda *_: None)
+    m = CAND.build(store, lct_path=_mcs_import_register(tmp_path), **kw)
+    d = store.path("candidates", m["candidate_id"])
+    t = pd.read_csv(os.path.join(d, "lct_mcs_import_matching.csv"), keep_default_na=False)
+    assert {"month_mcs_import_rows", "month_unmatched_not_confirmed", "month_unmatched_share", "month_flag"} <= set(t.columns)
+    assert t.month_unmatched_share.tolist() == [0.0] and t.month_flag.tolist() == [""]
+    qa = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check")
+    assert qa.passed["lct_mcs_import_rows_matched_by_month"] and qa.detail["lct_mcs_import_rows_matched_by_month"].startswith("OK")
+    assert m["lct_register"]["mcs_import"]["months_above_month_threshold"] == [] and m["warnings"] == []
+    assert CAND.MCS_IMPORT_MONTH_WARN_UNMATCHED_SHARE == m["lct_register"]["mcs_import"]["month_warn_unmatched_share"] == 0.10
+    R = MF.lct_row
+    bad = {**R("MI3", "Heat Pump", "2025-04-20", "5", "kW", "1999999999991", "AB1 1AB", dno="SPN", modified="2026-01-02 08:00:00.5"), "_source": "MCS_IMPORT"}
+    m2 = CAND.build(store, lct_path=_mcs_import_register(tmp_path, [bad]), **kw)
+    d2 = store.path("candidates", m2["candidate_id"])
+    t2 = pd.read_csv(os.path.join(d2, "lct_mcs_import_matching.csv"), keep_default_na=False)
+    apr = t2[t2.period == "2025-04"]
+    assert apr.month_mcs_import_rows.tolist() == [3] and apr.month_unmatched_not_confirmed.tolist() == [1]
+    assert apr.month_unmatched_share.tolist() == [0.3333] and apr.month_flag.tolist() == ["ABOVE_MONTH_THRESHOLD"]
+    qa2 = pd.read_csv(os.path.join(d2, "qa.csv")).set_index("check")
+    assert not qa2.passed["lct_mcs_import_rows_matched"]                                   # aggregate gate unchanged
+    det = qa2.detail["lct_mcs_import_rows_matched_by_month"]
+    assert qa2.passed["lct_mcs_import_rows_matched_by_month"] and det.startswith("WARNING") and "2025-04 33.3% of 3" in det
+    assert m2["lct_register"]["mcs_import"]["months_above_month_threshold"] == [
+        {"period": "2025-04", "rows": 3, "unmatched_not_confirmed": 1, "unmatched_share": 0.3333, "explained_by": None}]
+    assert len(m2["warnings"]) == 1 and "2025-04 33.3% of 3" in m2["warnings"][0]
+    pol = pd.read_csv(os.path.join(d2, "policy_totals_dno.csv"))                           # Policy B unchanged
+    b = pol[(pol.policy == "B_MCS_PLUS_LCT_UNCONFIRMED") & (pol.technology == "Heat Pump")].installs.sum()
+    a = pol[(pol.policy == "A_MCS_ONLY") & (pol.technology == "Heat Pump")].installs.sum()
+    assert b - a == 2
+
+
+def test_mcs_import_month_already_provisional_for_unusable_mpans_is_noted_not_warned(store, tmp_path, monkeypatch):
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    monkeypatch.setattr(CAND, "_mcs_mpan_unusable_months", lambda *a: {"2025-04"})
+    kw = dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"), progress=lambda *_: None)
+    R = MF.lct_row
+    bad = {**R("MI3", "Heat Pump", "2025-04-20", "5", "kW", "1999999999991", "AB1 1AB", dno="SPN", modified="2026-01-02 08:00:00.5"), "_source": "MCS_IMPORT"}
+    m = CAND.build(store, lct_path=_mcs_import_register(tmp_path, [bad]), **kw)
+    d = store.path("candidates", m["candidate_id"])
+    t = pd.read_csv(os.path.join(d, "lct_mcs_import_matching.csv"), keep_default_na=False)
+    assert t[t.period == "2025-04"].month_flag.tolist() == ["ABOVE_MONTH_THRESHOLD_PROVISIONAL_MCS_MPAN_UNUSABLE"]
+    det = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check").detail["lct_mcs_import_rows_matched_by_month"]
+    assert det.startswith("OK") and "already PROVISIONAL for unusable MCS MPANs (noted): 2025-04 33.3% of 3" in det
+    assert m["lct_register"]["mcs_import"]["months_above_month_threshold"][0]["explained_by"] == "PROVISIONAL: MCS_MPAN_UNUSABLE"
+    assert m["warnings"] == []
+
+
+def test_mcs_mpan_unusable_months_follow_periods_csv():
+    cov = pd.DataFrame({"month": ["2025-11", "2025-12"], "status": ["COVERED", "COVERED"]})
+    mcs_c = pd.DataFrame({"period": ["2025-11"] * 4 + ["2025-12"] * 4, "scope_status": "UKPN",
+                          "mpan_status": ["VALID"] * 4 + ["INVALID", "INVALID", "INVALID", "VALID"]})
+    assert CAND._mcs_mpan_unusable_months(["2025-11", "2025-12"], cov, mcs_c, "2026-09-01") == {"2025-12"}
+
+
+def test_mcs_import_metric_for_pascalcase_initiate_request_keeps_candidate_ids(store, tmp_path):
+    """PascalCase export: MCS_IMPORT rows are those with Initiate_Request == "MCS_Import"; the same metric and checks are
+    reported, and the fingerprint inputs (so the candidate id) are exactly as before (no adapter entry, no new key)."""
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    kw = dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"), progress=lambda *_: None)
+    R = MF.lct_row
+    imp = lambda r: {**r, "Initiate_Request": "MCS_Import"}
+    rows = [imp(R("MI1", "Heat Pump", "2025-04-01", "5", "kW", "1000000000001", "AB1 1AA", modified="2026-01-02 08:00:00.5")),
+            imp(R("MI2", "Heat Pump", "2025-04-02", "5", "kW", "1000000000002", "AB1 1AA", modified="2026-01-02 08:00:00.5")),
+            imp(R("MI3", "Heat Pump", "2025-04-20", "5", "kW", "1999999999991", "AB1 1AB", dno="SPN", modified="2026-01-02 08:00:00.5")),
+            {**R("S1", "Heat Pump", "2025-04-16", "6", "kW", "1000000000099", "AB1 1AB", dno="SPN", modified="2026-01-02 08:00:00.5"),
+             "Initiate_Request": "Customer"}]
+    p = MF.lct_file_full(tmp_path / "LCT Register.csv", rows, "PASCAL")
+    m = CAND.build(store, lct_path=p, **kw)
+    assert "lct_register_adapter" not in m["inputs"]
+    assert set(m["inputs"]) == {"sources", "geography_lookups", "lct_register_sha256", "dfes", "ecr_large_sha256", "published", "method"}
+    assert CAND.current_inputs(store, lct_path=p, **{k: v for k, v in kw.items() if k != "progress"})[2] == m["candidate_id"]
+    mi = m["lct_register"]["mcs_import"]
+    assert mi["source_field"].startswith("Initiate_Request") and mi["aggregate_is_gate"] is False
+    assert (mi["rows_in_mcs_covered_months"], mi["confirmed"], mi["distinct"], mi["unmatched_share"]) == (3, 2, 1, 0.3333)
+    d = store.path("candidates", m["candidate_id"])
+    qa = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check")
+    assert "lct_mcs_import_rows_matched" not in qa.index                                    # the Databricks gate is not applied
+    assert qa.passed["lct_mcs_import_rows_matched_reported"] and qa.detail["lct_mcs_import_rows_matched_reported"].startswith("WARNING")
+    assert "33.3%" in qa.detail["lct_mcs_import_rows_matched_reported"]
+    assert not [c for c in qa.index[~qa.passed.astype(bool)] if "mcs_import" in c]          # no MCS_IMPORT item fails
+    # 3 rows < MCS_IMPORT_MONTH_MIN_ROWS (50): the month is above 10% but only noted, not warned
+    det = qa.detail["lct_mcs_import_rows_matched_by_month"]
+    assert qa.passed["lct_mcs_import_rows_matched_by_month"] and det.startswith("OK")
+    assert "fewer than 50 rows (noted, too few to warn): 2025-04 33.3% of 3" in det
+    assert mi["month_min_rows"] == CAND.MCS_IMPORT_MONTH_MIN_ROWS == 50
+    assert mi["months_above_month_threshold"][0]["explained_by"] == "BELOW_MIN_ROWS: fewer than 50 rows"
+    assert any("PascalCase Initiate_Request" in w and "33.3%" in w for w in m["warnings"])
+    assert not any("per-month" in w for w in m["warnings"])
+    t = pd.read_csv(os.path.join(d, "lct_mcs_import_matching.csv"), keep_default_na=False)
+    assert t.mcs_import_rows.sum() == 3 and t.month_flag.tolist() == ["ABOVE_MONTH_THRESHOLD_BELOW_MIN_ROWS"]
+
+
+def test_outputs_version_is_bumped_and_the_status_page_fingerprint_follows_it(store, tmp_path, monkeypatch):
+    """Content-addressed ids never cover different contents: OUTPUTS_VERSION is part of the fingerprint, and the status page
+    (review_status.mcs_current_inputs) takes it from the same method_spec, so both call a candidate stale together."""
+    from data_manager import review_status as RS
+    assert CAND.OUTPUTS_VERSION == "20b.2" and CAND.method_spec()["outputs"] == CAND.OUTPUTS_VERSION
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    kw = dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"),
+              lct_path=str(tmp_path / "none_lct.csv"))
+    monkeypatch.setattr(CAND, "resolve_paths", lambda st, *a, _r=CAND.resolve_paths, **k: _r(st, **{**kw, **k}))
+    cache = RS.HashCache(str(tmp_path / "c.json"))
+    fp, cid = CAND.current_inputs(store)[1:]
+    rs_fp = RS.mcs_current_inputs(store, cache)[1]       # equality with CAND: test_review_status::test_cached_mcs_fingerprint_equals_candidate_fingerprint
+    monkeypatch.setattr(CAND, "OUTPUTS_VERSION", "20b.1")                                   # the previous version
+    old_fp, old_cid = CAND.current_inputs(store)[1:]
+    assert old_fp != fp and old_cid != cid
+    assert RS.mcs_current_inputs(store, cache)[1] != rs_fp                                  # the status page follows the same constant

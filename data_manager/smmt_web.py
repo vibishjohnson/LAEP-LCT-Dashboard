@@ -17,7 +17,7 @@ from flask import Blueprint, Response, abort, current_app, jsonify, redirect, re
 
 from .smmt_candidate_builder import (CANDIDATES_REL, FORECAST_SOURCE, INTEGRATION_REL, CandidateError,
                                      SMmtCandidateBuilder)
-from .smmt_dashboard_patch import patched_dashboard_from_repo
+from .smmt_dashboard_patch import preview_dashboard_from_repo
 
 bp = Blueprint("smmt_nowcast", __name__)
 CID_RE = re.compile(r"^SMMT-[A-Za-z0-9-]+$")
@@ -184,7 +184,7 @@ def preview_dashboard(cid):
     if man["status"] != "VALIDATED":
         abort(409, "only validated candidates can be previewed")
     try:
-        html = patched_dashboard_from_repo(b.root)
+        html = preview_dashboard_from_repo(b.root)      # pinned page + loader, or the already patched page; else 409
     except ValueError as e:
         abort(409, str(e))
     banner = ('<div id="smmtPreviewBanner" style="background:#FFF3CD;color:#664D03;padding:10px 16px;font-family:sans-serif;'

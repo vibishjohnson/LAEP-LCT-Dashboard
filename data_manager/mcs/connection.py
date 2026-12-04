@@ -33,6 +33,7 @@ import os
 
 import pandas as pd
 
+from data_manager import lct_register as LR
 from data_manager.ingestion import readers
 from data_manager.ingestion.config import Settings
 
@@ -91,10 +92,10 @@ def load_lct_generation(path):
     """Every LCT generating unit with MPAN, date, status, phase and AC rating (None when not an AC observation)."""
     if not path or not os.path.exists(path):
         return pd.DataFrame(columns=["Key", "mpan", "date", "status", "phase", "ac_kw", "solar_notification", "mcs_import"])
-    hdr = list(pd.read_csv(path, nrows=0).columns)
+    fmt, hdr = LR.columns(path)       # PascalCase export or Databricks extract (MCS_IMPORT -> Initiate_Request "MCS_Import")
     use = [c for c in LCT_COLUMNS if c in hdr]
     parts = []
-    for ch in pd.read_csv(path, usecols=use, dtype=str, keep_default_na=False, chunksize=200000):
+    for ch in LR.read(path, use, fmt=fmt):
         t = ch.Type.str.strip().str.lower()
         cat = ch.Category.str.strip() if "Category" in ch else pd.Series("Generation", index=ch.index)
         gen = cat.isin(["Generation", "Generation + Demand"]) & ~t.map(lambda x: any(k in x for k in NOT_GENERATION))

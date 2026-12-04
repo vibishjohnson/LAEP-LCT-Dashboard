@@ -14,6 +14,7 @@ import threading
 import time
 
 from flask import Blueprint, current_app, jsonify, render_template, request
+from werkzeug.wsgi import get_input_stream
 
 from . import contracts
 from .config import Settings
@@ -200,7 +201,9 @@ def api_upload():
         job_id = st.registry.create_job(name, length)
         part = st.registry.upload_path(job_id, part=True)
         h, received, last = hashlib.sha256(), 0, 0.0
-        stream = request.stream
+        # Same stream as request.stream, but bounded by this route's own limit (checked above from Content-Length) so an
+        # app-wide MAX_CONTENT_LENGTH cannot lower it (works with the pinned Werkzeug 2.3 and with 3.x).
+        stream = get_input_stream(request.environ, max_content_length=s.max_upload_bytes)
         try:
             with open(part, "wb") as f:
                 while True:

@@ -521,3 +521,237 @@ def test_live_chain_env_resolves_the_live_release(tmp_path):
         assert [r["release_id"] for r in got["chain"]] == [r["release_id"] for r in live["chain"]]
     finally:
         states.remove_env(dest)
+
+
+# ------------------------------------------------------------------ Data Manager UI: register a staged DfT version, run the baseline
+REPO_STORES = (os.path.join(REPO, "source_registry"), os.path.join(REPO, "c1_candidates"))
+
+
+def _store_snapshot():
+    """Names, sizes and mtimes of every file in the repository's own source registry and C1 workspace (or absence)."""
+    out = {}
+    for root in REPO_STORES:
+        if not os.path.isdir(root):
+            out[root] = None
+            continue
+        for d, _, fs in os.walk(root):
+            for f in fs:
+                p = os.path.join(d, f)
+                try:
+                    st_ = os.stat(p)
+                    out[p] = (st_.st_size, st_.st_mtime)
+                except OSError:
+                    pass
+    return out
+
+
+@pytest.fixture
+def repo_stores_untouched():
+    before = _store_snapshot()
+    yield
+    assert _store_snapshot() == before, "the repository source registry / C1 workspace changed"
+
+
+def _ui_app(tmp_path, src_settings=None):
+    """Data Manager app with the DfT ingestion and C1 refresh blueprints on disposable stores (as app_data_manager wires them)."""
+    from dataclasses import replace
+    from flask import Flask
+    from data_manager.c1_refresh import web
+    from data_manager.ingestion import web as ingest_web
+    from data_manager.ingestion.config import Settings
+    app = Flask("t", template_folder=os.path.join(REPO, "templates"))
+    s = src_settings or replace(Settings(), registry_root=str(tmp_path / "src_registry"), compare_with_production=False)
+    ingest = ingest_web.init_app(app, s, {"compare_with_production": False})
+    st = web.init_app(app, C.Workspace(root=str(tmp_path / "c1ws")), memory_mb=1500, timeout_s=1200)
+    return app, ingest.registry, st
+
+
+def _fake_version(reg, dataset="VEH0135", fmt="csv", status="STAGED", content=b"LSOA21CD\n"):
+    """A stored source version with a consistent manifest (as Registry.stage writes it), without running a parse."""
+    import json as _json
+    from data_manager.ingestion.registry import now, sha256_file
+    reg.ensure()
+    sha_ = hashlib.sha256(content + uuid.uuid4().bytes).hexdigest()
+    label = f"{dataset}-2026Q2-{sha_[:6]}"
+    rel = f"versions/{dataset}/2026_Q2/{label}"
+    with reg.db() as c:
+        vid = c.execute("INSERT INTO versions (label, dataset, period_label, period_end, sha256, original_filename, format, size_bytes, "
+                        "rows, status, path, staged_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (label, dataset, "2026 Q2", "2026-06-30", sha_, f"x.{fmt}", fmt, len(content), 1, status, rel, now())).lastrowid
+    d = reg.path(rel)
+    os.makedirs(d)
+    with open(os.path.join(d, f"original.{fmt}"), "wb") as f:
+        f.write(content)
+    m = {"version_id": vid, "files": {f"original.{fmt}": {"sha256": sha256_file(os.path.join(d, f"original.{fmt}"))}}}
+    with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
+        _json.dump(m, f)
+    with reg.db() as c:
+        c.execute("UPDATE versions SET manifest_sha256=? WHERE id=?", (sha256_file(os.path.join(d, "manifest.json")), vid))
+    return reg.version(vid)
+
+
+@pytest.fixture
+def blocking_worker(monkeypatch):
+    """Replaces the background worker: records each launch and holds the single C1 job slot until released."""
+    import threading
+    from data_manager.c1_refresh import web
+    calls, gate = [], threading.Event()
+
+    def fake_run(st, jid, label, command="generate", after=None):
+        calls.append({"job": jid, "label": label, "command": command, "after": after})
+        try:
+            gate.wait(60)
+        finally:
+            st.running = None
+    monkeypatch.setattr(web, "_run", fake_run)
+    yield calls, gate
+    gate.set()
+
+
+def _wait_slot(st, timeout=10):
+    t0 = time.time()
+    while st.running and time.time() - t0 < timeout:
+        time.sleep(0.05)
+    assert not st.running
+
+
+def test_ui_register_refusals_and_launch(tmp_path, blocking_worker, repo_stores_untouched):
+    calls, gate = blocking_worker
+    app, src, st = _ui_app(tmp_path)
+    c = app.test_client()
+    ok = _fake_version(src)
+    v142 = _fake_version(src, dataset="VEH0142")
+    xlsx = _fake_version(src, fmt="xlsx")
+    failed = _fake_version(src, status="FAILED_STAGING")
+    assert c.post("/api/c1-refresh/register", data="x").status_code == 415
+    assert c.post("/api/c1-refresh/register", json={}).status_code == 400
+    assert c.post("/api/c1-refresh/register", json={"source_version_id": 99999}).status_code == 404
+    r = c.post("/api/c1-refresh/register", json={"source_version_id": v142["id"]})
+    assert r.status_code == 400 and "only VEH0135" in r.get_json()["error"]
+    r = c.post("/api/c1-refresh/register", json={"source_version_id": xlsx["id"]})
+    assert r.status_code == 400 and "df_VEH0135.csv" in r.get_json()["error"]
+    assert c.post("/api/c1-refresh/register", json={"source_version_id": failed["id"]}).status_code == 409
+    os.chmod(os.path.join(src.path(ok["path"]), "original.csv"), stat.S_IWRITE | stat.S_IREAD)
+    with open(os.path.join(src.path(ok["path"]), "original.csv"), "ab") as f:      # tampered stored bytes
+        f.write(b"x")
+    r = c.post("/api/c1-refresh/register", json={"source_version_id": ok["id"]})
+    assert r.status_code == 409 and "integrity" in r.get_json()["error"]
+    assert calls == [] and not os.path.isdir(st.ws.path("jobs"))          # refusals create nothing in the C1 workspace
+    good = _fake_version(src)
+    page = c.get(f"/dft-sources/{good['id']}").get_data(as_text=True)
+    assert "Register for C1 refresh" in page
+    assert "Register for C1 refresh" not in c.get(f"/dft-sources/{v142['id']}").get_data(as_text=True)
+    r = c.post("/api/c1-refresh/register", json={"source_version_id": good["id"]})
+    assert r.status_code == 202, r.get_json()
+    jid = r.get_json()["job"]
+    # the cli register code path, on the version's stored original bytes
+    assert calls[0]["command"] == "register" and calls[0]["label"] == os.path.join(src.path(good["path"]), "original.csv")
+    j = c.get(f"/api/c1-refresh/jobs/{jid}").get_json()["job"]
+    assert (j["kind"], j["state"], j["source_version_id"], j["sha256"]) == ("register", "QUEUED", good["id"], good["sha256"])
+    # one C1 job at a time, whatever its kind
+    assert c.post("/api/c1-refresh/register", json={"source_version_id": good["id"]}).status_code == 429
+    ev = [e["event"] for e in src.events(version_id=good["id"])]
+    assert ev == ["c1_registration_requested"]
+    calls[0]["after"]({"job": jid, "state": "FAILED", "error": "SystemExit: did not validate"})   # outcome is audited
+    assert [e["event"] for e in src.events(version_id=good["id"])][-1] == "c1_registration_failed"
+    gate.set()
+    _wait_slot(st)
+
+
+def test_ui_baseline_launches_and_refuses_concurrency(tmp_path, blocking_worker, monkeypatch, repo_stores_untouched):
+    from data_manager.c1_refresh import sources
+    calls, gate = blocking_worker
+    monkeypatch.setattr(sources, "current_release", lambda *a, **k: {"release_id": "R-TEST"})
+    app, src, st = _ui_app(tmp_path)
+    c = app.test_client()
+    page = c.get("/c1-refresh").get_data(as_text=True)
+    assert "Run baseline reproduction" in page and "Not run yet" in page
+    assert c.post("/api/c1-refresh/baseline", data="x").status_code == 415
+    r = c.post("/api/c1-refresh/baseline", json={})
+    assert r.status_code == 202
+    jid = r.get_json()["job"]
+    assert calls == [{"job": jid, "label": None, "command": "baseline", "after": None}]
+    j = c.get(f"/api/c1-refresh/jobs/{jid}").get_json()["job"]
+    assert (j["kind"], j["state"], j["release_id"]) == ("baseline", "QUEUED", "R-TEST")
+    r2 = c.post("/api/c1-refresh/baseline", json={})
+    assert r2.status_code == 429 and jid in r2.get_json()["error"]
+    assert c.post("/api/c1-refresh/register", json={"source_version_id": _fake_version(src)["id"]}).status_code == 429
+    assert len(calls) == 1
+    gate.set()
+    _wait_slot(st)
+    assert c.post("/api/c1-refresh/baseline", json={}).status_code == 202          # slot released: a new run may start
+
+
+def test_ui_baseline_refused_without_a_verified_release(tmp_path, monkeypatch, blocking_worker, repo_stores_untouched):
+    from data_manager.c1_refresh import sources
+    calls, _ = blocking_worker
+
+    def none(*a, **k):
+        raise ValueError("no COMPLETE C1 release")
+    monkeypatch.setattr(sources, "current_release", none)
+    app, _, st = _ui_app(tmp_path)
+    r = app.test_client().post("/api/c1-refresh/baseline", json={})
+    assert r.status_code == 409 and "no verified C1 release" in r.get_json()["error"] and calls == [] and not st.running
+
+
+def _wait_job(c, jid, timeout=1800):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        j = c.get(f"/api/c1-refresh/jobs/{jid}").get_json()["job"]
+        if j["state"] in ("COMPLETE", "FAILED") and "worker_peak_commit_mb" in j:
+            return j
+        time.sleep(1)
+    raise TimeoutError(jid)
+
+
+def test_ui_register_end_to_end_is_idempotent(tmp_path, repo_stores_untouched):
+    """Stage the real 2026 Q2 VEH0135 through the ingestion pipeline (temp registry), register it from the UI (real cli
+    register worker), then again: the second request registers nothing."""
+    from dataclasses import replace
+    from data_manager.c1_refresh import cli
+    from data_manager.ingestion import worker
+    from data_manager.ingestion.config import Settings
+    from data_manager.ingestion.registry import Registry
+    if not os.path.exists(Q2) or sha(Q2) != Q2_SHA:
+        pytest.skip("the validated 2026 Q2 VEH0135 is not present on this machine")
+    s = replace(Settings(), registry_root=str(tmp_path / "src_registry"), compare_with_production=False)
+    reg = Registry(s)
+    reg.ensure()
+    job = reg.create_job("df_VEH0135.csv", os.path.getsize(Q2))
+    shutil.copyfile(Q2, reg.upload_path(job))
+    reg.update_job(job, received_bytes=os.path.getsize(Q2), sha256=Q2_SHA)
+    worker.run(job, s)
+    v = reg.stage(job, "VEH0135", "2026 Q2")
+    app, src, st = _ui_app(tmp_path, s)
+    c = app.test_client()
+    r = c.post("/api/c1-refresh/register", json={"source_version_id": v["id"]})
+    assert r.status_code == 202, r.get_json()
+    j = _wait_job(c, r.get_json()["job"])
+    _wait_slot(st, 60)                                     # the audit hook runs before the job slot is released
+    assert j["state"] == "COMPLETE" and j["reused"] is False and j["worker_peak_commit_mb"] < 1500, j
+    c1 = cli.find_registered(st.ws, Q2_SHA)
+    assert c1 and c1["label"] == j["c1_version_label"] and c1["status"] == "STAGED"
+    again = c.post("/api/c1-refresh/register", json={"source_version_id": v["id"]})
+    assert again.status_code == 200 and again.get_json() == {"ok": True, "already_registered": True, "c1_version": c1["label"]}
+    c1reg = Registry(replace(Settings(), registry_root=st.ws.registry_root))
+    assert [x["sha256"] for x in c1reg.versions("VEH0135")] == [Q2_SHA]                       # registered once
+    assert len(os.listdir(st.ws.path("jobs"))) == 1                                             # no second job
+    assert cli.register(st.ws, Q2)["reused"] is True                                           # the CLI agrees
+    assert [e["event"] for e in src.events(version_id=v["id"])][-2:] == ["c1_registration_requested", "c1_registered"]
+    assert c1["label"] in c.get("/c1-refresh").get_data(as_text=True)
+
+
+def test_ui_baseline_end_to_end(tmp_path, october_root, monkeypatch, repo_stores_untouched):
+    """The UI baseline runs the real cli baseline worker against a disposable October release state."""
+    monkeypatch.setenv("LCT_C1_DATA_ROOT", october_root)
+    before = tree(october_root, *GUARDED)
+    app, _, st = _ui_app(tmp_path)
+    c = app.test_client()
+    r = c.post("/api/c1-refresh/baseline", json={})
+    assert r.status_code == 202, r.get_json()
+    j = _wait_job(c, r.get_json()["job"])
+    assert j["state"] == "COMPLETE" and j["baseline_passed"] is True and j["stage"] == "done", j
+    assert os.path.exists(st.ws.path("baseline", j["source_set_id"], "reproduction.json"))
+    page = c.get("/c1-refresh").get_data(as_text=True)
+    assert "PASSED" in page and "Re-run baseline reproduction" in page
+    assert tree(october_root, *GUARDED) == before

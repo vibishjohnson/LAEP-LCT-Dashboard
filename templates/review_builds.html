@@ -16,6 +16,24 @@
     <p class="muted">Checked {{ s.generated_at }}. Upload new data on the source pages, build new candidates, then build a review dashboard below.
         Step-by-step instructions: <code>HOW_TO_UPDATE_DATA.md</code> in the project folder.</p>
     {% for w in s.warnings %}<p><span class="badge b-wait">ACTION</span> {{ w }}</p>{% endfor %}
+    <h3>Sources</h3>
+    <table class="grid"><tr><th>Source</th><th>Where to update</th><th>Current file / registration</th><th>Vintage</th><th>Latest period</th><th>SHA-256</th><th>Due</th><th>Candidates not built from this copy</th></tr>
+    {% for r in s.sources %}<tr id="src-{{ r.key }}"><td><strong>{{ r.name }}</strong><br><span class="muted">{{ r.used_by }}</span></td>
+        <td>{% for w in r.where %}<a href="{{ w.href }}">{{ w.label }}</a>{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">no upload page</span>{% endfor %}</td>
+        <td><span class="badge {{ 'b-wait' if r.registration and r.registration.startswith('FALLBACK') else '' }}">{{ r.registration or '—' }}</span>
+            <br><span class="muted">{{ r.file or '' }}</span>
+            {% if r.warning %}<br><span class="badge b-wait">WARNING</span> {{ r.warning }}{% endif %}</td>
+        <td class="muted">{{ r.vintage or 'unknown' }}</td><td>{{ r.latest or '—' }}</td>
+        <td class="muted"><code title="{{ r.sha256 or '' }}">{{ (r.sha256 or '—')[:12] }}</code></td>
+        <td><span class="badge {{ 'b-ok' if r.due.state == 'OK' else ('b-bad' if r.due.state == 'DUE' else 'b-wait') }}" title="{{ r.due.rule }}">{{ r.due.state }}</span>
+            <br><span class="muted">{{ r.due.rule }} (expected {{ r.due.expected }})</span></td>
+        <td class="muted">{{ r.stale_candidates | join(', ') if r.stale_candidates else 'none' }}
+            {% for n in r.notes %}<br>{{ n }}{% endfor %}</td></tr>{% endfor %}</table>
+    <p class="muted">Due indicators are reminders only (no policy): monthly sources are due when the latest month is before the previous calendar month,
+        DfT quarterly when the latest quarter is before the last completed calendar quarter, file snapshots when older than the stated number of days.
+        SHA-256 values come from a cache keyed by path, size and modification time{% if s.hash_cache %} ({{ s.hash_cache.hits }} cached, {{ s.hash_cache.misses }} hashed){% endif %};
+        review builds always re-hash.</p>
+    <h3>Summary by technology (live releases and the actuals shown in review charts)</h3>
     <table class="grid"><tr><th>Technology</th><th>Source</th><th>Vintage</th><th>Latest period</th><th>Status</th><th>Refresh</th><th>Where to update</th></tr>
     {% for r in s.rows %}<tr><td>{{ r.technology }}</td><td>{{ r.source }}</td><td class="muted">{{ r.vintage or '' }}</td><td>{{ r.latest or '—' }}</td>
         <td>{{ r.state }}</td><td>{% if r.refresh %}<span class="badge {{ 'b-ok' if r.refresh == 'OK' else 'b-wait' }}">{{ r.refresh }}</span>{% endif %}</td>
@@ -25,25 +43,36 @@
 <h3>MCS (Heat Pump + Solar PV)</h3>
 <table class="grid"><tr><th>Candidate</th><th>Built</th><th>Months</th><th>QA</th><th>Intact</th><th>Current sources</th><th>Provisional months</th></tr>
 {% for c in s.candidates.mcs %}<tr><td>{{ c.id }}</td><td class="muted">{{ c.created }}</td><td>{{ c.months }}</td>
-    <td><span class="badge {{ 'b-ok' if c.qa_ok else 'b-bad' }}">{{ c.qa }}</span></td><td><span class="badge {{ 'b-ok' if c.intact else 'b-bad' }}">{{ 'yes' if c.intact else 'NO' }}</span></td>
+    <td><span class="badge {{ 'b-ok' if c.qa_ok else 'b-bad' }}">{{ c.qa }}</span>{% if c.warnings %} <span class="badge b-wait">{{ c.warnings | length }} WARNING{{ 'S' if c.warnings | length > 1 }}</span>
+        {% for w in c.warnings %}<br><span class="muted cand-warning">{{ w }}</span>{% endfor %}{% endif %}</td><td><span class="badge {{ 'b-ok' if c.intact else 'b-bad' }}">{{ 'yes' if c.intact else 'NO' }}</span></td>
     <td><span class="badge {{ 'b-ok' if c.current else 'b-wait' }}">{{ 'current' if c.current else 'stale' }}</span></td><td class="muted">{{ c.provisional }}</td></tr>
 {% else %}<tr><td colspan="7" class="muted">No MCS candidates — build one on <a href="/mcs-sources">MCS SOURCES</a>.</td></tr>{% endfor %}</table>
 <h3>EV chargers</h3>
 <table class="grid"><tr><th>Candidate</th><th>Built</th><th>Months</th><th>QA</th><th>Intact</th><th>Current sources</th><th>LCT vintage</th><th>ZapMap listed to</th></tr>
 {% for c in s.candidates.chargers %}<tr><td>{{ c.id }}</td><td class="muted">{{ c.created }}</td><td>{{ c.months }}</td>
-    <td><span class="badge {{ 'b-ok' if c.qa_ok else 'b-bad' }}">{{ c.qa }}</span></td><td><span class="badge {{ 'b-ok' if c.intact else 'b-bad' }}">{{ 'yes' if c.intact else 'NO' }}</span></td>
+    <td><span class="badge {{ 'b-ok' if c.qa_ok else 'b-bad' }}">{{ c.qa }}</span>{% if c.warnings %} <span class="badge b-wait">{{ c.warnings | length }} WARNING{{ 'S' if c.warnings | length > 1 }}</span>
+        {% for w in c.warnings %}<br><span class="muted cand-warning">{{ w }}</span>{% endfor %}{% endif %}</td><td><span class="badge {{ 'b-ok' if c.intact else 'b-bad' }}">{{ 'yes' if c.intact else 'NO' }}</span></td>
     <td><span class="badge {{ 'b-ok' if c.current else 'b-wait' }}">{{ 'current' if c.current else 'stale' }}</span></td><td>{{ c.lct_vintage }}</td><td>{{ c.zapmap }}</td></tr>
 {% else %}<tr><td colspan="8" class="muted">No charger candidates — build one on <a href="/ev-chargers">EV CHARGERS</a>.</td></tr>{% endfor %}</table>
 <p class="muted">EV vehicles (C1 actuals and the SMMT nowcast) are always taken from the current live release files; they are refreshed through their
     own guarded release pages, never from here.</p>
+<h3>EV body-type splits (review builds exclude buses and HGVs from EV actuals)</h3>
+<table class="grid" id="ev-splits"><tr><th>Split</th><th>Built</th><th>C1 periods</th><th>C1 release</th><th>QA</th><th>Seal</th><th>Usable</th></tr>
+{% for x in s.ev_splits %}<tr><td>{{ x.id }}</td><td class="muted">{{ x.created }}</td><td>{{ x.periods }}</td><td class="muted">{{ x.release or '—' }}</td>
+    <td><span class="badge {{ 'b-ok' if x.qa_ok else 'b-bad' }}">{{ x.qa }}</span></td><td class="muted"><code>{{ x.seal }}</code></td>
+    <td><span class="badge {{ 'b-ok' if x.valid else 'b-wait' }}">{{ 'current' if x.valid else 'NOT USABLE' }}</span>{% if x.problem %}<br><span class="muted">{{ x.problem }}</span>{% endif %}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">No EV body-type split — build one on <a href="/c1-refresh">C1 REFRESH</a>.</td></tr>{% endfor %}</table>
+<p class="muted">In review builds only, EV actuals (and the SMMT nowcast, held flat at the latest actual) exclude the buses and HGVs of the selected split;
+    forecasts are DFES / NESO as published. The live dashboard is unchanged.</p>
 </div>
 <div class="card"><h2>Build Latest Review Dashboard</h2>
 <p class="muted">Writes a new folder <code>review_build\dm_&lt;timestamp&gt;\</code> (never overwrites), runs the embedded-data QA and writes the review
     documents. It does not publish, change the live dashboard, release pins or candidates. Only intact, QA-passed candidates built from the current
-    sources are accepted.</p>
+    sources, and an intact, QA-passed EV body-type split of the C1 release in force, are accepted.</p>
 <form id="bf" onsubmit="return go(event)">
     <p>MCS candidate: <select name="mcs" id="mcs">{% for c in s.candidates.mcs if c.qa_ok and c.intact %}<option value="{{ c.id }}">{{ c.id }} ({{ c.months }}{{ '' if c.current else ', STALE' }})</option>{% endfor %}</select></p>
     <p>Charger candidate: <select name="chg" id="chg">{% for c in s.candidates.chargers if c.qa_ok and c.intact %}<option value="{{ c.id }}">{{ c.id }} ({{ c.months }}{{ '' if c.current else ', STALE' }})</option>{% endfor %}</select></p>
+    <p>EV body-type split (buses and HGVs excluded): <select name="evs" id="evs">{% for x in s.ev_splits if x.valid %}<option value="{{ x.id }}">{{ x.id }} ({{ x.periods }})</option>{% endfor %}</select></p>
     <p>Type the MCS candidate id to confirm: <input id="cm" size="40"> &nbsp; Type the charger candidate id: <input id="cc" size="40"></p>
     <p><label><input type="checkbox" id="ro"> I understand this is an internal review build of unapproved candidates, not a publication.</label></p>
     <button type="submit">Build Latest Review Dashboard</button>
@@ -53,8 +82,9 @@
     <code>python -m data_manager.review_browser_test review_build\&lt;folder&gt;</code> then <code>python -m data_manager.review_docs review_build\&lt;folder&gt;</code>.</p>
 </div>
 <div class="card"><h2>Review builds</h2>
-<table class="grid"><tr><th>Folder</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th></tr>
+<table class="grid"><tr><th>Folder</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>EV split</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th></tr>
 {% for b in s.builds %}<tr><td>{{ b.folder }}</td><td>{{ b.version }}</td><td class="muted">{{ b.built_at }}</td><td class="muted">{{ b.mcs }}</td><td class="muted">{{ b.chargers }}</td>
+    <td class="muted">{{ b.ev_split or '—' }}</td>
     <td class="muted">{% if b.cutoffs %}HP {{ b.cutoffs.hp_actual }} · PV {{ b.cutoffs.solar_actual }} · EV {{ b.cutoffs.ev_actual }}{% endif %}</td>
     <td>{{ b.data_qa }}</td><td>{{ b.browser }}</td><td class="muted">{{ b.sha256 }}</td></tr>{% endfor %}</table>
 </div>
@@ -62,6 +92,7 @@
 async function go(e) {
     e.preventDefault();
     const body = { mcs_candidate: document.getElementById('mcs').value, charger_candidate: document.getElementById('chg').value,
+                   ev_split: (document.getElementById('evs') || {}).value || '',
                    confirm_mcs: document.getElementById('cm').value.trim(), confirm_chargers: document.getElementById('cc').value.trim(),
                    confirm_review_only: document.getElementById('ro').checked };
     const r = await fetch('/api/review/build', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

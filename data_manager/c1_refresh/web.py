@@ -18,6 +18,7 @@ from flask import Blueprint, abort, current_app, jsonify, render_template, reque
 from . import config as C
 from . import sources, store
 from .engine import verify_package
+from data_manager import ev_bodytype as EB
 from data_manager.ingestion.config import Settings
 from data_manager.ingestion.procmem import MemoryCap
 from data_manager.ingestion.registry import Registry
@@ -27,6 +28,8 @@ DOWNLOADS = {"qa": "reports/qa_checks.csv", "restatement": "reports/restatement_
              "restatement_lsoa": "reports/restatement_lsoa_changes.csv", "source_revisions": "reports/source_revisions.csv",
              "pools": "reports/national_pools_and_lpn_floor.csv", "lsoa_latest": "c1_lsoa_latest_vintage.csv",
              "summary": "reports/summary.json", "manifest": "manifest.json"}
+# background worker module per job command (everything else is the C1 refresh command line)
+WORKER_MODULES = {"ev-bodytype": "data_manager.ev_bodytype"}
 
 
 class C1State:
@@ -74,7 +77,34 @@ def page_list():
     jobs = sorted((json.load(open(ws.path("jobs", n), encoding="utf-8")) for n in os.listdir(ws.path("jobs")) if n.endswith(".json")),
                   key=lambda j: j.get("started", ""), reverse=True)[:10]
     return render_template("c1_refresh.html", versions=registered_versions(ws), candidates=store.list_candidates(ws),
-                           baseline=base, live_release=live_release, jobs=jobs, running=st.running)
+                           baseline=base, live_release=live_release, jobs=jobs, running=st.running,
+                           splits=EB.list_splits(ws.root), split_files=EB.OUTPUT_FILES)
+
+
+@bp.route("/c1-refresh/ev-bodytype/<sid>/download/<name>")
+def download_bodytype(sid, name):
+    """An output file of a sealed EV body-type split (data only; never read by the dashboard)."""
+    p = EB.file_path(_st().ws.root, sid, name)
+    if not p:
+        abort(404)
+    return send_file(p, as_attachment=True, download_name=f"{sid}_{os.path.basename(p)}")
+
+
+@bp.route("/api/c1-refresh/ev-bodytype", methods=["POST"])
+def api_ev_bodytype():
+    """Build the EV body-type split (C1 release in force x VEH0142 shares; data only, not shown on the dashboard) in the
+    bounded background worker. Writes only to <C1 workspace>/ev_bodytype/<split id>/."""
+    st = _st()
+    if (request.get_json(silent=True) if request.is_json else None) is None:
+        return jsonify({"ok": False, "error": "JSON body required"}), 415
+    try:
+        cur = sources.current_release(verify_inputs=False)
+    except (OSError, ValueError, KeyError) as e:
+        return jsonify({"ok": False, "error": f"no verified C1 release in force: {e}"}), 409
+    jid, refused = _launch(st, {"kind": "ev-bodytype", "release_id": cur["release_id"]}, None, "ev-bodytype")
+    if refused:
+        return refused
+    return jsonify({"ok": True, "job": jid}), 202
 
 
 @bp.route("/c1-refresh/<cid>")
@@ -152,12 +182,112 @@ def api_dry_run(cid):
     return jsonify({"ok": True, "job": jid}), 202
 
 
-def _run(st, jid, label, command="generate"):
+def _source_registry():
+    """The DfT ingestion registry of this application (where /dft-ingest stages versions), or None if not enabled."""
+    ing = current_app.extensions.get("lct_ingest")
+    return ing.registry if ing else None
+
+
+def _launch(st, record, label, command, after=None, before_start=None):
+    """Claim the single C1 job slot, record the job and start the bounded worker. Returns (job id, None) or (None, response)."""
+    with st.lock:
+        if st.running:
+            return None, (jsonify({"ok": False, "error": f"job {st.running} is already running"}), 429)
+        jid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+        st.running = jid
+    try:
+        st.ws.ensure()
+        with open(st.ws.path("jobs", f"{jid}.json"), "w", encoding="utf-8") as f:
+            json.dump({"job": jid, "state": "QUEUED", **record, "started": sources.now()}, f)
+        if before_start:
+            before_start(jid)
+        threading.Thread(target=_run, args=(st, jid, label, command, after), daemon=True).start()
+    except Exception:
+        st.running = None
+        raise
+    return jid, None
+
+
+@bp.route("/api/c1-refresh/register", methods=["POST"])
+def api_register():
+    """Register a staged VEH0135 version from /dft-sources for C1 refresh.
+
+    Same code path as `python -m data_manager.c1_refresh.cli register <file>` (run in the bounded background worker), on
+    the version's stored original bytes. Idempotent on SHA-256: bytes already in the candidate registry are not registered
+    again. Audited in both registries (this one: c1_registration_*; the candidate registry: its own staging events)."""
+    from . import cli
+    st = _st()
+    body = request.get_json(silent=True) if request.is_json else None
+    if body is None:
+        return jsonify({"ok": False, "error": "JSON body required"}), 415
+    src = _source_registry()
+    if src is None:
+        return jsonify({"ok": False, "error": "DfT source ingestion is not enabled in this application"}), 503
+    try:
+        vid = int(body.get("source_version_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "source_version_id (integer) required"}), 400
+    v = src.version(vid)
+    if not v:
+        return jsonify({"ok": False, "error": f"unknown source version {vid}"}), 404
+    if v["dataset"] != "VEH0135":
+        return jsonify({"ok": False, "error": f"{v['label']} is {v['dataset']}; only VEH0135 is a C1 refresh input"}), 400
+    if v["status"] != "STAGED":
+        return jsonify({"ok": False, "error": f"{v['label']} is {v['status']}; only a staged (validated) version can be registered"}), 409
+    if v["format"] != "csv":
+        return jsonify({"ok": False, "error": f"{v['label']} is {v['format'].upper()}; C1 reads the df_VEH0135.csv data file "
+                                              f"(upload the CSV)"}), 400
+    if not src.verify_version(vid):
+        return jsonify({"ok": False, "error": f"{v['label']} failed its integrity check (stored files do not match the manifest)"}), 409
+    existing = cli.find_registered(st.ws, v["sha256"])
+    if existing:
+        if existing["status"] != "STAGED":
+            return jsonify({"ok": False, "error": f"these bytes are already in the candidate registry as {existing['label']} "
+                                                  f"({existing['status']})", "c1_version": existing["label"]}), 409
+        return jsonify({"ok": True, "already_registered": True, "c1_version": existing["label"]}), 200
+    original = os.path.join(src.path(v["path"]), "original.csv")
+
+    def requested(jid):
+        with src.db() as c:
+            src.event(c, "c1_registration_requested", version_id=vid, detail={"c1_job": jid, "c1_workspace": st.ws.root})
+
+    def finished(j):
+        with src.db() as c:
+            src.event(c, "c1_registered" if j.get("state") == "COMPLETE" else "c1_registration_failed", version_id=vid,
+                      detail={"c1_job": j.get("job"), "c1_version_label": j.get("c1_version_label"), "reused": j.get("reused"),
+                              "error": j.get("error")})
+
+    jid, refused = _launch(st, {"kind": "register", "source_version_id": vid, "version_label": v["label"], "sha256": v["sha256"]},
+                           original, "register", after=finished, before_start=requested)
+    if refused:
+        return refused
+    return jsonify({"ok": True, "job": jid}), 202
+
+
+@bp.route("/api/c1-refresh/baseline", methods=["POST"])
+def api_baseline():
+    """Baseline reproduction of the C1 release in force (same code path as `cli baseline`), in the bounded background
+    worker. Writes only inside the C1 workspace."""
+    st = _st()
+    if (request.get_json(silent=True) if request.is_json else None) is None:
+        return jsonify({"ok": False, "error": "JSON body required"}), 415
+    try:
+        cur = sources.current_release(verify_inputs=False)
+    except (OSError, ValueError, KeyError) as e:
+        return jsonify({"ok": False, "error": f"no verified C1 release in force: {e}"}), 409
+    jid, refused = _launch(st, {"kind": "baseline", "release_id": cur["release_id"]}, None, "baseline")
+    if refused:
+        return refused
+    return jsonify({"ok": True, "job": jid}), 202
+
+
+def _run(st, jid, label, command="generate", after=None):
     env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1", "LCT_C1_JOB": jid, "LCT_C1_WORKSPACE": st.ws.root}
     cap = MemoryCap(st.memory_mb)
     try:
-        p = subprocess.Popen([sys.executable, "-m", "data_manager.c1_refresh.cli", command, label], cwd=C.PROJECT_ROOT, env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        module = WORKER_MODULES.get(command, "data_manager.c1_refresh.cli")
+        p = subprocess.Popen([sys.executable, "-m", module, command] + ([label] if label is not None else []),
+                             cwd=C.PROJECT_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         cap.assign(p)
         try:
             out, _ = p.communicate(timeout=st.timeout_s)
@@ -175,6 +305,13 @@ def _run(st, jid, label, command="generate"):
         j["worker_peak_commit_mb"] = peak
         with open(st.ws.path("jobs", f"{jid}.json"), "w", encoding="utf-8") as f:
             json.dump(j, f, indent=1, default=str)
+        if after:
+            try:
+                after(j)
+            except Exception as e:  # noqa: BLE001 - the audit hook must not hide the job outcome
+                j["audit_error"] = f"{type(e).__name__}: {e}"
+                with open(st.ws.path("jobs", f"{jid}.json"), "w", encoding="utf-8") as f:
+                    json.dump(j, f, indent=1, default=str)
     finally:
         cap.close()
         st.running = None

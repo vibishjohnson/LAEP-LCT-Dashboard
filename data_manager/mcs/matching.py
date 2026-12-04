@@ -21,6 +21,7 @@ import os
 
 import pandas as pd
 
+from .. import lct_register as LR
 from . import contract as K
 
 METHOD_VERSION = "mcs-lct-match/1"
@@ -52,13 +53,16 @@ def load_lct(path, geo, today=None, rules=RULES):
     """(info, frame) for Heat Pump / Solar PV rows of the LCT Register, located with the same postcode lookup as MCS."""
     if not os.path.exists(path):
         return {"path": path, "exists": False}, pd.DataFrame()
-    hdr = list(pd.read_csv(path, nrows=0).columns)
+    try:   # PascalCase export or lower-case Databricks extract (data_manager.lct_register adapter)
+        fmt, hdr = LR.columns(path)
+    except LR.LCTFormatError as e:
+        raise LCTError(str(e))
     missing = [c for c in ("Key", "MPAN", "MPAN_Postcode", "Type", "Generation_Rating", "Unit", "Installation_Date", "DNO") if c not in hdr]
     if missing:
-        raise LCTError(f"LCT Register is missing required columns {missing}")
-    use = [c for c in LCT_COLUMNS if c in hdr]
+        raise LCTError(LR.missing_message(fmt, missing) if fmt != LR.PASCAL else f"LCT Register is missing required columns {missing}")
+    use = [c for c in LCT_COLUMNS + ["Register_Source"] if c in hdr]
     parts, rows, mods, units = [], 0, set(), collections.Counter()
-    for ch in pd.read_csv(path, usecols=use, dtype=str, keep_default_na=False, chunksize=200000):
+    for ch in LR.read(path, use, fmt=fmt):
         rows += len(ch)
         if "DW_ModifiedDate" in ch:
             mods.update(ch.DW_ModifiedDate.drop_duplicates())
@@ -101,7 +105,9 @@ def load_lct(path, geo, today=None, rules=RULES):
         "dno": [l[3] for l in loc], "lad22cd": [l[4] for l in loc], "laep": [l[5] for l in loc], "native_dno": lct.DNO.values,
         "mpan": [K.mpan_status(m)[0] or "" for m in lct.MPAN], "mpan_status": [K.mpan_status(m)[1] for m in lct.MPAN],
         "kw": kw, "capacity_status": cst})
-    info = {"path": path, "exists": True, "rows": rows, "hp_solar_rows": len(out), "latest_modified": vintage, "vintage_cutoff": cut,
+    if "Register_Source" in lct:   # Databricks extract only: SAP_CRM / LEGACY / MCS_IMPORT (for the MCS_IMPORT QA metric)
+        out["register_source"] = lct.Register_Source.str.strip().str.upper().values
+    info = {"path": path, "exists": True, "format": fmt, "rows": rows, "hp_solar_rows": len(out), "latest_modified": vintage, "vintage_cutoff": cut,
             "units": dict(units), "status": out.status.value_counts().to_dict(),
             "scope": out.scope_status.value_counts().to_dict(),
             "native_dno_ukpn_but_located_outside": int(((out.native_dno.isin(["EPN", "LPN", "SPN"])) & (out.scope_status != "UKPN")).sum()),

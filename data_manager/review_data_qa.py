@@ -38,11 +38,91 @@ def run(out_dir):
     def check(name, ok, detail=""):
         Q.append({"check": name, "passed": bool(ok), "detail": detail})
 
-    ev_files = [f"{INT}/{n}" for n in ("ev_actuals_dno.csv", "ev_actuals_la.csv", "ev_actuals_laep.csv", "metadata.json", "monthly_forecast_dno.csv",
-                                       "monthly_forecast_la.csv", "monthly_forecast_laep.csv", "smmt_nowcast_manifest.json", "smmt_nowcast_dno.csv",
-                                       "smmt_nowcast_la.csv", "smmt_nowcast_laep.csv")]
-    same = [f for f in ev_files if files[f] == open(os.path.join(REPO, f), "rb").read()]
-    check("EV, SMMT and EV forecast files embedded byte-identical to live", len(same) == len(ev_files), f"{len(same)}/{len(ev_files)}")
+    # ---- EV (review builds only, approved 2026-12-03): EV = live - Buses - HGV of the sealed body-type split, recomputed here
+    # directly from the split's CSVs and the live files (independent of data_manager.review_ev_exclusion)
+    same_files = [f"{INT}/{n}" for n in ("metadata.json", "monthly_forecast_dno.csv", "monthly_forecast_la.csv", "monthly_forecast_laep.csv")]
+    same = [f for f in same_files if files[f] == open(os.path.join(REPO, f), "rb").read()]
+    check("EV forecast files and EV metadata embedded byte-identical to live (forecasts unchanged)", len(same) == len(same_files), f"{len(same)}/{len(same_files)}")
+    evb = bm.get("ev_bodytype")
+    check("EV body-type split recorded in the build manifest", bool(evb and evb.get("split_id") and evb.get("seal_sha256")),
+          f"{evb.get('split_id')} seal {evb.get('seal_sha256', '')[:16]}" if evb else "missing")
+    if evb:
+        from data_manager import ev_bodytype as EB
+        sdir = evb["dir"]
+        c1ws = os.path.dirname(os.path.dirname(sdir))
+        ok_seal, detail = EB.verify(c1ws, evb["split_id"])
+        sm_ = EB.load(c1ws, evb["split_id"]) if ok_seal else {}
+        check("EV body-type split intact, QA passed and the one recorded (seal and file hashes re-verified)",
+              ok_seal and sm_.get("seal_sha256") == evb["seal_sha256"] and sm_.get("qa", {}).get("all_passed"), detail)
+        lv = {"dno": ("DNO", "ev_actuals_dno.csv", "install_count", "smmt_nowcast_dno.csv", "ev_bodytype_dno.csv"),
+              "la": ("LAD22CD", "ev_actuals_la.csv", "value", "smmt_nowcast_la.csv", "ev_bodytype_la.csv"),
+              "laep": ("LAEP", "ev_actuals_laep.csv", "value", "smmt_nowcast_laep.csv", "ev_bodytype_laep.csv")}
+        base_bh = {}
+        for lvl, (geo, fa, col, fn, fs) in lv.items():
+            spl = pd.read_csv(os.path.join(sdir, fs), dtype={geo: str})
+            spl = spl[spl[geo] != "UKPN"] if lvl == "dno" else spl
+            tot = spl.groupby(["period", geo, "Fuel"]).ev_count.sum()
+            bh = spl[spl.BodyType.isin(["Buses", "HGV"])].groupby(["period", geo, "Fuel"]).ev_count.sum().reindex(tot.index, fill_value=0)
+            live = pd.read_csv(os.path.join(REPO, INT, fa), dtype={geo: str}).set_index(["period", geo, "EV_Type"])[col]
+            emb = pd.read_csv(io.BytesIO(files[f"{INT}/{fa}"]), dtype={geo: str}).set_index(["period", geo, "EV_Type"])[col]
+            tot.index.names = bh.index.names = live.index.names
+            keys_ok = set(live.index) == set(tot.index) == set(emb.index) and len(emb) == len(live)
+            check(f"{fa}: split totals (all body types) = live C1 values, every period x {geo} x fuel", keys_ok and (tot.reindex(live.index) == live).all(),
+                  f"{len(live)} keys")
+            check(f"{fa}: EV = live - Buses - HGV, every period x {geo} x fuel", keys_ok and (emb.reindex(live.index) == live - bh.reindex(live.index)).all(),
+                  f"UKPN excluded {int(bh.sum()):,} over {live.index.get_level_values(0).nunique()} periods")
+            check(f"{fa}: excluded amount (live - embedded) = split Buses + HGV", keys_ok and ((live - emb.reindex(live.index)) == bh.reindex(live.index)).all(),
+                  ", ".join(f"{p} {int(v):,}" for p, v in bh.groupby(level=0).sum().items()))
+            le = pd.read_csv(os.path.join(REPO, INT, fa), dtype=str, keep_default_na=False)
+            ee = pd.read_csv(io.BytesIO(files[f"{INT}/{fa}"]), dtype=str, keep_default_na=False)
+            check(f"{fa}: every column other than {col} identical to live", list(le.columns) == list(ee.columns) and le.drop(columns=col).equals(ee.drop(columns=col)))
+            base_bh[lvl] = bh
+        smm_live = json.load(open(os.path.join(REPO, INT, "smmt_nowcast_manifest.json"), encoding="utf-8"))
+        meta_live = json.load(open(os.path.join(REPO, INT, "metadata.json"), encoding="utf-8"))
+        smm_emb = json.loads(files[f"{INT}/smmt_nowcast_manifest.json"])
+        shown = smm_live.get("baseline_period") == meta_live.get("latest_actual_period")
+        nres = []
+        for lvl, (geo, _, _, fn, _) in lv.items():
+            live = pd.read_csv(os.path.join(REPO, INT, fn), dtype={geo: str})
+            emb = pd.read_csv(io.BytesIO(files[f"{INT}/{fn}"]), dtype={geo: str})
+            if not shown:
+                nres.append(files[f"{INT}/{fn}"] == open(os.path.join(REPO, INT, fn), "rb").read())
+                continue
+            b = base_bh[lvl].xs(smm_live["baseline_period"], level=0)
+            want = live.value - [int(b[(g, f)]) for g, f in zip(live[geo], live.EV_Type)]
+            nres.append(len(emb) == len(live) and (emb.value == want).all() and live.drop(columns="value").equals(emb.drop(columns="value"))
+                        and smm_emb["files"][fn] == sha(files[f"{INT}/{fn}"]))
+        check("SMMT nowcast: every month = live - Buses - HGV of the latest actual period (held flat), same geography / fuel; manifest hashes match"
+              if shown else "SMMT nowcast not shown by the page (stale baseline): embedded unchanged", all(nres),
+              f"baseline {smm_live.get('baseline_period')}, months {smm_live.get('nowcast_months')}")
+        pre = bm.get("pre_ev_exclusion_sha256") or {}
+        adj = {f"{INT}/{n}" for n in ("ev_actuals_dno.csv", "ev_actuals_la.csv", "ev_actuals_laep.csv", "smmt_nowcast_dno.csv", "smmt_nowcast_la.csv",
+                                      "smmt_nowcast_laep.csv", "smmt_nowcast_manifest.json")} | {f"project/output_processed/{n}" for n in LEVEL_FILES.values()}
+        others = [f for f in files if f not in adj]
+        check("Non-EV technologies unchanged vs inputs: every embedded file other than the EV actuals / nowcast files and the comparison files "
+              "equals its pre-exclusion bytes (comparison files: non-EV rows checked below)",
+              set(pre) == set(files) and all(sha(files[f]) == pre[f] for f in others), f"{len(others)} files compared")
+        # Network 31 March 2025 starting point = the DFES opening stock AS PUBLISHED (user decision 2026-12-03; not reduced)
+        anc = (bm["ev_bodytype"].get("network_anchor") or {}).get("dfes") or {}
+        fc = pd.read_csv(os.path.join(REPO, INT, "monthly_forecast_dno.csv"), dtype={"period": str})
+        fc = fc[(fc.forecast_source == "DFES") & (fc.period == "2025-03")]
+        page_meta_x = json.loads(re.search(r"const __REVIEW_META = (\{.*?\});\n", page, re.S).group(1)).get("ev_exclusion") or {}
+        aok, adet = bool(anc), []
+        for area in ("UKPN Total", "EPN", "LPN", "SPN"):
+            for fuel in ("Total", "BEV", "PHEV"):
+                f_ = fc if area == "UKPN Total" else fc[fc.DNO == area]
+                f_ = f_ if fuel == "Total" else f_[f_.EV_Type == fuel]
+                dfes = float(f_.value.sum())
+                aok = aok and anc.get(area, {}).get(fuel) == dfes and (page_meta_x.get("anchor_dfes") or {}).get(area, {}).get(fuel) == dfes
+                if fuel == "Total":
+                    adet.append(f"{area} {dfes:,.0f}")
+        check("EV Network 31 March 2025 starting point = the live DFES opening stock as published, exactly (UKPN / EPN / LPN / SPN, every fuel)",
+              aok, "; ".join(adet))
+        check("EV page: the starting point is not modified (evOpeningBaseline as live: Network = DFES as published, LA / LAEP = C1 actual)",
+              "return { source: 'dfes', value: row ? row.dfes_monthly_benchmark : null };" in page and "reviewEvAnchorCut" not in page
+              and "return { source: 'actual', value: row && row.comparison_point_type === 'Observation' ? row.actual_install_count : null };" in page)
+        check("EV body-type split source disclosed (VEH0142 source, latest quarter, carried-forward periods) in the page note data",
+              page_meta_x.get("source") == bm["ev_bodytype"].get("source") and "VEH0142" in (page_meta_x.get("source") or ""), page_meta_x.get("source", ""))
     # Heat Pump monthly forecasts: re-interpolated linearly in the review build (live files unchanged)
     hp_tot = {}
     for lvl, geo_col in (("dno", "DNO"), ("la", "LAD22CD"), ("laep", "LAEP")):
@@ -260,6 +340,9 @@ def run(out_dir):
                      r"no local DFES opening|all heat pumps \(", re.I)
     hits = sorted(set(m.group(0) for m in old.finditer(shell)))
     check("Page code carries no outdated Heat Pump coverage / missing-data wording", not hits, f"found: {hits}" if hits else "searched the page outside the embedded data")
+    check("EV Vehicles: the page reads EV only from the embedded integration files (no fall-back to the comparison-file EV rows; LSOA shows no EV)",
+          "if (currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA') {" in shell and "currentGeographyLevel !== 'LSOA' && evIntegrationLoaded" not in shell
+          and "if (currentTech === 'EV Vehicles') { filteredData = []; return; }" in shell)
     cid = bm["mcs_candidate"]["id"]
     tmp = tempfile.mkdtemp(prefix="review-qa-")
     try:
@@ -277,8 +360,13 @@ def run(out_dir):
         rel = f"project/output_processed/{n}"
         live_b = open(os.path.join(REPO, rel), "rb").read()
         live, emb = PUB._split_lines(live_b), PUB._split_lines(files[rel])
-        check(f"{n}: EV rows (incl. SMMT nowcast rows) byte-identical to live", [l for l, t in live[3] if t == "EV"] == [l for l, t in emb[3] if t == "EV"],
-              f"{sum(1 for _, t in emb[3] if t == 'EV')} EV rows")
+        n_ev = sum(1 for _, t in emb[3] if t == "EV")
+        drop = (bm.get("comparison_ev_rows_dropped") or {}).get(rel) or {}
+        check(f"{n}: no EV rows embedded (the review page reads EV only from the adjusted integration files)", n_ev == 0,
+              f"{drop.get('ev_rows_dropped')} live EV rows dropped; {n_ev} embedded")
+        non_ev = sha((emb[0].join([emb[1]] + [l for l, t in emb[3] if t != "EV"]) + emb[0]).encode("utf-8"))
+        check(f"{n}: non-EV rows byte-identical to the build's rows before the EV rows were dropped", bool(drop) and non_ev == drop.get("non_ev_sha256"),
+              f"{sum(1 for _, t in emb[3] if t != 'EV')} rows")
         check(f"{n}: header unchanged", live[1] == emb[1])
     cmp = {lvl: pd.read_csv(io.BytesIO(files[f"project/output_processed/{n}"]), low_memory=False) for lvl, n in LEVEL_FILES.items()}
     fy_tot = {}

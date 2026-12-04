@@ -336,6 +336,26 @@ def patched_dashboard_from_repo(project_root: str) -> str:
         return patched_dashboard(f.read())
 
 
+def preview_dashboard(source_text: str) -> str:
+    """The page for the read-only candidate preview (in memory; dashboard.html is never written).
+
+    Exactly two versions are accepted: the pinned page (the SMMT loader is applied here) and the approved patched page
+    (the loader is already in it, so it is served as is). The loader fetches the nowcast through relative URLs, which
+    the preview route overlays with the candidate's files, so no data is embedded in the page. Anything else raises."""
+    h = dashboard_sha256(source_text)
+    if h == PATCHED_DASHBOARD_SHA256:
+        return source_text
+    if h == PINNED_DASHBOARD_SHA256:
+        return patched_dashboard(source_text)
+    raise ValueError(f"dashboard.html is neither the pinned version ({PINNED_DASHBOARD_SHA256[:12]}) nor its approved "
+                     f"SMMT patch ({PATCHED_DASHBOARD_SHA256[:12]}); found {h[:12]}. The SMMT preview is refused")
+
+
+def preview_dashboard_from_repo(project_root: str) -> str:
+    with open(os.path.join(project_root, "dashboard.html"), encoding="utf-8", newline="") as f:
+        return preview_dashboard(f.read())
+
+
 def write_dashboard(project_root: str, action: str) -> dict:
     """apply | revert the approved change in <root>/dashboard.html (atomic replace). The C1 pin must then be updated
     with experiments/ev_redistribution_c1/release/repin_dashboard.py; the live repository is refused unless the

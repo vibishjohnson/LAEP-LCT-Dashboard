@@ -2,6 +2,8 @@
 EV charger sources in the LCT Data Manager (Flask blueprint; never publishes).
 
   GET  /ev-chargers                 registered sources (LCT Register export, ZapMap snapshot), history, candidates
+  GET  /lct-register                the single LCT Register registration (feeds the MCS and the charger candidates)
+  POST /api/lct-register/upload     multipart: file, by, reason (needed to replace); PascalCase export or Databricks extract
   POST /api/ev-chargers/upload      multipart: file, kind (lct_register | zapmap), by, reason (needed to replace)
   POST /api/ev-chargers/build       build a sealed review candidate from the registered sources (?wait=1 for scripts)
 """
@@ -13,6 +15,7 @@ import traceback
 from flask import Blueprint, current_app, jsonify, render_template, request
 
 from . import chargers as CH
+from . import lct_register as LR
 
 bp = Blueprint("ev_chargers", __name__)
 
@@ -34,10 +37,27 @@ def page():
     return render_template("ev_chargers.html", reg=CH.registry(ws), kinds=CH.KINDS, candidates=CH.candidates(ws), job=_ext()["job"])
 
 
+@bp.route("/lct-register")
+def lct_register_page():
+    """The single LCT Register registration used by both the MCS (Heat Pump / Solar PV) and the EV charger candidates."""
+    ws = _ext()["workspace"]
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    reg = CH.registry(ws)
+    return render_template("lct_register.html", cur=LR.resolve(ws, repo), history=[h for h in reg["history"] if h["kind"] == "lct_register"])
+
+
+@bp.route("/api/lct-register/upload", methods=["POST"])
+def lct_register_upload():
+    """multipart: file (.csv; PascalCase export or Databricks extract), by (required), reason (required when replacing)."""
+    return _register(request.files.get("file"), "lct_register", request.form.get("by", ""), request.form.get("reason", ""))
+
+
 @bp.route("/api/ev-chargers/upload", methods=["POST"])
 def upload():
-    f = request.files.get("file")
-    kind, by, reason = request.form.get("kind", ""), request.form.get("by", ""), request.form.get("reason", "")
+    return _register(request.files.get("file"), request.form.get("kind", ""), request.form.get("by", ""), request.form.get("reason", ""))
+
+
+def _register(f, kind, by, reason):
     if not f or not f.filename.lower().endswith(".csv"):
         return jsonify({"ok": False, "error": "a .csv file is required"}), 400
     tmp = tempfile.mkdtemp(prefix="evc-upload-")

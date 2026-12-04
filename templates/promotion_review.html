@@ -181,6 +181,10 @@
             </div>
             {% endif %}
 
+            <div class="alert alert-warning" id="legacyPromotionDisabled">
+                <strong>Promotion disabled</strong><br>{{ LEGACY_PROMOTION_DISABLED_MESSAGE }}
+            </div>
+
             {% if not can_promote %}
             <div class="alert alert-warning">
                 <strong>Promotion Blocked</strong><br>
@@ -209,7 +213,7 @@
                     {% endif %}
                 </p>
                 <div class="button-group">
-                    <button class="button button-primary" onclick="confirmPromotion()">PROMOTE TO PRODUCTION</button>
+                    <button class="button button-primary" disabled aria-disabled="true" title="{{ LEGACY_PROMOTION_DISABLED_MESSAGE }}" style="opacity: 0.5; cursor: not-allowed;">PROMOTE TO PRODUCTION (DISABLED)</button>
                     <button class="button button-secondary" onclick="window.history.back()">CANCEL</button>
                 </div>
             </div>

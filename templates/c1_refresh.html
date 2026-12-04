@@ -31,7 +31,10 @@
         {{ baseline.numeric_cell_differences.values()|sum }} numeric differences; integration files byte-identical:
         {{ baseline.integration_bytes_identical.values()|select|list|length }}/3.
         <span class="muted">Source {{ baseline.source_sha256[:16] }}, {{ baseline.at }}</span></p>
-    {% else %}<p class="muted">Not run yet (python -m data_manager.c1_refresh.cli baseline). Candidates cannot be generated until it passes.</p>{% endif %}
+    {% else %}<p class="muted">Not run yet. Candidates cannot be generated until it passes.</p>{% endif %}
+    <p><button id="baselineBtn" {% if running %}disabled{% endif %}>{% if baseline %}Re-run{% else %}Run{% endif %} baseline reproduction</button>
+        <span class="muted">Same as <code>python -m data_manager.c1_refresh.cli baseline</code>; runs in the background and writes only to the C1 workspace.</span></p>
+    <p class="muted" id="baseStatus">{% if running %}Job {{ running }} is running…{% endif %}</p>
 </div>
 
 <div class="card">
@@ -41,7 +44,8 @@
     <tr><td>{{ v.label }}</td><td>{{ v.period_label }}</td><td class="num">{{ '{:,}'.format(v.rows) }}</td><td class="num">{{ '{:,}'.format(v.size_bytes) }}</td>
         <td><code>{{ v.sha256[:16] }}</code></td><td>{{ v.original_filename }}</td><td class="muted">{{ v.staged_at[:19] }}</td>
         <td><button class="gen" data-label="{{ v.label }}" {% if running or not (baseline and baseline.passed) %}disabled{% endif %}>Generate C1 candidate</button></td></tr>
-    {% else %}<tr><td colspan="8" class="muted">No validated VEH0135 version in the candidate registry.</td></tr>{% endfor %}
+    {% else %}<tr><td colspan="8" class="muted">No validated VEH0135 version in the candidate registry. Stage a VEH0135 CSV on
+        <a href="/dft-ingest">DfT ingest</a>, then use “Register for C1 refresh” on its <a href="/dft-sources">source version</a> page.</td></tr>{% endfor %}
     </table>
     <p class="muted" id="genStatus">{% if running %}Generation {{ running }} is running…{% endif %}</p>
 </div>
@@ -59,11 +63,38 @@
     </table>
 </div>
 
+<div class="card" id="evBodytype">
+    <h2>EV body-type split (data only – not shown on the dashboard)</h2>
+    <div class="alert info">C1 EV actuals of the live release (<strong>{{ live_release }}</strong>), per UKPN LSOA, quarter and BEV/PHEV,
+        split into body types (Cars, Vans, Motorcycles, Buses, HGV, Other) with the DfT VEH0142 local-authority shares, as
+        <code>scripts/01_ev_processing.py</code>. Body types sum exactly to the C1 totals; quarters after the latest VEH0142 quarter
+        carry its shares forward. Uses the latest VEH0142 staged on <a href="/dft-ingest">DfT ingest</a> (else <code>ev/VEH0142.csv</code>,
+        with a warning). Output is a sealed folder in the C1 workspace; the dashboard, review builds and C1 releases do not read it.</div>
+    <p><button id="bodytypeBtn" {% if running %}disabled{% endif %}>Build EV body-type split (data only – not shown on the dashboard)</button>
+        <span class="muted">Same as <code>python -m data_manager.ev_bodytype build</code>; runs in the background. Same inputs reuse the existing split.</span></p>
+    <p class="muted" id="bodytypeStatus"></p>
+    <table class="grid"><tr><th>Split</th><th>C1 release</th><th>VEH0142</th><th>Periods</th><th>Carried forward</th><th>QA</th><th class="num">UKPN latest</th><th class="num">Unallocated</th><th>Downloads</th></tr>
+    {% for s in splits %}{% set m = s.manifest %}
+    <tr><td><code>{{ m.split_id }}</code><br><span class="muted">{{ m.created_at }}</span></td>
+        <td>{{ m.c1_release.release_id if m.c1_release else '' }}</td>
+        <td>{% if m.veh0142 %}{{ m.veh0142.label or ('production ev/VEH0142.csv' if m.veh0142.source == 'PRODUCTION' else 'FALLBACK ev/VEH0142.csv') }} ({{ m.veh0142.latest_quarter }}){% endif %}</td>
+        <td>{% if m.periods %}{{ m.periods[0] }} … {{ m.periods[-1] }}{% endif %}</td>
+        <td>{{ (m.carried_forward_periods or [])|join(', ') or 'none' }}</td>
+        <td>{% if not s.sealed_ok %}<span class="badge b-bad">INVALID</span> <span class="muted">{{ s.error }}</span>
+            {% elif m.qa %}<span class="badge {{ 'b-ok' if m.qa.all_passed else 'b-bad' }}">{{ m.qa.passed }}/{{ m.qa.passed + m.qa.failed }} passed</span>{% endif %}
+            {% for w in m.warnings or [] %}<div class="muted">⚠ {{ w }}</div>{% endfor %}</td>
+        <td class="num">{% if m.counts %}{{ '{:,}'.format(m.counts.ukpn_total_by_period[m.periods[-1]]) }}{% endif %}</td>
+        <td class="num">{% if m.counts %}{{ '{:,}'.format(m.counts.unallocated_vehicles) }}{% endif %}</td>
+        <td>{% if s.sealed_ok %}{% for k, n in split_files.items() %}<a href="/c1-refresh/ev-bodytype/{{ m.split_id }}/download/{{ k }}">{{ n }}</a><br>{% endfor %}{% endif %}</td></tr>
+    {% else %}<tr><td colspan="9" class="muted">No body-type split built yet.</td></tr>{% endfor %}
+    </table>
+</div>
+
 <div class="card">
-    <h2>Recent generation jobs</h2>
-    <table class="grid"><tr><th>Job</th><th>Source</th><th>State</th><th>Stage</th><th>Candidate</th><th class="num">Worker peak MB</th><th>Error</th></tr>
-    {% for j in jobs %}<tr><td>{{ j.job }}</td><td>{{ j.version_label }}</td><td>{{ j.state }}</td><td>{{ j.stage }}</td>
-        <td>{% if j.candidate_id %}<a href="/c1-refresh/{{ j.candidate_id }}">{{ j.candidate_id }}</a>{% endif %}</td>
+    <h2>Recent jobs</h2>
+    <table class="grid"><tr><th>Job</th><th>Kind</th><th>Source</th><th>State</th><th>Stage</th><th>Result</th><th class="num">Worker peak MB</th><th>Error</th></tr>
+    {% for j in jobs %}<tr><td>{{ j.job }}</td><td>{{ j.kind or 'generate' }}</td><td>{{ j.version_label or j.release_id or '' }}</td><td>{{ j.state }}</td><td>{{ j.stage }}</td>
+        <td>{% if j.candidate_id %}<a href="/c1-refresh/{{ j.candidate_id }}">{{ j.candidate_id }}</a>{% elif j.c1_version_label %}{{ j.c1_version_label }}{% if j.reused %} (already registered){% endif %}{% elif j.split_id %}{{ j.split_id }}{% if j.reused %} (already built){% endif %}{% elif j.baseline_passed is defined %}{{ 'passed' if j.baseline_passed else 'not reproduced' }}{% endif %}</td>
         <td class="num">{{ j.worker_peak_commit_mb or '' }}</td><td class="muted">{{ j.error or '' }}</td></tr>{% endfor %}
     </table>
 </div>
@@ -86,5 +117,43 @@ document.querySelectorAll('button.gen').forEach(b => b.addEventListener('click',
     };
     poll();
 }));
+document.getElementById('baselineBtn').addEventListener('click', async (ev) => {
+    if (!confirm('Run the baseline reproduction of the live C1 release?\n\nRuns in the isolated workspace (may take several minutes); production is not changed.')) return;
+    ev.target.disabled = true;
+    const s = document.getElementById('baseStatus');
+    const r = await fetch('/api/c1-refresh/baseline', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const d = await r.json();
+    if (!d.ok) { s.textContent = 'Not started: ' + d.error; ev.target.disabled = false; return; }
+    const poll = async () => {
+        const j = (await (await fetch('/api/c1-refresh/jobs/' + d.job)).json()).job || {};
+        s.textContent = `Baseline ${d.job}: ${j.state || ''} — ${j.stage || ''}`;
+        if ((j.state === 'COMPLETE' || j.state === 'FAILED') && 'worker_peak_commit_mb' in j) {
+            if (j.state === 'FAILED') { s.textContent += ' — ' + (j.error || ''); }
+            setTimeout(() => location.reload(), 1500);
+            return;
+        }
+        setTimeout(poll, 2000);
+    };
+    poll();
+});
+document.getElementById('bodytypeBtn').addEventListener('click', async (ev) => {
+    if (!confirm('Build the EV body-type split (C1 x VEH0142)?\n\nData only: written to the C1 workspace; the dashboard is not changed.')) return;
+    ev.target.disabled = true;
+    const s = document.getElementById('bodytypeStatus');
+    const r = await fetch('/api/c1-refresh/ev-bodytype', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const d = await r.json();
+    if (!d.ok) { s.textContent = 'Not started: ' + d.error; ev.target.disabled = false; return; }
+    const poll = async () => {
+        const j = (await (await fetch('/api/c1-refresh/jobs/' + d.job)).json()).job || {};
+        s.textContent = `Body-type split ${d.job}: ${j.state || ''} — ${j.stage || ''}`;
+        if ((j.state === 'COMPLETE' || j.state === 'FAILED') && 'worker_peak_commit_mb' in j) {
+            if (j.state === 'FAILED') { s.textContent += ' — ' + (j.error || ''); return; }
+            setTimeout(() => location.reload(), 1000);
+            return;
+        }
+        setTimeout(poll, 2000);
+    };
+    poll();
+});
 </script>
 {% endblock %}

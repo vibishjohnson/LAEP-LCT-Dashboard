@@ -28,6 +28,18 @@
         <tr><th>Production at staging</th><td colspan="3">{{ v.production_latest or '—' }} <code>{{ (v.production_sha256 or '')[:16] }}</code></td></tr>
     </table>
 </div>
+{% if v.dataset == 'VEH0135' and v.status == 'STAGED' %}
+<div class="card">
+    <h2>C1 refresh</h2>
+    {% if v.format == 'csv' %}
+    <p>Register this validated version in the isolated C1 candidate registry (same as <code>python -m data_manager.c1_refresh.cli register</code>).
+        It is validated again there; identical bytes are never registered twice. Nothing is published.</p>
+    <p><button class="c1reg" data-id="{{ v.id }}" data-label="{{ v.label }}" {% if not verified %}disabled{% endif %}>Register for C1 refresh</button>
+        <span class="muted c1reg-status" data-id="{{ v.id }}"></span></p>
+    {% else %}<p class="muted">C1 reads the df_VEH0135.csv data file; this {{ v.format|upper }} version cannot be registered. Upload the CSV.</p>{% endif %}
+    <p class="muted"><a href="/c1-refresh">C1 refresh →</a></p>
+</div>
+{% endif %}
 {% if profile and profile.comparison and profile.comparison.available %}
 <div class="card">
     <h2>Comparison with production at staging time</h2>
@@ -50,4 +62,30 @@
     <table class="grid">{% for e in events %}<tr><td class="muted">{{ e.at }}</td><td>{{ e.event }}</td><td class="muted">{{ e.detail or '' }}</td></tr>{% endfor %}</table>
     <p class="muted" style="margin-top:8px;"><a href="/dft-sources">← All versions</a></p>
 </div>
+{% endblock %}
+{% block extra_js %}
+<script>
+document.querySelectorAll('button.c1reg').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('Register ' + b.dataset.label + ' for C1 refresh?\n\nValidated again into the isolated C1 candidate registry; production is not changed.')) return;
+    const s = document.querySelector('.c1reg-status[data-id="' + b.dataset.id + '"]');
+    b.disabled = true;
+    const r = await fetch('/api/c1-refresh/register', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                     body: JSON.stringify({source_version_id: Number(b.dataset.id)})});
+    const d = await r.json();
+    if (!d.ok) { s.textContent = 'Not registered: ' + d.error; b.disabled = false; return; }
+    if (d.already_registered) { s.textContent = 'Already registered for C1 as ' + d.c1_version + '.'; return; }
+    const poll = async () => {
+        const j = (await (await fetch('/api/c1-refresh/jobs/' + d.job)).json()).job || {};
+        s.textContent = `C1 registration ${d.job}: ${j.state || ''} — ${j.stage || ''}`;
+        if ((j.state === 'COMPLETE' || j.state === 'FAILED') && 'worker_peak_commit_mb' in j) {
+            s.textContent = j.state === 'COMPLETE' ? `Registered for C1 as ${j.c1_version_label}${j.reused ? ' (already registered)' : ''}.`
+                                                   : 'Registration failed: ' + (j.error || '');
+            if (j.state === 'FAILED') b.disabled = false;
+            return;
+        }
+        setTimeout(poll, 1500);
+    };
+    poll();
+}));
+</script>
 {% endblock %}

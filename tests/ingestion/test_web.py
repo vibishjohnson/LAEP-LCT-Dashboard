@@ -196,6 +196,16 @@ def test_oversized_and_malformed_requests(settings, tmp_path):
         srv.close()
 
 
+def test_ingest_upload_keeps_its_own_limit_above_the_app_wide_request_limit(live, csv142):
+    """The admin app sets a global MAX_CONTENT_LENGTH (512 MB); the streamed DfT upload keeps its own, larger limit
+    (Settings.max_upload_bytes, 1024 MB by default). Simulated here with a tiny app-wide limit."""
+    live.app.config["MAX_CONTENT_LENGTH"] = 1024                      # far below the 1.x MB VEH0142 csv
+    assert os.path.getsize(csv142) > 1024 and live.state.settings.max_upload_bytes > os.path.getsize(csv142)
+    st, d = live.upload(csv142, "veh0142 export.csv")
+    assert st == 202, d
+    assert live.wait(d["job_id"])["state"] == "READY"
+
+
 def test_interrupted_upload_leaves_nothing_behind(live, csv142):
     size = os.path.getsize(csv142)
     sock = socket.create_connection(("127.0.0.1", live.port))

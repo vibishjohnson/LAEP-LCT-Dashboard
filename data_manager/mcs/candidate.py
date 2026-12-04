@@ -26,6 +26,7 @@ import statistics
 
 import pandas as pd
 
+from .. import lct_register as LR
 from . import connection as C
 from . import contract as K
 from . import dfes as D
@@ -35,7 +36,33 @@ from . import methodology as Y
 from .store import Store, now, replace_with_retry, sha256_file
 
 SCHEMA = "lct-mcs-candidate/2"
-OUTPUTS_VERSION = "20b.1"     # bump when output files change for the same inputs and method, so ids never collide
+OUTPUTS_VERSION = "20b.2"     # bump when output files change for the same inputs and method, so ids never collide
+# 20b.2 (2026-12-02): lct_mcs_import_matching.csv gains per-month columns; qa.csv gains lct_mcs_import_rows_matched_by_month and,
+# for the PascalCase export, lct_mcs_import_rows_matched_reported. Every MCSC id changes (MCSC-2024-04-2026-03-1cdf909bb4 is stale).
+# QA limit for LCT Register MCS_IMPORT rows (Databricks extract only) left unconfirmed as MCS duplicates in months owned by
+# a registered MCS source (lct_mcs_import_rows_matched). Basis: see MCS_IMPORT_THRESHOLD_BASIS.
+MCS_IMPORT_MAX_UNMATCHED_SHARE = 0.05
+MCS_IMPORT_THRESHOLD_BASIS = (
+    "Real Databricks extract lct_register_latest.csv (vintage 2026-09-01) against the 24 registered MCS months 2024-04..2026-03: "
+    "30,688 UKPN MCS_IMPORT rows, 30,167 CONFIRMED (98.3%), 166 POSSIBLE, 355 DISTINCT -> 1.7% not confirmed. Per month the share "
+    "is 0-7% except December 2025 (59-71%: MCS MPANs unusable, matches only POSSIBLE). 5% leaves ~3x headroom over the observed "
+    "aggregate yet fails if matching breaks for about two months' volume (e.g. a second unusable-MPAN month) or systematically.")
+# Per-month view of the same metric (lct_mcs_import_rows_matched_by_month): a WARNING, never a failing check. The aggregate
+# limit above stays the gate (Databricks extract). Basis: see MCS_IMPORT_MONTH_THRESHOLD_BASIS. The limits are not separate
+# fingerprint inputs (they decide no pass/fail, policy or counted value); the outputs they add are covered by OUTPUTS_VERSION.
+MCS_IMPORT_MONTH_WARN_UNMATCHED_SHARE = 0.10
+# A month with fewer MCS_IMPORT rows than this is noted, never warned, whatever its share (approved 2026-12-02).
+MCS_IMPORT_MONTH_MIN_ROWS = 50
+MCS_IMPORT_MONTH_THRESHOLD_BASIS = (
+    "Same real extract as MCS_IMPORT_THRESHOLD_BASIS (~1,300 UKPN MCS_IMPORT rows per covered month): the not-confirmed share is "
+    "0-7% in every month except December 2025 (59-71%: MCS MPANs unusable, already PROVISIONAL with reason MCS_MPAN_UNUSABLE). "
+    "10% is above the normal monthly range, so a month above it is unusual and is listed for review. It warns rather than fails: "
+    "one poor month is diluted in the aggregate (which is the gate), and a month already PROVISIONAL for unusable MCS MPANs is "
+    "noted as explained rather than warned. Minimum 50 rows: below it a share is too noisy to warn on (with 20-30 rows, 3 "
+    "unconfirmed rows already exceed 10%; the real PascalCase export has 16-36 MCS_Import rows a month from 2025-04 and in "
+    "2024-08), so such a month is noted with its counts, not warned.")
+MCS_IMPORT_SOURCE_FIELDS = {"register_source": "Register_Source == MCS_IMPORT (Databricks extract)",
+                            "initiate_request": "Initiate_Request == MCS_Import (PascalCase export)"}
 DECISIONS = [   # proposed for methodology sign-off (Phase 19D); none is a publication authorisation
     "1. Policy B: MCS + Connected LCT installations not CONFIRMED as MCS duplicates (A and C kept for comparison: "
     "policy_totals_*.csv, published_comparison.csv)",
@@ -190,10 +217,54 @@ def _month_end(m):
 def resolve_paths(store, lct_path=None, published_dir=None, integration_dir=None, dfes_paths=None, ecr_path=None):
     repo = store.repo_root
     published_dir = published_dir or os.path.join(repo, "project", "output_processed")
-    return {"lct_path": lct_path or os.path.join(repo, "lct", "LCT Register.csv"), "published_dir": published_dir,
+    # LCT Register: the file registered in the Data Manager (shared with the charger candidate); lct/LCT Register.csv only as
+    # a fallback, reported by lct_registration() and in the manifest
+    return {"lct_path": lct_path or LR.resolve(store.root, repo)["path"], "published_dir": published_dir,
             "integration_dir": integration_dir or os.path.join(published_dir, "integration"),
             "dfes_paths": dfes_paths if dfes_paths is not None else default_dfes(repo),
             "ecr_path": ecr_path or os.path.join(repo, "lct", "ecr_large.csv")}
+
+
+def lct_registration(store, lct_path=None):
+    """How the LCT Register was chosen: EXPLICIT_PATH (caller / tests), REGISTERED (Data Manager) or FALLBACK (with warning)."""
+    if lct_path:
+        return {"state": "EXPLICIT_PATH", "path": lct_path, "warning": None}
+    r = LR.resolve(store.root, store.repo_root)
+    rec = r["registration"] or {}
+    return {"state": "REGISTERED" if r["registered"] else "FALLBACK", "path": r["path"], "warning": r["warning"],
+            **{k: rec.get(k) for k in ("sha256", "original_filename", "registered_by", "registered_at", "reason")}}
+
+
+def _lct_adapter_inputs(path):
+    """Fingerprint entry for a register read through the column adapter (None for the PascalCase export, so existing
+    candidate ids are unchanged)."""
+    try:
+        fmt = LR.columns(path)[0] if path and os.path.exists(path) else None
+    except (ValueError, OSError):
+        return None
+    if fmt in (None, LR.PASCAL):
+        return None
+    return {"version": LR.ADAPTER_VERSION, "format": fmt, "mcs_import_max_unmatched_share": MCS_IMPORT_MAX_UNMATCHED_SHARE}
+
+
+def _pascal_mcs_import_keys(path):
+    """Keys of PascalCase register rows with Initiate_Request == "MCS_Import" (read-only), or None when the export has no
+    Initiate_Request column. Used only for the MCS_IMPORT QA metric; matching and policies never read it."""
+    try:
+        if "Initiate_Request" not in LR.columns(path)[1]:
+            return None
+    except (ValueError, OSError):
+        return None
+    keys = set()
+    for ch in LR.read(path, ["Key", "Initiate_Request"], fmt=LR.PASCAL):
+        keys.update(ch.Key[ch.Initiate_Request.str.strip() == "MCS_Import"])
+    return keys
+
+
+def _mcs_mpan_unusable_months(months, cov, mcs_c, lct_vintage):
+    """Months periods.csv marks PROVISIONAL with reason MCS_MPAN_UNUSABLE (same function and arguments as periods.csv)."""
+    p = Y.period_flags(months, cov, mcs_c, lct_vintage, months[0])
+    return set(p.period[(p.status == "PROVISIONAL") & p["flags"].str.split(";").map(lambda f: "MCS_MPAN_UNUSABLE" in f)])
 
 
 def method_spec():
@@ -211,22 +282,28 @@ def method_sha256():
     return _sha_json(method_spec())
 
 
-def current_inputs(store, **paths):
+def current_inputs(store, *, hasher=None, geography_sha=None, **paths):
     """(inputs, fingerprint, candidate id) of the candidate the current sources, lookups and files would give; used by
-    publication to prove that a candidate is current."""
+    publication to prove that a candidate is current. hasher(path) -> SHA-256 hex and geography_sha (the store.geo.sha dict)
+    let the status page supply cached values (review_status.mcs_current_inputs); the defaults hash every file and load the
+    lookups. They change how values are obtained, never which values make up the fingerprint."""
     pth = resolve_paths(store, **paths)
     active = store.active()
-    sha_or_none = lambda p: sha256_file(p) if p and os.path.exists(p) else None
+    hasher = hasher or sha256_file
+    sha_or_none = lambda p: hasher(p) if p and os.path.exists(p) else None
     pub = [os.path.join(pth["published_dir"], n) for n in ("dashboard_comparison_dno_monthly.csv", "dashboard_comparison_la.csv",
                                                              "dashboard_comparison_laep.csv")] + [os.path.join(pth["integration_dir"], "hp_actuals_dno.csv")]
     inputs = {"sources": sorted(({"sha256": s["sha256"], "months": s["classification"]["months"], "kind": s["classification"]["kind"],
                                   "records_sha256": s["profile"]["records_sha256"]} for s in active), key=lambda x: x["months"]),
-              "geography_lookups": store.geo.sha,
+              "geography_lookups": geography_sha if geography_sha is not None else store.geo.sha,
               "lct_register_sha256": sha_or_none(pth["lct_path"]),
               "dfes": {t: sha_or_none(p) for t, p in sorted(pth["dfes_paths"].items())},
               "ecr_large_sha256": sha_or_none(pth["ecr_path"]),
               "published": {os.path.basename(p): sha_or_none(p) for p in pub},
               "method": method_spec()}
+    adapter = _lct_adapter_inputs(pth["lct_path"])
+    if adapter:
+        inputs["lct_register_adapter"] = adapter
     fp = _sha_json(inputs)
     months = sorted(store.month_owners())
     return inputs, fp, (f"MCSC-{months[0]}-{months[-1]}-{fp[:10]}" if months else None)
@@ -235,6 +312,9 @@ def current_inputs(store, **paths):
 def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_paths=None, ecr_path=None, progress=print):
     store.ensure()
     geo = store.geo
+    lct_reg = lct_registration(store, lct_path)
+    if lct_reg["warning"]:
+        progress("WARNING: " + lct_reg["warning"])
     pth = resolve_paths(store, lct_path, published_dir, integration_dir, dfes_paths, ecr_path)
     lct_path, published_dir, integration_dir = pth["lct_path"], pth["published_dir"], pth["integration_dir"]
     dfes_paths, ecr_path = pth["dfes_paths"], pth["ecr_path"]
@@ -317,6 +397,7 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
     progress("reading the LCT Register (read-only)")
     lct_info, lct = M.load_lct(lct_path, geo)
     lct_info["sha256"] = inputs["lct_register_sha256"]
+    lct_info["registration"] = lct_reg
     if lct_info.get("exists"):
         lu = lct[(lct.scope_status == "UKPN") & (lct.date_status == "VALID")]
         lct_info["latest_installation_date"] = lu.date.max() if len(lu) else ""
@@ -353,6 +434,93 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
         installs=("record_id", "size"), kw_known=("kw", lambda x: round(float(pd.to_numeric(x).sum()), 6)),
         installs_capacity_unknown=("kw", lambda x: int(pd.isna(x).sum()))).reset_index()
     put("lct_register_monthly.csv", lm)
+
+    # ---- MCS_IMPORT register rows: copies of MCS certificates, identified by Register_Source == MCS_IMPORT (Databricks extract)
+    # or Initiate_Request == "MCS_Import" (PascalCase export). They go through the same matching as every register row
+    # (Policy B unchanged); the share left unconfirmed in months owned by a registered MCS source would be added on top of MCS
+    # under Policy B, so it is measured and bounded (aggregate: failing check for the Databricks extract, reported only for the
+    # PascalCase export; per month: warning only).
+    mi, mi_field, mi_warnings = None, None, []
+    if "register_source" in lct_c:
+        mi, mi_field = l_in[l_in.register_source == LR.MCS_IMPORT], "register_source"
+    elif lct_info.get("exists") and lct_info.get("format") == LR.PASCAL:
+        keys = _pascal_mcs_import_keys(lct_path)
+        if keys is not None:
+            mi, mi_field = l_in[l_in.record_id.isin(keys)], "initiate_request"
+    if mi is not None:
+        covered = set(cov.month[cov.status != "MISSING"]) if len(cov) else set()
+        g = mi.assign(confirmed=mi.match_class == "CONFIRMED", possible=mi.match_class == "POSSIBLE", distinct=mi.match_class == "DISTINCT",
+                      counted=mi.status.isin(M.RULES["lct_counted_status"])).groupby(["period", "technology"]).agg(
+            mcs_import_rows=("record_id", "size"), confirmed=("confirmed", "sum"), possible=("possible", "sum"),
+            distinct=("distinct", "sum"), counted_status=("counted", "sum")).reset_index()
+        g["unmatched_not_confirmed"] = g.mcs_import_rows - g.confirmed
+        g["match_rate_confirmed"] = (g.confirmed / g.mcs_import_rows).round(4)
+        g["month_covered_by_mcs_source"] = g.period.isin(covered)
+        # per month (all technologies): the same rate, repeated on each technology row of that month
+        mpan_months = _mcs_mpan_unusable_months(months, cov, mcs_c, lct_info.get("vintage_cutoff", ""))
+        pm = g.groupby("period")[["mcs_import_rows", "unmatched_not_confirmed"]].sum()
+        pm_share = (pm.unmatched_not_confirmed / pm.mcs_import_rows).round(4)
+        g["month_mcs_import_rows"] = g.period.map(pm.mcs_import_rows).astype(int)
+        g["month_unmatched_not_confirmed"] = g.period.map(pm.unmatched_not_confirmed).astype(int)
+        g["month_unmatched_share"] = g.period.map(pm_share)
+        above = g.month_covered_by_mcs_source & (g.month_unmatched_share > MCS_IMPORT_MONTH_WARN_UNMATCHED_SHARE)
+        g["month_flag"] = ""
+        g.loc[above, "month_flag"] = "ABOVE_MONTH_THRESHOLD"
+        g.loc[above & (g.month_mcs_import_rows < MCS_IMPORT_MONTH_MIN_ROWS), "month_flag"] = "ABOVE_MONTH_THRESHOLD_BELOW_MIN_ROWS"
+        g.loc[above & g.period.isin(mpan_months), "month_flag"] = "ABOVE_MONTH_THRESHOLD_PROVISIONAL_MCS_MPAN_UNUSABLE"
+        put("lct_mcs_import_matching.csv", g)
+        cv = g[g.month_covered_by_mcs_source]
+        n, conf, poss = int(cv.mcs_import_rows.sum()), int(cv.confirmed.sum()), int(cv.possible.sum())
+        share = (n - conf) / n if n else 0.0
+        by_t = {t: {"rows": int(x.mcs_import_rows.sum()), "confirmed": int(x.confirmed.sum()), "possible": int(x.possible.sum()),
+                    "distinct": int(x.distinct.sum())} for t, x in cv.groupby("technology")}
+        flagged = g[g.month_flag != ""].drop_duplicates("period").sort_values("period")
+        why = {"ABOVE_MONTH_THRESHOLD_PROVISIONAL_MCS_MPAN_UNUSABLE": "PROVISIONAL: MCS_MPAN_UNUSABLE",
+               "ABOVE_MONTH_THRESHOLD_BELOW_MIN_ROWS": f"BELOW_MIN_ROWS: fewer than {MCS_IMPORT_MONTH_MIN_ROWS} rows"}
+        month_rows = [{"period": r_.period, "rows": int(r_.month_mcs_import_rows), "unmatched_not_confirmed": int(r_.month_unmatched_not_confirmed),
+                       "unmatched_share": float(r_.month_unmatched_share), "explained_by": why.get(r_.month_flag)}
+                      for r_ in flagged.itertuples()]
+        unexplained = [x for x in month_rows if not x["explained_by"]]
+        # The 5% limit was derived from the Databricks extract and is a gate there. For the PascalCase export the same metric
+        # is reported only (never fails; approved 2026-12-02): the real export is at 5.1%.
+        gate = mi_field == "register_source"
+        lct_info["mcs_import"] = {"source_field": MCS_IMPORT_SOURCE_FIELDS[mi_field], "aggregate_is_gate": gate,
+                                  "rows_ukpn_in_candidate_months": int(g.mcs_import_rows.sum()), "rows_in_mcs_covered_months": n,
+                                  "confirmed": conf, "possible": poss, "distinct": int(cv.distinct.sum()), "unmatched_not_confirmed": n - conf,
+                                  "unmatched_share": round(share, 4), "match_rate_confirmed": round(conf / n, 4) if n else None,
+                                  "threshold_max_unmatched_share": MCS_IMPORT_MAX_UNMATCHED_SHARE, "threshold_basis": MCS_IMPORT_THRESHOLD_BASIS,
+                                  "by_technology": by_t,
+                                  "month_warn_unmatched_share": MCS_IMPORT_MONTH_WARN_UNMATCHED_SHARE,
+                                  "month_min_rows": MCS_IMPORT_MONTH_MIN_ROWS,
+                                  "month_threshold_basis": MCS_IMPORT_MONTH_THRESHOLD_BASIS,
+                                  "months_above_month_threshold": month_rows}
+        agg = (f"LCT Register MCS_IMPORT rows (UKPN, valid dates) in months owned by a registered MCS source: {n:,}; CONFIRMED as MCS "
+               f"{conf:,}, POSSIBLE {poss:,}, DISTINCT {n - conf - poss:,}; not confirmed {n - conf:,} = {share:.1%} "
+               f"(limit {MCS_IMPORT_MAX_UNMATCHED_SHARE:.0%}: above it, Policy B would add MCS certificate copies on top of MCS)")
+        if gate:
+            check("lct_mcs_import_rows_matched", share <= MCS_IMPORT_MAX_UNMATCHED_SHARE, agg)
+        else:
+            over = share > MCS_IMPORT_MAX_UNMATCHED_SHARE
+            check("lct_mcs_import_rows_matched_reported", True,   # reported only: never fails the candidate
+                  f"{'WARNING' if over else 'OK'}: {agg}. PascalCase export (Initiate_Request == MCS_Import): reported, not a gate")
+            if over:
+                mi_warnings.append(f"LCT Register MCS_IMPORT rows (PascalCase Initiate_Request): {share:.1%} not confirmed as MCS, above "
+                                   f"the {MCS_IMPORT_MAX_UNMATCHED_SHARE:.0%} limit used for the Databricks extract (reported, not a gate)")
+        fmt_m = lambda xs: ", ".join(f"{x['period']} {x['unmatched_share']:.1%} of {x['rows']:,}" for x in xs)
+        mpan_noted = [x for x in month_rows if (x["explained_by"] or "").startswith("PROVISIONAL")]
+        small_noted = [x for x in month_rows if (x["explained_by"] or "").startswith("BELOW_MIN_ROWS")]
+        detail = (f"{'WARNING' if unexplained else 'OK'}: per-month not-confirmed share of MCS_IMPORT rows (limit "
+                  f"{MCS_IMPORT_MONTH_WARN_UNMATCHED_SHARE:.0%} per month, months with at least {MCS_IMPORT_MONTH_MIN_ROWS} rows; "
+                  f"warning only; lct_mcs_import_matching.csv month_flag). ")
+        detail += f"Above the limit, not explained: {fmt_m(unexplained)}. " if unexplained else "No unexplained month above the limit. "
+        if mpan_noted:
+            detail += f"Above the limit, already PROVISIONAL for unusable MCS MPANs (noted): {fmt_m(mpan_noted)}. "
+        if small_noted:
+            detail += f"Above the limit with fewer than {MCS_IMPORT_MONTH_MIN_ROWS} rows (noted, too few to warn): {fmt_m(small_noted)}."
+        check("lct_mcs_import_rows_matched_by_month", True, detail.strip())   # WARNING level: never fails the candidate
+        if unexplained:
+            mi_warnings.append(f"LCT Register MCS_IMPORT rows: months above the {MCS_IMPORT_MONTH_WARN_UNMATCHED_SHARE:.0%} per-month "
+                               f"not-confirmed limit (review the MCS-LCT matching for them): {fmt_m(unexplained)}")
 
     # ---- policies (side by side; none adopted here)
     progress("policy totals and reconciliation")
@@ -583,6 +751,7 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
                 "technologies": list(K.CANDIDATE_TECHNOLOGIES), "months": months, "inputs": inputs, "input_fingerprint": fingerprint,
                 "source_ids_in_this_workspace": {sid: sid_sha[sid] for sid in sorted(sid_sha)},
                 "lct_register": lct_info, "dfes": dfes_info, "ecr": ecr_info, "policies": Y.POLICIES, "matching_rules": M.RULES,
+                "warnings": [w for w in (lct_reg["warning"], *mi_warnings) if w],
                 "geography_checks": geo.checks(), "files_sha256": files,
                 "data_sha256": _sha_json({k: v for k, v in files.items()}),
                 "qa": {"passed": sum(q["passed"] for q in qa), "total": len(qa)},
