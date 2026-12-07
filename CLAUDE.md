@@ -20,16 +20,45 @@ For each data source you inspect or modify, explicitly report:
 
 ## Architecture
 
-Two separate LCT processing pipelines exist:
+### Consumers and data lineage
 
-- **Pipeline 1 (Active):** `scripts/04_all_tech_processing.py` → creates `project/output_processed/dashboard_data_*.csv` (consumed by app)
-- **Pipeline 2 (New / not yet app-integrated):** `scripts/update_lct_dashboard.py` → creates `output/*.csv`
+| Consumer | Reads | Produced by |
+|---|---|---|
+| Streamlit app `app.py` | `project/output_processed/dashboard_data_dno.csv`, `dashboard_data_lsoa.csv` | Pipeline 1 (`scripts/04_all_tech_processing.py`, plus scripts 11–13) |
+| Live `dashboard.html` | `project/output_processed/dashboard_comparison_*.csv` and `project/output_processed/integration/*` (`dashboard.html:585-758,909-910`) | `dashboard_comparison_*`: historically Pipeline 2 stages 2E/2F; `integration/*`: C1 and SMMT release steps (not re-verified) |
+| Data Manager review builds | sealed MCS and charger candidates, a sealed EV body-type split, current live EV release files | LCT Data Manager (`app_data_manager.py`) |
+
+**Mode: REVIEW BUILDS ONLY.** The live `dashboard.html` and `project/output_processed/**` are frozen (`data_manager/review_ev_exclusion.py:1-3`). Who owns a future live refresh is undecided. Pipeline 2 cannot be re-run on new data: stage 2D raises unless the removed-record count equals a hard-coded `11177` plus solar suppressions (`scripts/update_lct_dashboard.py:1192-1198`). Do not re-run Pipeline 2 or regenerate live files without explicit instruction.
+
+### Pipelines
+
+- **Pipeline 1:** `scripts/04_all_tech_processing.py` → `project/output_processed/dashboard_data_*.csv` (consumed by `app.py`).
+- **Pipeline 2:** `scripts/update_lct_dashboard.py` → `output/*.csv`; its stage 2E/2F scripts historically wrote the `dashboard_comparison_*` files read by the live `dashboard.html`.
 
 Pipeline 2 may eventually replace or feed the app, but no migration decision has been made. Do not connect it to the app or treat it as production-equivalent without explicit instruction and validation.
 
-The Streamlit app (`app.py`) currently consumes **Pipeline 1 outputs only**.
-
 Scripts `11_merge_march_forecast_into_actuals.py`, `12_merge_april_forecast_into_actuals.py`, and `13_apply_cumulative_actuals.py` modify Pipeline 1 outputs to inject forecast data for future periods.
+
+### LCT Data Manager (`python app_data_manager.py`)
+
+- Builds write a new `review_build/dm_<timestamp>/` folder; they never change `dashboard.html`, live files, release pins, the release switch or candidates (`data_manager/review_status.py:1-3`).
+- Legacy `POST /api/promote` and `POST /api/rollback` always return 403 and write nothing (`app_data_manager.py:366-374,405-413`). `LIVE_RELEASE_ENABLED = False` (`experiments/ev_redistribution_c1/release/release_config.py:14`).
+- Menu (`templates/base.html:206-218`): `/data-status`, `/mcs-sources`, `/lct-register`, `/ev-chargers`, `/dft-ingest`, `/dft-sources`, `/c1-refresh`, `/smmt`, `/smmt-nowcast`; `/dft-update`, `/promotion-history`, `/rollback-options` are legacy.
+- Workspaces: MCS / LCT Register / chargers under `LCT_MCS_WORKSPACE` (default `lct_sources/`, `data_manager/mcs/store.py:63`); DfT registry under `LCT_SOURCE_REGISTRY` (default `source_registry/`, `data_manager/ingestion/config.py:22`); C1 candidates and EV splits under `LCT_C1_WORKSPACE` (default `c1_candidates/`, `data_manager/c1_refresh/config.py:85`). Nothing is written under `lct/`, `project/` or `templates/`.
+- **`/data-status`:** source table with Due indicators (`data_manager/review_status.py:41-49`): MCS and SMMT monthly; DfT VEH0135 quarterly; LCT Register and ZapMap 92 days; ECR 183 days. These thresholds are defaults pending user confirmation. File hashes on the page come from a cache at `lct_sources/cache/sha256_cache.json` (indicator only; the build gate always re-hashes, `review_status.py:11-15`).
+- **Review-build gate:** `review_status.validate_selection` refuses anything that is not a sealed, intact, QA-passed, current MCS candidate and charger candidate plus a valid EV body-type split of the C1 release in force (`review_status.py:626-664`). CLI: `python -m data_manager.review_build --out <folder>`; omitted ids default to the newest current candidates and newest valid split, and are still validated (`data_manager/review_build.py:1378-1411`).
+- Procedures: `HOW_TO_UPDATE_DATA.md`, `OPERATOR_RUNBOOK.md`.
+
+### Sources in the Data Manager
+
+- **MCS:** register on `/mcs-sources` → MCS candidate (Heat Pump / Solar PV).
+- **LCT Register:** extracted manually from Databricks and registered on `/lct-register`; one registration feeds both the MCS and charger candidates. `data_manager/lct_register.py` adapts the PascalCase export and the lower-case Databricks extract; without a registration it falls back to `lct/LCT Register.csv` with a warning (`lct_register.py:1-12`). Currently registered: `LCT Register.csv`, vintage 2026-04-07 (`lct_sources/chargers/sources.json:3-14`). "Solar & Battery" rows are reported, not classified (`lct_register.py:18-19`).
+- **ZapMap:** registered on `/ev-chargers`.
+- **EV (C1):** EV totals come from DfT VEH0135 through the C1 method (`experiments/ev_redistribution_c1`, `data_manager/c1_refresh`). Flow: upload on `/dft-ingest` → "Register for C1 refresh" on the source version (`templates/dft_sources.html:53`) → run baseline reproduction on `/c1-refresh` (`templates/c1_refresh.html:35`) → generate C1 candidate.
+- **EV body types:** `data_manager/ev_bodytype.py` splits C1 LSOA totals by VEH0142 LA body-type shares (method of `scripts/01_ev_processing.py`) into sealed `EVBT-*` splits under `c1_candidates/ev_bodytype/`, built on `/c1-refresh` (`ev_bodytype.py:1-40`). Review builds subtract Buses and HGV from EV actuals (`data_manager/review_ev_exclusion.py:1-27`); the Network 31 March 2025 start point stays the DFES opening stock as published (`review_ev_exclusion.py:262-266`); forecasts are unchanged. VEH0145 is not used (no reference in code).
+- `scripts/01_ev_processing.py` is the legacy VEH0135 + VEH0142 script with its own redistribution; it is not app-facing.
+- **SMMT:** `/smmt` entries → `/smmt-nowcast` candidate.
+- **Deferred:** bringing ECR (large and small registers) into Solar PV and Battery Storage, and the "Solar & Battery" type. ECR large is still read by the MCS candidate as a separate utility-scale solar series (`review_status.py:507`). The SmartConnect Device report is not used (no reference in `data_manager/`).
 
 ## Critical Hardcoded Values
 
@@ -41,22 +70,30 @@ Scripts `11_merge_march_forecast_into_actuals.py`, `12_merge_april_forecast_into
 
 **Capacity unit:** kW in Pipeline 1, MW in Pipeline 2.
 
+**Pipeline 2 stage 2D:** `expected_total = 11177 + solar_suppressed_count` (`scripts/update_lct_dashboard.py:1192`); the stage fails on any other count.
+
 ## Data Locations
 
 **Inputs (source data):**
-- MCS monthly files: `lct/MCS/` (xlsx and csv)
-- LCT Register: `lct/LCT Register.csv` (or `lct/lct_register_latest.csv` if using newer Databricks export)
+- MCS monthly files: registered on `/mcs-sources` (Data Manager workspace); Pipeline 1 reads `lct/MCS/` (xlsx and csv)
+- LCT Register: registered on `/lct-register` (Data Manager); fallback `lct/LCT Register.csv`. Pipeline 1 reads `lct/LCT Register.csv` (or `lct/lct_register_latest.csv` if using newer Databricks export)
 - Lookups: `lookups/postcode_lsoa21_lookup_spatial.csv`, `lookups/LSOA to DNO.csv`
 - Forecasts: `project/output_processed/dfes_*.csv` (pre-computed DFES projections)
+- ECR large: `lct/ecr_large.csv` (manual file)
 
 **Outputs (Pipeline 1, app-facing):**
 - `project/output_processed/dashboard_data_dno.csv` (DNO-level aggregation)
 - `project/output_processed/dashboard_data_lsoa.csv` (LSOA-level detail)
 
+**Outputs read by live `dashboard.html` (frozen):**
+- `project/output_processed/dashboard_comparison_{dno_monthly,lsoa,la,laep}.csv`
+- `project/output_processed/integration/*`
+
 **Generated (ignored by git):**
 - `output/` (Pipeline 2 reports)
 - `lct_run.log` (runtime log)
 - `lct/lct_register_latest.csv` (Databricks export, externally refreshed)
+- `review_build/dm_*/`, `lct_sources/`, `c1_candidates/` (Data Manager outputs and workspaces)
 
 ## Processing Logic
 
@@ -68,9 +105,16 @@ Scripts `11_merge_march_forecast_into_actuals.py`, `12_merge_april_forecast_into
 
 **Geographic allocation:** Postcode → LSOA21CD via postcode lookup; LSOA21CD → DNO via LSOA-to-DNO lookup.
 
+**Data Manager MCS candidate:** Policy B = MCS plus LCT Register "Connected" records not CONFIRMED as MCS duplicates (MCS preferred; POSSIBLE matches kept and counted). This is proposed for methodology sign-off (`data_manager/mcs/candidate.py:66-68`) and differs from Pipeline 1's MPAN-only rule; do not change either without explicit validation.
+
 ## Validation & Testing
 
-No automated tests. Manual validation only. After running Pipeline 1, verify:
+Automated tests (pytest):
+- `tests/` + `integration_runner/tests/`: about 558 tests, about 67 minutes (session record 2026-12-04, `HOW_TO_UPDATE_DATA.md:210`).
+- `experiments/ev_redistribution_c1/tests/`: about 28 minutes (session record, not re-verified). One known stale test: `test_prerequisites.py::test_metadata_change_is_only_the_ev_vintage_artefact`.
+- Run with `PYTHONDONTWRITEBYTECODE=1` and `-p no:cacheprovider`, and point `LCT_SOURCE_REGISTRY`, `LCT_MCS_WORKSPACE` and `LCT_C1_WORKSPACE` at temporary folders. Do not run suites alongside builds. In PowerShell, pandas warnings can make the exit code 1; read the summary line.
+
+Pipeline changes still need manual validation. After running Pipeline 1, verify:
 - Record counts do not drop unexpectedly (check printed output)
 - Total capacity and installation counts by technology are reasonable
 - No months missing (should span Apr 2025–Mar 2026)
@@ -84,12 +128,12 @@ Pipeline 1 and Pipeline 2 have different:
 - Deduplication logic (MPAN-only vs. MPAN+Month+Tech)
 - Data sources (Pipeline 2 also ingests ECR, ZapMap, SmartConnect)
 
-Do not attempt to "unify" or "refactor" them as part of another task. Reconnection requires schema translation and careful validation.
+Do not attempt to "unify" or "refactor" them as part of another task. Reconnection requires schema translation and careful validation. Do not connect Pipeline 2 outputs, Data Manager candidates or review builds to the live dashboard without an approved release.
 
 ## Scripts to Ignore
 
 Do not assume these are part of the production workflow:
-- `debug_*.py`, `diagnose_*.py`, `check_*.py`, `test_*.py` (one-off exploratory checks)
+- `debug_*.py`, `diagnose_*.py`, `check_*.py`, and `scripts/test_*.py` (one-off exploratory checks). This does not apply to the maintained pytest suites in `tests/`, `integration_runner/tests/` and `experiments/ev_redistribution_c1/tests/`.
 - `02_lct_actuals_processing*.py` variants (experimental, superseded)
 - Scripts 01, 05–10 (separate workflows for EV and forecast generation)
 
@@ -120,3 +164,13 @@ When a session receives an instruction containing words like "analyze," "inspect
 - If a change appears important or urgent during a read-only task, report it as a recommendation and wait for explicit authorization before proceeding.
 
 A useful discovery during analysis is not implicit permission to modify the repository. Always confirm scope with the user first.
+
+---
+
+## Evidence status (updated 2026-12-07; user approved the update 2026-12-07)
+
+- **Verified facts:** file and line references above were checked against the repository on 2026-12-07.
+- **Inferred behaviour:** "live files frozen" is based on the review-build-only design, the 403 legacy routes, `LIVE_RELEASE_ENABLED = False` and the Pipeline 2 hard-coded check.
+- **Unverified assumptions:** test counts and run times (session records); which steps last wrote `integration/*`.
+- **Open questions:** who owns live refreshes; Due thresholds (92 / 183 days); Policy B sign-off. The `/data-status` VEH0135 row text says "VEH0142 … no dashboard consumer" (`data_manager/review_status.py:471`); VEH0142 is now used by review builds through the EV body-type split.
+- **Required validation:** re-check this file after any change to the release switch, the review-build gate or the Due rules.

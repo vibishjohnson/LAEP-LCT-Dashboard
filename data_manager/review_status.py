@@ -468,7 +468,7 @@ def _source_table(repo, store, today, cache, cut, meta, sm, act, mcs_last, mc, m
         elif x is None:
             notes.append(f"{name}: no staged VEH0135 in {root}")
     smmt_cands = _smmt_candidates(smmt_builder, repo)
-    row("dft_veh0135", "DfT VEH0135 (C1 EV actuals)", "C1 release (EV actuals) and the SMMT nowcast baseline; VEH0142 / VEH0105 / VEH0125 have no dashboard consumer",
+    row("dft_veh0135", "DfT VEH0135 (C1 EV actuals)", "C1 release (EV actuals) and the SMMT nowcast baseline; VEH0142 feeds the EV body-type split used by review builds (buses/HGVs excluded); VEH0105 / VEH0125 have no dashboard consumer",
         [("DFT INGEST", "/dft-ingest"), ("SOURCE VERSIONS", "/dft-sources"), ("C1 REFRESH", "/c1-refresh")],
         (c1r or {}).get("label") or (dft or {}).get("label"), "C1 registry / DfT store (staged versions)",
         (c1r or dft or {}).get("staged_at"), _period_quarter(live), (c1r or dft or {}).get("sha256"),
