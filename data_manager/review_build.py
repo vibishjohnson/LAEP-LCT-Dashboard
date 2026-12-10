@@ -32,6 +32,7 @@ import os
 import shutil
 import sys
 import tempfile
+from html import escape as html_escape
 
 import pandas as pd
 
@@ -49,7 +50,10 @@ VENDOR = {"plotly": ("plotly-1.58.5.min.js", "60f2b60a8b0e6f1212061db4cf56e1e456
           "papaparse": ("papaparse-5.4.1.min.js", "b8e870c5d2b29772f10c9fa9a693c8b896aac8540ed6701e3cc6304c683febdb",
                         '<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>')}
 BANNER_TEXT = "INTERNAL UKPN TEST BUILD — NOT LIVE"
-REVIEW_VERSION = "Review v1.6"
+REVIEW_VERSION = "Review v1.8.1"
+# D4 (approved by user 2026-12-08): FY 2025/26 heat pump figures are labelled PROVISIONAL (page note, KPI, sources table, docs)
+HP_FY_PROVISIONAL = ("PROVISIONAL: FY 2025/26 heat pump additions may change as later MCS months confirm LCT Register records as MCS "
+                     "duplicates.")
 
 
 class BuildError(RuntimeError):
@@ -165,6 +169,47 @@ def hp_ukpn_monthly(annual, periods):
     return out
 
 
+BASE_FY = ("2025-04", "2026-03")   # FY 2025/26: opens at the DFES 31 March 2025 stock; the heat pump sensitivity baseline year
+
+
+def _fy_start(period):
+    return int(period[:4]) - (1 if int(period[5:7]) < 4 else 0)
+
+
+def hp_baselines(actuals):
+    """Heat pump sensitivity baselines and the later-year DFES opening diagnostic, from the staged hp_actuals_<lvl> frames
+    ({lvl: (frame, geo_col)}). The publication carries a per-financial-year DFES opening (dfes_opening_stock of FY Y = DFES stock at
+    31 March Y) and a financial-year-to-date actual_cumulative_count, so a candidate spanning several financial years has one opening
+    per year. The review keeps ONE anchor, the DFES 31 March 2025 stock (FY 2025/26 rows): baseline = that opening + FY 2025/26
+    installations (cumulative at 2026-03). Later openings are never used to re-anchor; they are returned only as a diagnostic next to
+    the review's own position at the same date (31 March 2025 opening + every installation since April 2025).
+    Returns (hp_base {lvl: {geo: {opening, fy_installs}}}, diag {lvl: {geo: [{fy, anchor_date, dfes_opening, review_position, ...}]}})."""
+    hp_base, diag = {}, {}
+    for lvl, (a_, geo_col) in actuals.items():
+        a_ = a_.assign(_fy=a_.period.map(_fy_start))
+        for g, grp in a_.groupby(geo_col):
+            grp = grp.sort_values("period")
+            ops = {}
+            for fy, fg in grp.groupby("_fy"):
+                op_ = fg.dfes_opening_stock.dropna().unique()
+                if len(op_) > 1:
+                    raise BuildError(f"hp_actuals_{lvl} {g}: more than one DFES opening value within FY {fy}/{str(fy + 1)[2:]}")
+                ops[fy] = float(op_[0]) if len(op_) else None
+            base_fy = _fy_start(BASE_FY[0])
+            fy_ = grp[grp.period == BASE_FY[1]].actual_cumulative_count
+            opening = ops.get(base_fy)
+            hp_base.setdefault(lvl, {})[str(g)] = {"opening": opening, "fy_installs": float(fy_.iloc[0]) if len(fy_) else None}
+            for fy in sorted(f for f in ops if f > base_fy):
+                upto = grp[(grp.period >= BASE_FY[0]) & (grp.period <= f"{fy}-03")]
+                complete = len(upto) == 12 * (fy - base_fy)
+                pos = opening + float(upto.actual_install_count.sum()) if opening is not None and complete else None
+                d = ops[fy]
+                diag.setdefault(lvl, {}).setdefault(str(g), []).append(
+                    {"fy": f"{fy}/{str(fy + 1)[2:]}", "anchor_date": f"{fy}-03-31", "dfes_opening": d, "review_position": pos,
+                     "dfes_minus_review": (d - pos) if d is not None and pos is not None else None, "used": False})
+    return hp_base, diag
+
+
 def _charger_rows(cdir, lvl, geo):
     key = {"dno": "dno", "la": "lad22cd", "laep": "laep", "lsoa": "lsoa21cd"}[lvl]
     p = pd.read_csv(os.path.join(cdir, f"private_{lvl}_monthly.csv"), dtype={key: str})
@@ -267,6 +312,16 @@ SHIM = r"""
 <style>/* review build: phone-width readability */
 @media (max-width: 640px) { .geography-buttons { flex-wrap: wrap; gap: 6px; } #reviewBanner { font-size: 13px !important; padding: 8px 10px !important; }
   #reviewNote { font-size: 12px !important; } }
+/* v1.7: tabs, accuracy cards, overview tables */
+.review-tab { padding: 8px 16px; border: 1px solid #667eea; background: #fff; color: #667eea; border-radius: 4px; cursor: pointer; font-weight: 600; }
+.review-tab.active { background: #667eea; color: #fff; }
+.review-acc-sub { display: block; font-size: 12px; color: #666; margin-top: 3px; line-height: 1.35; }
+.review-ov table { border-collapse: collapse; font-size: 12px; margin: 6px 0 14px; }
+.review-ov th, .review-ov td { padding: 3px 7px; border-bottom: 1px solid #e6e6e6; text-align: right; white-space: nowrap; }
+.review-ov th { background: #f1f3f9; position: sticky; top: 0; }
+.review-ov td:first-child, .review-ov th:first-child { text-align: left; }
+.review-ov tr.review-excluded td { color: #999; background: #f4f4f4; font-style: italic; }
+.review-ov .review-box { background: #fff8e1; border: 1px solid #f0c36d; border-radius: 4px; padding: 8px 12px; font-size: 12.5px; line-height: 1.45; margin: 8px 0 14px; }
 </style>
 <script>
 /* REVIEW BUILD: offline data shim. Every file the dashboard fetches is embedded (gzip + base64) and served from memory,
@@ -319,11 +374,31 @@ REVIEW_JS = r"""
             if (!lvl || !g || !__REVIEW_X[kind] || !__REVIEW_X[kind][lvl]) return null;
             return __REVIEW_X[kind][lvl][g] || {};
         }
-        function reviewFyCum(rows, periods, col) {
-            let c = 0, fy = null;
-            return periods.map(p => { const y = +p.slice(0, 4) - (+p.slice(5, 7) < 4 ? 1 : 0); if (y !== fy) { fy = y; c = 0; }
-                                      const v = rows[p] && rows[p][col] != null ? rows[p][col] : null; if (v != null) c += v; return v == null ? null : c; });
+        function reviewFyCum(rows, periods, col) {   // cumulative since the first period shown (1 April 2025), one continuous total across financial years
+            let c = 0;
+            return periods.map(p => { const v = rows[p] && rows[p][col] != null ? rows[p][col] : null; if (v != null) c += v; return v == null ? null : c; });
         }
+        // ---------------- REVIEW v1.6: candidates spanning several financial years
+        const REVIEW_BASE_FY = 2025;   // FY 2025/26: the year the charts open (DFES 31 March 2025 stock) and the FY figures the KPIs report
+        function reviewFyStart(p) { return +p.slice(0, 4) - (+p.slice(5, 7) < 4 ? 1 : 0); }
+        // a financial-year-to-date cumulative column (resets each April in the publication files) -> one continuous running total
+        // from the first row: each later year adds the previous years' closing totals; nothing is re-anchored to a later DFES value
+        function reviewContinuous(rows, col) {
+            let carry = 0, fy = null, last = null;
+            return rows.map(d => {
+                const f = reviewFyStart(d.period);
+                if (fy !== null && f !== fy) { carry += last == null ? 0 : last; last = null; }
+                fy = f;
+                const v = d[col];
+                if (v == null || v === '' || isNaN(+v)) return null;
+                last = +v; return carry + last;
+            });
+        }
+        function reviewFyName(fy) { return `FY ${fy}/${String(fy + 1).slice(2)}`; }
+        function reviewFyRows(rows, fy, end) { return rows.filter(d => d.period >= `${fy}-04` && d.period <= `${fy + 1}-03` && (!end || d.period <= end)); }
+        function reviewFySum(rows, col, fy, end) { return reviewFyRows(rows, fy, end).reduce((a, d) => a + (+d[col] || 0), 0); }
+        function reviewFyLabel(fy, end) { return reviewFyName(fy) + (end && end < `${fy + 1}-03` ? ` to ${reviewMonthName(end)}` : ''); }
+        function reviewLaterFys(end) { const out = []; if (end) for (let y = REVIEW_BASE_FY + 1; y <= reviewFyStart(end); y++) out.push(y); return out; }
         function reviewExtra(kind, periods, xs) {
             const out = [];
             if (currentTech === 'Solar PV') {
@@ -333,8 +408,8 @@ REVIEW_JS = r"""
                     out.push({ x: xs, y: col('g98_kw_ac'), name: 'Additional LCT Register G98 installations (kW AC; separate, not added to MCS kWp)', type: 'scatter', mode: 'lines+markers', line: { color: '#2e7d32', width: 2, dash: 'dot' } });
                     out.push({ x: xs, y: periods.map(p => r[p] && r[p].b4150_flow != null ? r[p].b4150_flow / 12 : null), name: 'DFES 2026 HT, rooftop 4–150 kW band (reference; different population)', type: 'scatter', mode: 'lines', line: { color: '#8d6e63', width: 1.5, dash: 'dashdot' } });
                 } else {
-                    out.push({ x: xs, y: reviewFyCum(r, periods, 'g98_kw_ac'), name: 'Additional LCT G98, cumulative since 1 April (kW AC; separate)', type: 'scatter', mode: 'lines+markers', line: { color: '#2e7d32', width: 2, dash: 'dot' } });
-                    out.push({ x: xs, y: periods.map(p => { const k = (+p.slice(5, 7) + 8) % 12 + 1; return r[p] && r[p].b4150_flow != null ? r[p].b4150_flow * k / 12 : null; }), name: 'DFES 2026 HT 4–150 kW band, cumulative uptake (reference; different population)', type: 'scatter', mode: 'lines', line: { color: '#8d6e63', width: 1.5, dash: 'dashdot' } });
+                    out.push({ x: xs, y: reviewFyCum(r, periods, 'g98_kw_ac'), name: 'Additional LCT G98, cumulative since 1 April 2025 (kW AC; separate)', type: 'scatter', mode: 'lines+markers', line: { color: '#2e7d32', width: 2, dash: 'dot' } });
+                    out.push({ x: xs, y: reviewFyCum(Object.fromEntries(periods.map(p => [p, { f: r[p] && r[p].b4150_flow != null ? r[p].b4150_flow / 12 : null }])), periods, 'f'), name: 'DFES 2026 HT 4–150 kW band, cumulative uptake since 1 April 2025 (reference; different population)', type: 'scatter', mode: 'lines', line: { color: '#8d6e63', width: 1.5, dash: 'dashdot' } });
                 }
             }
             if (currentTech === 'Heat Pump') return reviewHpOverlay(kind, periods, xs);
@@ -347,8 +422,8 @@ REVIEW_JS = r"""
                     out.push({ x: xs, y: col('nondom_n'), name: 'Charger notifications, non-domestic or unknown property (separate)', type: 'scatter', mode: 'lines+markers', line: { color: '#9e9e9e', width: 1.5 } });
                     out.push({ x: xs, y: col('v2g_n'), name: 'V2G (bidirectional) charger notifications (separate)', type: 'scatter', mode: 'markers', marker: { color: '#6a1b9a', size: 6 } });
                 } else {
-                    out.push({ x: xs, y: reviewFyCum(r, periods, 'pub_dev'), name: 'Public devices first listed since 1 April (ZapMap; snapshot-based)', type: 'scatter', mode: 'lines', line: { color: '#1565c0', width: 2, dash: 'dot' } });
-                    out.push({ x: xs, y: reviewFyCum(r, periods, 'nondom_n'), name: 'Non-domestic / unknown charger notifications since 1 April', type: 'scatter', mode: 'lines', line: { color: '#9e9e9e', width: 1.5 } });
+                    out.push({ x: xs, y: reviewFyCum(r, periods, 'pub_dev'), name: 'Public devices first listed since 1 April 2025 (ZapMap; snapshot-based)', type: 'scatter', mode: 'lines', line: { color: '#1565c0', width: 2, dash: 'dot' } });
+                    out.push({ x: xs, y: reviewFyCum(r, periods, 'nondom_n'), name: 'Non-domestic / unknown charger notifications since 1 April 2025', type: 'scatter', mode: 'lines', line: { color: '#9e9e9e', width: 1.5 } });
                 }
             }
             return out;
@@ -386,64 +461,93 @@ REVIEW_JS = r"""
                 if (t._fc) { if (!/ — /.test(t.name)) t.name = `${t.name} — ${reviewHpCoverage()}`; }
                 else if (currentHpSubtype !== 'Total') t.name = 'Domestic heat pump installations (shown with HP Type: Total)';
                 else if (kind === 'monthly') t.name = 'Domestic heat pump installations';
-                else if (none) t.name = 'Domestic heat pump installations since 1 April (cumulative)';
-                else t.name = 'Installed position: DFES 31 March 2025 stock + domestic heat pump installations since April';
+                else if (none) t.name = 'Domestic heat pump installations since 1 April 2025 (cumulative)';
+                else t.name = 'Installed position: DFES 31 March 2025 stock + domestic heat pump installations since April 2025';
             });
             return traces;
         }
         function reviewKpis(kpis, lastMonth, filteredRows) {
             reviewNote();
+            if (reviewAccuracyKpis(kpis)) return;   // v1.7: EV and Heat Pump (Network / LA / LAEP) show forecast-accuracy cards
+            // FY figures are FY 2025/26 (the year the charts open from); later financial years in the data get their own "to date" card
             if (currentTech === 'Heat Pump') {
                 const none = reviewHpNoSeries(), split = currentHpSubtype !== 'Total';
+                const end = reviewCutoff('Heat Pump'), rows = reviewHpChartRows(filteredData.slice().sort((a, b) => a.period.localeCompare(b.period)));
+                const latest = rows[rows.length - 1] || lastMonth;
                 let fy = null, dfes = null;
                 kpis.forEach(k => {
                     if (k.label === 'FY Installations') {
                         k.label = 'Domestic Heat Pump Installations';
                         if (split) { k.value = '—'; k.unit = 'not split by heat pump type (select HP Type: Total)'; }
-                        else { k.unit = 'financial year to date (MCS + LCT Register)'; fy = k.value; }
+                        else { k.value = reviewFySum(rows, 'actual_install_count', REVIEW_BASE_FY, end).toLocaleString(); k.unit = `${reviewFyLabel(REVIEW_BASE_FY, end)} (MCS + LCT Register) · PROVISIONAL`; fy = k.value; }
                     }
                     if (k.label === 'Latest Month') {
                         if (split) { k.value = '—'; k.unit = 'select HP Type: Total'; }
-                        else k.unit = `domestic heat pump installations (${lastMonth.period})`;
+                        else { k.value = (+latest.actual_install_count || 0).toLocaleString(); k.unit = `domestic heat pump installations (${latest.period})`; }
                     }
                     if (k.label === 'DFES FY Implied Uptake') {
                         k.label = 'DFES 2026 FY Uptake';
                         if (none || k.value === '—') { k.value = '—'; k.unit = 'no DFES 2026 series for this area'; }
                         else { k.unit = `${reviewHpCoverage()}, FY 2025/26 (Holistic Transition)`; dfes = k.value; }
                     }
-                    if (k.label === 'Actual vs DFES') {   // shown side by side: no percentage and no Ahead / Behind (see methodology)
-                        k.label = 'Actual vs DFES (FY)'; delete k.comparison;
+                    if (k.label === 'Actual vs DFES (FY)' || k.label === 'Actual vs DFES') {   // shown side by side: no percentage and no Ahead / Behind (see methodology)
+                        k.label = 'Actual vs DFES (FY 2025/26)'; delete k.comparison;
                         if (split) { k.value = '—'; k.unit = 'installations are not split by heat pump type'; }
                         else if (fy == null || dfes == null) { k.value = '—'; k.unit = 'no DFES 2026 series for this area'; }
                         else { k.value = `${fy} vs ${dfes}`; k.unit = 'installations vs DFES implied uptake, side by side (not a target)'; }
                     }
                 });
+                reviewLaterFys(end).forEach(y => kpis.push({ label: `${reviewFyName(y)} to Date`, value: split ? '—' : reviewFySum(rows, 'actual_install_count', y, end).toLocaleString(),
+                                                             unit: split ? 'select HP Type: Total' : `domestic heat pump installations, ${reviewFyLabel(y, end)}` }));
             }
             if (currentTech === 'Solar PV') {
+                const end = reviewCutoff('Solar PV'), rows = filteredRows.filter(d => !end || d.period <= end).sort((a, b) => a.period.localeCompare(b.period));
+                const fyRows = reviewFyRows(rows, REVIEW_BASE_FY, end), fyLast = fyRows[fyRows.length - 1] || {};
+                const lab = reviewFyLabel(REVIEW_BASE_FY, end);
+                kpis.forEach(k => {
+                    if (k.label === 'FY Installations') { k.value = reviewFySum(rows, 'actual_install_count', REVIEW_BASE_FY, end).toLocaleString(); k.unit = `installations, ${lab}`; }
+                    if (k.label === 'MCS Capacity Added') { k.value = ((+fyLast.actual_cumulative_kw || 0) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}); k.unit = `MWp DC, ${lab}`; }
+                    if (k.label === 'DFES ≤4 kW Band (reference)') { k.value = fyLast.dfes_cumulative_benchmark ? (fyLast.dfes_cumulative_benchmark / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}) : '—'; k.unit = `MW, ${lab}; different population, not compared`; }
+                });
                 const r = reviewRows('solar');
-                const ps = filteredRows.map(d => d.period).filter(p => p >= '2025-04' && p <= lastMonth.period);
+                const ps = fyRows.map(d => d.period);
                 const sum = (c) => r ? ps.reduce((a, p) => a + ((r[p] && r[p][c]) || 0), 0) : null;
-                kpis.push({ label: 'Additional LCT G98', value: r ? Math.round(sum('g98_n')).toLocaleString() : '—', unit: r ? `installations FY to date (${Math.round(sum('g98_kw_ac')).toLocaleString()} kW AC)` : 'not available at this level' });
-                kpis.push({ label: 'Broader Small-scale', value: r ? Math.round(sum('broader_n')).toLocaleString() : '—', unit: 'MCS + LCT G98 installations (count only; capacities not combined)' });
+                kpis.push({ label: 'Additional LCT G98', value: r ? Math.round(sum('g98_n')).toLocaleString() : '—', unit: r ? `installations ${lab} (${Math.round(sum('g98_kw_ac')).toLocaleString()} kW AC)` : 'not available at this level' });
+                kpis.push({ label: 'Broader Small-scale', value: r ? Math.round(sum('broader_n')).toLocaleString() : '—', unit: `MCS + LCT G98 installations, ${lab} (count only; capacities not combined)` });
+                reviewLaterFys(end).forEach(y => kpis.push({ label: `${reviewFyName(y)} to Date`, value: reviewFySum(rows, 'actual_install_count', y, end).toLocaleString(),
+                    unit: `MCS installations, ${(reviewFySum(rows, 'actual_total_kw', y, end) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} MWp DC, ${reviewFyLabel(y, end)}` }));
             }
             if (currentTech === 'EV Chargers') {
+                const end = reviewCutoff('EV Chargers'), rows = filteredRows.filter(d => !end || d.period <= end).sort((a, b) => a.period.localeCompare(b.period)), lab = reviewFyLabel(REVIEW_BASE_FY, end);
+                kpis.forEach(k => {
+                    if (k.label === 'Domestic Charger Notifications (FY)') { k.value = reviewFySum(rows, 'actual_install_count', REVIEW_BASE_FY, end).toLocaleString(); k.unit = `${lab} · Connected, deduplicated (LCT Register); not verified unique devices`; }
+                    if (k.label === 'Charger Ratings (sum)') { k.value = (reviewFySum(rows, 'actual_total_kw', REVIEW_BASE_FY, end) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}); k.unit = `MW, sum of domestic charger ratings, ${lab} (not demand)`; }
+                });
+                reviewLaterFys(end).forEach(y => kpis.push({ label: `${reviewFyName(y)} to Date`, value: reviewFySum(rows, 'actual_install_count', y, end).toLocaleString(),
+                    unit: `domestic charger notifications, ${(reviewFySum(rows, 'actual_total_kw', y, end) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} MW ratings, ${reviewFyLabel(y, end)}` }));
                 const [lvl, g] = reviewGeoKey();
                 const s = lvl && __REVIEW_X.evcSnap[lvl] ? __REVIEW_X.evcSnap[lvl][g] : null;
                 kpis.push({ label: 'Public Devices (ZapMap)', value: s ? s.devices.toLocaleString() : '—', unit: s ? `${s.locations.toLocaleString()} locations · ${s.evses.toLocaleString()} EVSEs · ${s.connectors.toLocaleString()} connectors · listed at ${__REVIEW_META.zapmap_snapshot}` : 'not available at this level' });
             }
         }
+        const REVIEW_HP_PROVISIONAL = 'PROVISIONAL: FY 2025/26 heat pump additions may change as later MCS months confirm LCT Register records as MCS duplicates.';   // D4, approved 2026-12-08
         const REVIEW_NOTES = {
             'EV Vehicles': 'Vehicles: licensed plug-in vehicle STOCK (C1 actuals, quarterly). The SMMT nowcast is a provisional monthly estimate of stock built from new registrations, not observed stock. Forecast lines are stock trajectories.',
-            'Heat Pump': 'Heat pumps: domestic heat pump installations from MCS plus LCT Register records not confirmed as duplicates. Heat Pump forecasts use DFES 2026 model outputs. Local disaggregations may differ from licence-area totals due to source modelling and geographic coverage.',
+            'Heat Pump': 'Heat pumps: domestic heat pump installations from MCS plus LCT Register records not confirmed as duplicates (repeat notifications with the same meter, date and rating counted once; LCT records imported from MCS not counted). ' + REVIEW_HP_PROVISIONAL + ' Heat Pump forecasts use DFES 2026 model outputs. Local disaggregations may differ from licence-area totals due to source modelling and geographic coverage.',
             'Solar PV': 'Solar PV: MCS installations treated as domestic rooftop (project assumption), capacity in kWp DC. Additional LCT Register G98 installations are a separate line in kW AC and are never added to MCS kWp. DFES rooftop bands (<= 4 kW, 4-150 kW) are references for different populations.',
-            'EV Chargers': 'EV chargers: domestic charger NOTIFICATIONS (LCT Register, Connected; repeat notifications with the same meter, date and rating counted once; not verified unique devices). kW is the sum of charger ratings, not demand. Public charging is ZapMap locations, devices, EVSEs and connectors listed at the 31 January 2026 snapshot; monthly public values are FIRST LISTED, not installed, and months after the snapshot are blank. No DFES charger forecast exists.' };
+            'EV Chargers': 'EV chargers: domestic charger NOTIFICATIONS (LCT Register, Connected; property type Domestic, or blank with a charger rating of 7.6 kW or less or no rating; repeat notifications with the same meter, date and rating counted once; not verified unique devices). kW is the sum of charger ratings, not demand. Public charging is ZapMap locations, devices, EVSEs and connectors listed at the 31 January 2026 snapshot; monthly public values are FIRST LISTED, not installed, and months after the snapshot are blank. No DFES charger forecast exists.' };
         function reviewNote() {
             const el = document.getElementById('reviewNote'); if (!el) return;
             const m = __REVIEW_META, extra = [];
             if (currentTech === 'EV Vehicles' && m.ev_exclusion) extra.push(m.ev_exclusion.note, m.ev_exclusion.source);
             const prov = (m.provisional || {})[currentTech];
             if (prov) extra.push(`Provisional months: ${prov}.`);
-            if (currentGeographyLevel === 'LAEP') extra.push(`LAEPs cover ${m.laep_las} of ${m.ukpn_las} UKPN local authorities: LAEP figures are not compared with UKPN totals.`);
+            if (currentGeographyLevel === 'LAEP') extra.push(`LAEP coverage: ${__REVIEW_X.acc.coverage.text} LAEP figures are not compared with UKPN totals.`);
+            if (['EV Vehicles', 'Heat Pump'].includes(currentTech) && currentGeographyLevel !== 'LSOA')
+                extra.push(reviewBasis === 'rebased' ? __REVIEW_X.acc.constants.rebase_note : 'Charts show HT and HTB AS PUBLISHED (not rebased); the accuracy cards and the LAEP overview always use HT and HTB rebased to the DFES 31 March 2025 value.');
+            if (currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA' && window.__reviewRebase) extra.push(reviewEvNote(window.__reviewRebase));   // v1.8 option B
+            if (currentTech === 'Heat Pump' && currentGeographyLevel !== 'LSOA')
+                extra.push('Heat pump accuracy: the actual = DFES 31 March 2025 stock + provisional FY 2025/26 installations (Policy B), so the comparison is effectively FY installations against forecast additions (cards also show actual additions ÷ forecast additions).');
             if (currentGeographyLevel === 'LSOA') extra.push(currentTech === 'EV Vehicles' ? 'EV vehicle data are not available at LSOA in this build (the published C1 release is LA / LAEP / network level).'
                                                            : 'LSOA view (review only): main series only; public charging, LCT G98 and 4-150 kW reference lines are shown at Network, LA and LAEP levels.');
             el.innerHTML = `<strong>About these figures.</strong> ${REVIEW_NOTES[currentTech] || ''} ${extra.join(' ')}`;
@@ -481,19 +585,19 @@ REVIEW_JS = r"""
             const h = reviewShowSens && currentTech === 'Heat Pump' ? reviewHpSens() : null; if (!h) return [];
             const cov = reviewHpCoverage(), sty = { color: '#6a1b9a', width: 2.5, dash: 'dashdot' };
             if (kind === 'monthly') {
-                const name = `Sensitivity — 45% of DFES Annual Uptake — ${cov}` + (currentHpSubtype === 'Total' ? '' : ' (uptake only)');
+                const name = `ED3 submitted sensitivity — 45% of DFES annual additions — ${cov}` + (currentHpSubtype === 'Total' ? '' : ' (uptake only)');
                 if (!periods.some(p => h.at[p] > 0)) return [];   // the chart ends before the sensitivity's first month (April 2026)
                 return [{ x: xs, y: periods.map(p => h.at[p] > 0 ? h.U[h.at[p]] - h.U[h.at[p] - 1] : null), name, type: 'scatter', mode: 'lines', line: sty, _sens: true, _fc: true,
-                          customdata: periods.map(reviewFyOf), hovertemplate: `%{x} · FY %{customdata}<br>%{y:,.1f} heat pumps in the month<br>Illustrative sensitivity: 45% of DFES annual uptake, actual-based 31 March 2026 baseline<extra>Sensitivity</extra>` }];
+                          customdata: periods.map(reviewFyOf), hovertemplate: `%{x} · FY %{customdata}<br>%{y:,.1f} heat pumps in the month<br>ED3 submitted sensitivity: 45% of DFES annual additions, actual-based 31 March 2026 baseline<extra>Sensitivity</extra>` }];
             }
             if (h.base == null) return [];   // no cumulative line without a valid baseline (domestic / hybrid views, areas without an opening)
             const ys = periods.map(p => h.at[p] != null ? h.base + h.U[h.at[p]] : null);
             if (ys.every(v => v == null)) return [];
             const anchorOnly = ys.filter(v => v != null).length === 1;
-            return [{ x: xs, y: ys, name: anchorOnly ? 'Sensitivity anchor — estimated installed stock at 31 March 2026 (full sensitivity path in the Heat Pump Uptake Sensitivity chart)'
-                                                      : 'Sensitivity — 45% of DFES Annual Uptake — installed stock from the estimated 31 March 2026 position',
+            return [{ x: xs, y: ys, name: anchorOnly ? 'ED3 submitted sensitivity anchor — estimated installed stock at 31 March 2026 (full sensitivity path in the ED3 submitted sensitivity chart)'
+                                                      : 'ED3 submitted sensitivity — 45% of DFES annual additions — installed stock from the estimated 31 March 2026 position',
                       type: 'scatter', mode: anchorOnly ? 'markers' : 'lines+markers', line: sty, marker: { symbol: 'diamond', size: 10, color: '#6a1b9a' }, _sens: true, _fc: true, customdata: periods.map(reviewFyOf),
-                      hovertemplate: `%{x} · FY %{customdata}<br>%{y:,.0f} heat pumps (estimated installed stock path)<br>Illustrative sensitivity anchored to the estimated installed stock at 31 March 2026, future uptake 45% of DFES<extra>Sensitivity</extra>` }];
+                      hovertemplate: `%{x} · FY %{customdata}<br>%{y:,.0f} heat pumps (estimated installed stock path)<br>ED3 submitted sensitivity anchored to the estimated installed stock at 31 March 2026, future additions 45% of DFES<extra>Sensitivity</extra>` }];
         }
         function reviewEvBoundaries(b) {   // the chart's own quarter boundaries (not extended): the overlay uses the same ones
             window.__reviewEvBoundaries = b.slice();
@@ -503,8 +607,8 @@ REVIEW_JS = r"""
             if (!reviewShowSens || currentTech !== 'EV Vehicles' || !series) return;
             const e = reviewPick(__REVIEW_X.sens, 'evm'), types = reviewTypes(); if (!e || types.some(t => !e[t])) return;
             const M = __REVIEW_X.sens.evMonths.filter(p => p <= series.windowEnd), at = reviewIndex(M), S = M.map((_, i) => types.reduce((a, t) => a + e[t][i], 0));   // clipped to the chart's period
-            const name = `Sensitivity — Two-Year DFES Uptake Delay — ${reviewCov()} (DFES-based)`;
-            const tip = 'Illustrative sensitivity: zero uptake in FY 2025/26 and FY 2026/27, then the original DFES annual additions delayed by two years; DFES 31 March 2025 baseline (not C1 / SMMT)';
+            const name = `ED3 submitted sensitivity — two-year DFES uptake delay — ${reviewCov()} (DFES-based)`;
+            const tip = 'ED3 submitted sensitivity: zero uptake in FY 2025/26 and FY 2026/27, then the original DFES annual additions delayed by two years; DFES 31 March 2025 baseline (not C1 / SMMT)';
             if (kind === 'quarterly') {
                 const b = (window.__reviewEvBoundaries || []).filter(p => at[p] != null);
                 const pts = b.slice(1).map((p, i) => ({ period: p, value: S[at[p]] - S[at[b[i]]] }));
@@ -527,11 +631,11 @@ REVIEW_JS = r"""
             if (!reviewShowSens) return;
             if (currentTech === 'Heat Pump' && (has('monthlyChart') || has('stockChart'))) {
                 const t = currentHpSubtype === 'Total'
-                    ? ' Sensitivity (purple): illustrative, not a DFES scenario — anchored to the estimated installed Heat Pump stock at 31 March 2026 (DFES 31 March 2025 stock plus installations in FY 2025/26; not a stock census), with future annual uptake at 45% of DFES spread evenly over 12 months. This chart stops at the latest actual month; the full sensitivity to March 2033 is in the Heat Pump Uptake Sensitivity chart below.'
-                    : ' Sensitivity (purple): 45% of this type\'s DFES annual uptake, uptake only (installations are not split by heat pump type); clipped to the latest actual month; see the Heat Pump Uptake Sensitivity chart below.';
+                    ? ' ED3 submitted sensitivity (purple): not a DFES scenario — anchored to the estimated installed Heat Pump stock at 31 March 2026 (DFES 31 March 2025 stock plus installations in FY 2025/26; not a stock census), with future annual additions at 45% of DFES spread evenly over 12 months. This chart stops at the latest actual month; the full sensitivity to March 2033 is in the ED3 submitted sensitivity chart below.'
+                    : ' ED3 submitted sensitivity (purple): 45% of this type\'s DFES annual additions, uptake only (installations are not split by heat pump type); clipped to the latest actual month; see the ED3 submitted sensitivity chart below.';
                 add('monthlyCaveat', t); add('stockCaveat', t);
             } else if (currentTech === 'EV Vehicles' && (has('stockChart') || has('evCumulativeChart'))) {
-                const t = ' Sensitivity (purple): illustrative, not a DFES scenario — zero uptake in FY 2025/26 and FY 2026/27 from the DFES 31 March 2025 stock, then the original DFES annual additions delayed by two years; DFES-based, not rebased to C1 actuals or the SMMT nowcast. Clipped to the period shown here; the full sensitivity to March 2033 is in the EV Uptake Sensitivity chart below.';
+                const t = ' ED3 submitted sensitivity (purple): not a DFES scenario — zero uptake in FY 2025/26 and FY 2026/27 from the DFES 31 March 2025 stock, then the original DFES annual additions delayed by two years; DFES-based (it starts at the common DFES 31 March 2025 baseline). Clipped to the period shown here; the full sensitivity to March 2033 is in the ED3 submitted sensitivity chart below.';
                 add('evCumulativeCaveat', t); add('monthlyCaveat', t); add('stockCaveat', t);
             }
         }
@@ -579,7 +683,7 @@ REVIEW_JS = r"""
                 else {
                     yTitle = kind === 'ev' ? 'Vehicle stock' : 'Installed heat pumps (stock)';
                     note = `Cumulative ${unit} at 31 March of each financial year (source year Y = 31 March Y+1), annual source values as published: not interpolated, extended or recalibrated to actuals or nowcasts. Final year FY ${L.fy[L.fy.length - 1]}.`;
-                    const lab = { dfes: 'DFES 2026 Holistic Transition', neso_ht: document.getElementById('seriesHtLabel').textContent, neso_htb: document.getElementById('seriesHtbLabel').textContent };
+                    const lab = { dfes: 'DFES 2026 Holistic Transition', neso_ht: 'HT — Holistic Transition with LAEP, pre-tRESP', neso_htb: 'HTB — Holistic Transition before LAEP and tRESP' };
                     const on = { dfes: showDfes, neso_ht: showNesoHt, neso_htb: showNesoHtb };
                     const sty = { dfes: ['#FF9800', 'dash'], neso_ht: ['#1565C0', 'solid'], neso_htb: ['#00838F', 'dot'] };
                     ['dfes', 'neso_ht', 'neso_htb'].forEach(k => {
@@ -601,10 +705,10 @@ REVIEW_JS = r"""
             sec.style.display = (isEv || isHp) ? 'block' : 'none';
             if (isEv || isHp) {
                 const kind = isEv ? 'ev' : 'hp', first = isEv ? 2024 : 2025, last = 2032, unit = isEv ? 'vehicles' : 'heat pumps';
-                document.getElementById('reviewSensTitle').textContent = out.sensTitle = isEv ? 'EV Uptake Sensitivity to 2032/33' : 'Heat Pump Uptake Sensitivity to 2032/33';
+                document.getElementById('reviewSensTitle').textContent = out.sensTitle = isEv ? 'ED3 submitted sensitivity — EV (two-year delay) to 2032/33' : 'ED3 submitted sensitivity — Heat Pump (45% of DFES additions) to 2032/33';
                 const desc = isEv
-                    ? 'EV Sensitivity — Two-Year Delay in Uptake. Illustrative review sensitivity, not a DFES scenario: no additional EVs in FY 2025/26 and FY 2026/27 (stock held at the DFES 2026 Holistic Transition value at 31 March 2025); from FY 2027/28 the original DFES annual additions resume, delayed by exactly two years (BEV and PHEV separately). Ends FY 2032/33. No C1 actuals or SMMT nowcast are used.'
-                    : 'Heat Pump Sensitivity — 45% of DFES Annual Uptake. Illustrative sensitivity anchored to the estimated installed Heat Pump stock at 31 March 2026 (DFES 31 March 2025 stock plus installations in FY 2025/26, the installed-position value; not a stock census), with future annual uptake at 45% of the DFES 2026 Holistic Transition additions. Not a DFES scenario. Ends FY 2032/33.';
+                    ? 'ED3 submitted sensitivity — EV two-year delay in uptake (the EV sensitivity submitted for ED3; not a DFES scenario). How it is calculated: no additional EVs in FY 2025/26 and FY 2026/27 (stock held at the DFES 2026 Holistic Transition value at 31 March 2025); from FY 2027/28 the original DFES annual additions resume, delayed by exactly two years (BEV and PHEV separately). Ends FY 2032/33. No C1 actuals or SMMT nowcast are used.'
+                    : 'ED3 submitted sensitivity — Heat Pump at 45% of DFES annual additions (the heat pump sensitivity submitted for ED3; not a DFES scenario). How it is calculated: starts from the estimated installed Heat Pump stock at 31 March 2026 (DFES 31 March 2025 stock plus installations in FY 2025/26, the installed-position value; not a stock census); each later year adds 45% of the DFES 2026 Holistic Transition annual additions. Ends FY 2032/33.';
                 const r = reviewPick(L, kind), types = reviewTypes(), h = isHp ? reviewHpSens() : null;
                 const i0 = L.years.indexOf(first), n = last - first + 1;
                 const orig = r && r.dfes ? (reviewSum(r.dfes, types) || []).slice(i0, i0 + n) : null;
@@ -629,13 +733,13 @@ REVIEW_JS = r"""
                     const base = isHp ? 'actual-based estimated installed stock at 31 March 2026' : 'DFES stock at 31 March 2025';
                     const cd = fy.map((_, i) => [reviewN(oAdd[i]), i === 0 ? `start: ${base}` : reviewN(sAdd[i]), reviewN(orig[i]), sens ? reviewN(sens[i]) : 'uptake only']);
                     const ht = `FY %{x}<br>Original DFES stock: %{customdata[2]} · annual addition %{customdata[0]}<br>Sensitivity stock: %{customdata[3]} · annual addition %{customdata[1]}<extra>%{fullData.name}</extra>`;
-                    const sname = isEv ? `Two-year delayed uptake sensitivity — ${cov}` : `Sensitivity: 45% of DFES annual additions from the estimated 31 March 2026 installed stock — ${cov}`;
+                    const sname = isEv ? `ED3 submitted sensitivity — two-year delay — ${cov}` : `ED3 submitted sensitivity — 45% of DFES annual additions from the estimated 31 March 2026 installed stock — ${cov}`;
                     const tr = [{ x: fy, y: orig, name: `Original DFES 2026 Holistic Transition — ${cov}`, type: 'scatter', mode: 'lines+markers', line: { color: '#FF9800', width: 2, dash: 'dash' }, customdata: cd, hovertemplate: ht }];
                     if (sens) tr.push({ x: fy, y: sens, name: sname, type: 'scatter', mode: 'lines+markers', line: { color: '#6a1b9a', width: 3 }, customdata: cd, hovertemplate: ht });
                     const lay = layout(isEv ? 'Vehicle stock' : 'Installed heat pumps (stock)');
                     if (isEv) {
                         lay.shapes = [{ type: 'rect', xref: 'x', yref: 'paper', x0: 0, x1: 2, y0: 0, y1: 1, fillcolor: 'rgba(158,158,158,0.18)', line: { width: 0 } }];
-                        lay.annotations = [{ x: 1, y: 1, xref: 'x', yref: 'paper', yanchor: 'bottom', showarrow: false, text: 'No additional EVs (FY 2025/26 – 2026/27)', font: { size: 11, color: '#555' } }];
+                        lay.annotations = [{ x: 1, y: 0.98, xref: 'x', yref: 'paper', yanchor: 'top', showarrow: false, text: 'No additional EVs (FY 2025/26 – 2026/27)', font: { size: 11, color: '#555' } }];
                         lay.margin.t = 30;
                     }
                     Plotly.newPlot('reviewSensChart', tr, lay, { responsive: true });
@@ -684,13 +788,431 @@ REVIEW_JS = r"""
         }
 """
 
+# ------------------------------------------------------------------ REVIEW v1.7 (stakeholder feedback, approved by the user 2026-12-08)
+ACCURACY_JS = r"""
+        // ---------------- REVIEW v1.7 (stakeholder feedback, approved 2026-12-08): A1 short legend names + series key; A2 legend on top,
+        // axis automargin, fixed chart height, no in-plot titles; A3 selector tooltips; A4 ED3 wording; A5 coverage wording; B common
+        // DFES 31 March 2025 baseline for HT / HTB ("Rebased", default; "As published" toggle for HT / HTB); C accuracy cards (EV, Heat
+        // Pump); D LAEP accuracy overview. REVIEW v1.8 (option B, approved 2026-12-10): the EV actual is always the PUBLISHED C1 stock
+        // (excl. buses / HGVs) after 31 March 2025 and starts at the DFES 31 March 2025 value at every level; the SMMT nowcast is published.
+        // Card and overview figures are computed in data_manager/review_accuracy.py and embedded as __REVIEW_X.acc.
+        const REVIEW_ACC = __REVIEW_X.acc, REVIEW_KEY = REVIEW_ACC.constants.key, REVIEW_T0 = REVIEW_ACC.constants.t0, REVIEW_SER = ['dfes', 'ht', 'htb'];
+        let reviewBasis = 'rebased';
+        const REVIEW_SHORT = [   // [long-name pattern, short legend name, series-key entry]; first match wins
+            [/^SMMT/, 'SMMT nowcast', 'smmt'],
+            [/^(ED3|Sensitivity|Two-year delayed)/i, 'ED3 sensitivity', 'sens'],
+            [/4–150 kW band/, 'DFES 2026 4–150 kW (ref.)', null],
+            [/≤4 kW band/, 'DFES 2026 ≤4 kW (ref.)', null],
+            [/^(Original )?DFES/, 'DFES 2026', 'dfes'],
+            [/Holistic Transition Basic|^HTB\b/, 'HTB', 'htb'],
+            [/Holistic Transition|^HT\b/, 'HT', 'ht'],
+            [/^Estimated (EV stock|cumulative net stock additions|quarterly net stock change)$/, 'Actual', 'actual'],
+            [/^(Installed position|Domestic heat pump installations)/, 'Actual', 'actual'],
+            [/^MCS/, 'Actual (MCS kWp DC)', 'actual'],
+            [/G98/, 'LCT G98 (kW AC)', null],
+            [/^Domestic charger notifications/, 'Actual (domestic)', 'actual'],
+            [/DEVICES first listed|devices first listed/i, 'Public devices', null],
+            [/CONNECTORS first listed/, 'Public connectors', null],
+            [/non-domestic/i, 'Non-domestic / unknown', null],
+            [/^V2G/, 'V2G', null]];
+        function reviewShort(name) {
+            const n = String(name || '');
+            for (const [re, s, k] of REVIEW_SHORT) if (re.test(n)) return [s, k];
+            return [n.length > 32 ? n.split(/ \(| — /)[0].slice(0, 32) : n, null];
+        }
+        const REVIEW_CHARTS = ['monthlyChart', 'stockChart', 'evCumulativeChart', 'reviewLtChart', 'reviewSensChart'];
+        const reviewEsc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        // B: as-published value of a rebased line for the hover, by period (x = 'YYYY-MM' or a date); null when no row carries it or a
+        // period has more than one row (ambiguous); blanks are a dash, never zero
+        function reviewRawCustom(xs, rows, field) {
+            const m = {};
+            for (const r of rows || []) { if (!r || !r._published || r.period == null) continue; if (r.period in m) return null; m[r.period] = r._published[field]; }
+            if (!Object.keys(m).length) return null;
+            return Array.from(xs || []).map(x => { const v = m[String(x).slice(0, 7)]; return v == null || v === '' || isNaN(+v) ? '—' : Math.round(+v).toLocaleString('en-GB'); });
+        }
+        function reviewLegendify(traces, layout, chartId) {   // short legend names, full description in the hover, legend above the plot
+            const rebased = reviewBasis === 'rebased' && ['EV Vehicles', 'Heat Pump'].includes(currentTech);
+            const rb = window.__reviewRebase, rawOk = rebased && chartId === 'stockChart' && currentGeographyLevel !== 'LSOA' && rb && rb.applied && !rb.noBaseline;
+            const out = (traces || []).map(t => {
+                const long = t._long || t.name || '';
+                const [short, key] = t._sens ? ['ED3 sensitivity', 'sens'] : reviewShort(long);
+                const c = Object.assign({}, t, { name: short, _long: long, _key: key });
+                if (!c.hovertemplate) {
+                    const ints = (c.y || []).every(v => v == null || Math.abs(v - Math.round(v)) < 1e-9);
+                    const reb = rebased && ['ht', 'htb'].includes(key) ? ' · rebased to the DFES 31 March 2025 value' : '';
+                    const desc = (key ? REVIEW_KEY[key] : long) + reb + (key && long !== short ? `<br><i>${reviewEsc(long)}</i>` : '');
+                    const raw = reb && rawOk ? reviewRawCustom(c.x, filteredData, key) : null;   // stock chart: the HT / HTB value as published next to the rebased one
+                    // v1.8: EV actual = published C1; the hover names the DFES start and (v1.8.1) the C1 - DFES difference in the first quarter
+                    const evn = !raw && key === 'actual' && currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA' && rb && ['stockChart', 'evCumulativeChart', 'monthlyChart'].includes(chartId)
+                        ? reviewEvActualHover(c.x, rb, chartId) : null;
+                    if (raw) c.customdata = raw; else if (evn) c.customdata = evn;
+                    c.hovertemplate = `<b>${reviewEsc(short)}</b> %{y:,.${ints ? 0 : 1}f}${raw ? ' (rebased) · as published %{customdata}' : evn ? ' · %{customdata}' : ''}<br><span style="font-size:10px">${desc}</span><extra></extra>`;
+                } else c.hovertemplate = c.hovertemplate.replace('<extra>Sensitivity</extra>', '<extra>ED3 sensitivity</extra>');
+                return c;
+            });
+            const L = Object.assign({}, layout || {});
+            const title = a => (a && a.title && typeof a.title === 'object') ? Object.assign({}, a.title) : { text: a && a.title != null ? String(a.title) : '' };
+            L.title = '';                                   // the chart's own heading above the plot is the title (no duplicate)
+            L.height = 480;
+            L.legend = { orientation: 'h', x: 0, xanchor: 'left', y: 1.02, yanchor: 'bottom', font: { size: 12 }, bgcolor: 'rgba(255,255,255,0)' };
+            L.margin = Object.assign({}, L.margin || {}, { t: 30, r: 20, b: 50 });
+            L.margin.l = Math.max(60, L.margin.l || 0);
+            L.xaxis = Object.assign({}, L.xaxis || {}, { automargin: true, title: Object.assign(title(L.xaxis), { standoff: 14 }) });
+            L.yaxis = Object.assign({}, L.yaxis || {}, { automargin: true, title: Object.assign(title(L.yaxis), { standoff: 10 }) });
+            return [out, L];
+        }
+        const reviewNewPlotBase = Plotly.newPlot;
+        Plotly.newPlot = function (id, traces, layout, config) {
+            const key = typeof id === 'string' ? id : (id && id.id);
+            if (REVIEW_CHARTS.includes(key)) {
+                const r = reviewLegendify(traces, layout, key); traces = r[0]; layout = r[1];
+                // v1.8: mark the June 2025 step of the EV actual (v1.8.1: it includes the C1 - DFES difference at 31 March 2025)
+                if (currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA' && ['stockChart', 'monthlyChart', 'evCumulativeChart'].includes(key)) {
+                    const rb = window.__reviewRebase, a = rb && !rb.noBaseline ? reviewEvStepAnnotation(traces.find(t => t._key === 'actual'), rb.c1d) : null;
+                    if (a) layout.annotations = (layout.annotations || []).concat([a]);
+                }
+            }
+            return reviewNewPlotBase.call(Plotly, id, traces, layout, config);
+        };
+        // ---- B: common baseline (v1.8, option B approved 2026-12-10). HT and HTB: rebased(t) = DFES(t0) + (series(t) - series(t0)),
+        // t0 = 31 March 2025, same geography and type. The EV actual and the SMMT nowcast stay PUBLISHED (C1 excl. buses / HGVs); the EV
+        // line starts at the DFES 31 March 2025 value (reviewEvOpening) and c1d = C1(t0) - DFES(t0) is reported, never added (v1.8.1, F2). DFES, the
+        // ED3 sensitivities and the heat pump installed position are unchanged. No DFES(t0), or DFES(t0) = 0 (v1.8.1, F1): no baseline, HT / HTB
+        // are not plotted (never zero-filled).
+        function reviewRebaseRows(rows, tech, apply) {
+            const num = v => (v == null || v === '' || isNaN(+v)) ? null : +v;
+            const r0 = rows.find(r => r.period === REVIEW_T0) || {};
+            const info = { tech, applied: !!apply, dfes0: num(r0.dfes_monthly_benchmark), ht0: num(r0.neso_ht), htb0: num(r0.neso_htb),
+                           a0: tech === 'EV Vehicles' && r0.comparison_point_type === 'Observation' ? num(r0.actual_install_count) : null };
+            info.noBaseline = info.dfes0 == null || info.dfes0 === 0;
+            info.c1d = !info.noBaseline && info.a0 != null ? info.a0 - info.dfes0 : null;
+            if (!apply) return info;
+            const reb = (v, s0) => (v == null || s0 == null || info.noBaseline) ? null : info.dfes0 + (v - s0);
+            rows.forEach(r => {
+                r._published = { ht: r.neso_ht, htb: r.neso_htb };
+                r.neso_ht = reb(num(r.neso_ht), info.ht0);
+                r.neso_htb = reb(num(r.neso_htb), info.htb0);
+            });
+            return info;
+        }
+        const reviewFilterBase = filterData;
+        filterData = function () {
+            reviewFilterBase();
+            window.__reviewRebase = null;
+            if (!['EV Vehicles', 'Heat Pump'].includes(currentTech) || currentGeographyLevel === 'LSOA' || !filteredData.length) return;
+            filteredData = filteredData.map(r => Object.assign({}, r));    // never mutate shared rows
+            window.__reviewRebase = reviewRebaseRows(filteredData, currentTech, reviewBasis === 'rebased');
+        };
+        // ---- v1.8 EV actual (option B): the 31 March 2025 point is the DFES value of the selected geography and fuel at every level
+        // (Network, LA, LAEP; the page's own Network rule applied to LA / LAEP); later points are the published C1 values. Without a DFES
+        // 31 March 2025 value, or with a DFES value of 0 there (v1.8.1, F1), that point is omitted (never zero) and the line starts at the
+        // first published C1 value after it.
+        let reviewEvPlaceholder = false;
+        function reviewEvOpening(rows) {
+            const row = rows.find(r => r.period === EV_BASELINE_PERIOD);
+            const v = row ? row.dfes_monthly_benchmark : null;
+            return { source: 'dfes', value: v == null || v === '' || +v === 0 ? null : v };
+        }
+        function reviewEvOpeningAt(rows, level, base) {
+            if (level === 'LSOA') return base(rows);
+            const o = reviewEvOpening(rows);
+            return o.value == null && reviewEvPlaceholder ? { source: 'nodfes', value: 0 } : o;
+        }
+        function reviewEvNoDfesSeries(s) {   // built with a placeholder 31 March 2025 point, which is dropped here (never plotted)
+            if (!s) return null;
+            s.observed = s.observed.slice(1);
+            if (!s.observed.length) return null;
+            s.baselineSource = 'nodfes';
+            return s;
+        }
+        function reviewEvBuild(rows, base) {
+            const s = base(rows);
+            if (s || !rows.length) return s;
+            reviewEvPlaceholder = true;
+            try { return reviewEvNoDfesSeries(base(rows)); } finally { reviewEvPlaceholder = false; }
+        }
+        const reviewEvOpeningBase = evOpeningBaseline;
+        evOpeningBaseline = function (rows) { return reviewEvOpeningAt(rows, currentGeographyLevel, reviewEvOpeningBase); };
+        const reviewEvSeriesBase = buildEvSelectedSeries;
+        buildEvSelectedSeries = function (rows) { return currentGeographyLevel === 'LSOA' ? reviewEvSeriesBase(rows) : reviewEvBuild(rows, reviewEvSeriesBase); };
+        const reviewEvEmptyBase = evEmptyMessage;
+        evEmptyMessage = function (rows) {
+            if (rows.length && currentGeographyLevel !== 'LSOA') return 'No published C1 EV stock for this selection (nothing is shown as zero)';
+            return reviewEvEmptyBase(rows);
+        };
+        // hover text per point of the EV actual (stock, cumulative, quarterly charts): the DFES start and (v1.8.1, F2) the C1 - DFES difference
+        function reviewEvFirstQ(c1d) {   // F2 wording: the sign says whether the first-quarter step is larger (+) or smaller (−) than C1 growth alone
+            return c1d == null ? 'C1 − DFES difference at 31 March 2025 not available (no C1 value at 31 March 2025)'
+                               : `first-quarter change includes the C1 − DFES difference at 31 March 2025 (${reviewSigned(c1d)})`;
+        }
+        function reviewEvActualHover(xs, rb, chart) {
+            const P = 'published C1 (excl. buses/HGVs)';
+            if (rb && rb.noBaseline) return Array.from(xs || []).map(() => P);
+            const c1d = rb && rb.c1d != null ? reviewSigned(rb.c1d) : null;
+            const inc = reviewEvFirstQ(rb ? rb.c1d : null);
+            const N = v => v == null ? '—' : Math.round(v).toLocaleString('en-GB');
+            return Array.from(xs || []).map(x => {
+                const p = String(x).slice(0, 7);
+                if (chart === 'monthlyChart') return p === '2025-06' ? inc : 'change between published C1 quarters';
+                if (p === '2025-03') return chart === 'stockChart' ? `DFES 31 Mar 2025 start (C1 published then: ${N(rb && rb.a0)}; C1 − DFES ${c1d || 'not available'})` : 'start: DFES 31 Mar 2025';
+                if (chart === 'evCumulativeChart') return `published C1 − DFES 31 Mar 2025; ${inc}`;
+                return p === '2025-06' ? `${P}; ${inc}` : P;
+            });
+        }
+        function reviewEvStepAnnotation(trace, c1d) {   // marks the June 2025 step of the EV actual
+            if (!trace || c1d == null) return null;
+            const xs = Array.from(trace.x || []), i = xs.findIndex(x => String(x).slice(0, 7) === '2025-06');
+            if (i < 0 || trace.y[i] == null) return null;
+            return { x: xs[i], y: trace.y[i], xref: 'x', yref: 'y', text: `first-quarter change includes the C1 − DFES<br>difference at 31 March 2025 (${reviewSigned(c1d)})`, showarrow: true, arrowhead: 2,
+                     ax: 60, ay: -40, align: 'left', font: { size: 11, color: '#6a1b9a' }, bgcolor: 'rgba(255,255,255,0.9)', bordercolor: '#9C27B0', borderwidth: 1 };
+        }
+        function reviewEvC1Text(rb) { return rb && rb.c1d != null ? reviewSigned(rb.c1d) : 'not available: no C1 value at 31 March 2025'; }
+        function reviewEvNote(rb) {   // the approved wording with this geography's C1 - DFES value (v1.8.1)
+            const C = REVIEW_ACC.constants;
+            if (!rb || rb.noBaseline) return C.ev_no_dfes_note;
+            const t = C.ev_note.replace('{c1_minus_dfes}', reviewEvC1Text(rb));
+            return rb.applied ? t : t.replace('forecasts HT and HTB are rebased to DFES at 31 March 2025.', C.ev_note_ht_published);
+        }
+        function reviewRebaseCaveats() {
+            const rb = window.__reviewRebase;
+            if (!rb || !['EV Vehicles', 'Heat Pump'].includes(currentTech) || currentGeographyLevel === 'LSOA') return;
+            const N = v => v == null ? '—' : Math.round(v).toLocaleString();
+            const C = REVIEW_ACC.constants, ev = currentTech === 'EV Vehicles';
+            const ids = ev ? ['evCumulativeCaveat', 'monthlyCaveat', 'stockCaveat'] : ['monthlyCaveat', 'stockCaveat'];
+            const edit = (id, f) => { const el = document.getElementById(id); if (el) el.textContent = f(el.textContent); };
+            let lead;
+            if (ev) {
+                const ht = !rb.applied ? 'HT and HTB are shown as published (not rebased); the accuracy cards and the LAEP overview use HT and HTB rebased to the DFES 31 March 2025 value.'
+                         : rb.noBaseline ? '' : `${C.rebase_note} Common start: DFES ${N(rb.dfes0)} at 31 March 2025 (HT / HTB as published then: ${N(rb.ht0)} / ${N(rb.htb0)}).`;
+                lead = `${reviewEvNote(rb)}${rb.noBaseline ? '' : ` C1 as published at 31 March 2025: ${N(rb.a0)}; DFES ${N(rb.dfes0)}; C1 − DFES ${reviewEvC1Text(rb)}. The SMMT nowcast is as published.`}${ht ? ' ' + ht : ''}`;
+            }
+            else if (!rb.applied) lead = 'As published: every series at its own published level (not rebased); the accuracy cards and the LAEP overview use the rebased values.';
+            else if (rb.noBaseline) lead = `No DFES baseline (31 March 2025${rb.dfes0 === 0 ? ': the DFES value is zero' : ''}) for this area: HT and HTB are not rebased and not plotted (never shown as zero).`;
+            else lead = `${C.rebase_note} Common start: DFES ${N(rb.dfes0)} at 31 March 2025. HT and HTB add their own growth since 31 March 2025 (as published then: ${N(rb.ht0)} / ${N(rb.htb0)}); DFES, the ED3 sensitivity and the installed position (DFES 31 March 2025 stock + installations) are unchanged.`;
+            ids.forEach(id => edit(id, t => {
+                if (ev) {
+                    // v1.8.1: the no-31-March-2025-point sentence first (the generic replacement below would otherwise break its match)
+                    t = t.replace('All points, including March 2025, are calculated quarter-end EV stock estimates. DFES and UKPN lines are independent monthly interpolated stock trajectories and are not rebased to actuals.',
+                                  'There is no 31 March 2025 point: the line starts at the first published C1 quarter-end estimate. No line is rebased to actuals.')
+                         .replace("the selected network area's DFES stock", "the selected area's DFES stock")
+                         .replace('DFES and UKPN lines are independent monthly interpolated stock trajectories and are not rebased to actuals.',
+                                  rb.applied ? 'DFES is as published; HT and HTB are rebased to the DFES 31 March 2025 value (no line is rebased to actuals).' : 'DFES, HT and HTB are as published (no line is rebased to actuals).')
+                         .replace('The estimated series uses calculated EV stock estimates for every quarter, including 31 March 2025, so it shows actual-to-actual estimated growth.',
+                                  'Without a DFES 31 March 2025 start the estimated series has no cumulative line.')
+                         .replace('starting from the calculated 31 March 2025 stock.', 'starting from the first published C1 quarter.');
+                    if (id !== 'stockCaveat' && !rb.noBaseline) t = C.ev_growth_note.replace('{c1_minus_dfes}', reviewEvC1Text(rb)) + ' ' + t;
+                } else if (rb.applied && !rb.noBaseline) {
+                    t = t.replace('are independent interpolated stock trajectories and are not rebased to actuals', 'are interpolated stock trajectories; HT and HTB are rebased to the DFES 31 March 2025 stock (no line is rebased to actuals)')
+                         .replace('and are not rebased to actuals.', '(the same changes as published: rebasing shifts a line, not its monthly changes).');
+                }
+                return lead + ' ' + t;
+            }));
+        }
+        // ---- A3: selector labels and tooltips (series definitions); EV / HP use the same short names as the legends
+        const reviewApplyTechBase = applyTechControls;
+        applyTechControls = function () {
+            reviewApplyTechBase();
+            const set = (id, text, title) => { const inp = document.getElementById(id); if (!inp) return; const lab = inp.closest('label'); if (!lab) return; lab.title = title;
+                const sp = lab.querySelector('span'); if (sp) sp.textContent = text; else if (lab.lastChild && lab.lastChild.nodeType === 3) lab.lastChild.textContent = ' ' + text; };
+            set('showActual', 'Actual', REVIEW_KEY.actual); set('showDfes', 'DFES 2026', REVIEW_KEY.dfes); set('showNesoHt', 'HT', REVIEW_KEY.ht);
+            set('showNesoHtb', 'HTB', REVIEW_KEY.htb); set('showSmmt', 'SMMT nowcast', REVIEW_KEY.smmt); set('showSens', 'ED3 sensitivity', REVIEW_KEY.sens);
+            const b = document.getElementById('reviewBasisLabel'); if (b) b.style.display = ['EV Vehicles', 'Heat Pump'].includes(currentTech) ? '' : 'none';
+        };
+        // ---- A1: visible series key
+        function reviewKeyPanel() {
+            const el = document.getElementById('reviewKey'); if (!el) return;
+            const K = REVIEW_KEY, ev = currentTech === 'EV Vehicles', hp = currentTech === 'Heat Pump';
+            const items = ev ? ['actual', 'dfes', 'ht', 'htb', 'smmt', 'sens'] : hp ? ['actual', 'dfes', 'ht', 'htb', 'sens'] : ['actual'];
+            const extra = currentTech === 'Solar PV' ? 'DFES 2026 ≤4 kW / 4–150 kW (ref.): DFES rooftop capacity bands (kW), a different population — reference only. No HT / HTB for Solar PV and no accuracy metrics. LCT G98 (kW AC): a separate series, never added to MCS kWp DC.'
+                        : currentTech === 'EV Chargers' ? 'Axis "Count": Actual (domestic) = domestic charger notifications; Public devices / Public connectors = ZapMap first listings (not installation dates); Non-domestic / unknown and V2G = charger notifications. No DFES charger forecast exists, so no accuracy metrics.' : '';
+            const basis = (ev || hp) && currentGeographyLevel !== 'LSOA'
+                ? `<div style="margin-top:4px"><em>${reviewBasis === 'rebased' ? REVIEW_ACC.constants.rebase_note : 'HT and HTB shown as published (not rebased).'}${ev && window.__reviewRebase ? ' ' + reviewEsc(reviewEvNote(window.__reviewRebase)) : ''}</em></div>` : '';
+            el.innerHTML = '<strong>Series key</strong> <span style="color:#666">(legend names are short; hover a line for its full description)</span><ul style="margin:4px 0 0 18px">'
+                + items.map(k => `<li data-key="${k}">${reviewEsc(K[k])}</li>`).join('') + (extra ? `<li>${reviewEsc(extra)}</li>` : '') + '</ul>' + basis;
+        }
+        // ---- C: accuracy cards (EV and Heat Pump at Network / LA / LAEP; Solar PV and EV chargers keep their cards)
+        const REVIEW_RAG_COL = { green: '#2e7d32', amber: '#ef6c00', red: '#c62828' };
+        const REVIEW_EFF_COL = { closer: '#2e7d32', further: '#c62828', equal: '#9e9e9e', unavailable: '#9e9e9e' };
+        function reviewPct(v) { return v == null ? '—' : `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(1)}%`; }
+        function reviewSigned(v) { return v == null ? '—' : `${Math.round(v) > 0 ? '+' : Math.round(v) < 0 ? '−' : ''}${Math.abs(Math.round(v)).toLocaleString()}`; }
+        function reviewDateLabel(p) { const y = +p.slice(0, 4), m = +p.slice(5, 7); return `${new Date(y, m, 0).getDate()} ${new Date(y, m - 1, 1).toLocaleString('en-GB', { month: 'short' })} ${y}`; }
+        function reviewRagBadge(r) { return r ? `<span class="review-rag" data-rag="${r}" style="display:inline-block;padding:0 6px;margin-left:6px;border-radius:3px;color:#fff;font-size:11px;vertical-align:middle;background:${REVIEW_RAG_COL[r]}">${r.toUpperCase()}</span>` : ''; }
+        function reviewDot(v) { return `<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${REVIEW_EFF_COL[v] || '#9e9e9e'};margin-right:4px;vertical-align:middle"></span>`; }
+        function reviewClosest(a) { const S = REVIEW_ACC.constants.short; return !a || !a.closest ? '—' : (a.closest_tied && a.closest_tied.length > 1 ? a.closest_tied.map(s => S[s]).join(' = ') : S[a.closest]); }
+        function reviewEffect(kind, v) {
+            const txt = kind === 'laep' ? { closer: 'HT closer than HTB', further: 'HT further than HTB', equal: 'HT and HTB equally close', unavailable: 'n/a (a series is missing)' }[v]
+                                        : { closer: 'DFES closer than HT', further: 'DFES further than HT', equal: 'DFES and HT equally close', unavailable: 'n/a (a series is missing)' }[v];
+            return `<span class="review-effect" data-effect="${kind}" data-value="${v}">${reviewDot(v)}${kind === 'laep' ? 'LAEP effect' : 'tRESP effect'}: ${txt}</span>`;
+        }
+        function reviewEffectCounts(c, n) {   // v1.8 (P3): "closer 5 · equal 2 · further 6 (of 13)"; "n/a" only when some are unavailable
+            return `closer ${c.closer} · equal ${c.equal} · further ${c.further}${c.unavailable ? ` · n/a ${c.unavailable}` : ''} (of ${n})`;
+        }
+        function reviewAccEntry() {
+            const [lvl, g] = reviewGeoKey(), tech = currentTech === 'EV Vehicles' ? 'ev' : 'hp', ty = tech === 'ev' ? currentEvSubtype : currentHpSubtype;
+            const e = lvl && g && REVIEW_ACC[tech][lvl] && REVIEW_ACC[tech][lvl][g] ? (REVIEW_ACC[tech][lvl][g][ty] || null) : null;
+            return { tech, lvl, g, ty, e };
+        }
+        function reviewAccuracyKpis(kpis) {
+            if (!['EV Vehicles', 'Heat Pump'].includes(currentTech) || currentGeographyLevel === 'LSOA') return false;
+            const { tech, e } = reviewAccEntry(), C = REVIEW_ACC.constants, T = C.t_main, S = C.short, N = v => v == null ? '—' : Math.round(v).toLocaleString();
+            kpis.length = 0;
+            const later = () => { if (tech !== 'hp') return;   // financial years after FY 2025/26 keep their "to date" card (v1.6)
+                const end = reviewCutoff('Heat Pump'), rows = reviewHpChartRows(filteredData.slice().sort((a, b) => a.period.localeCompare(b.period))), split = currentHpSubtype !== 'Total';
+                reviewLaterFys(end).forEach(y => kpis.push({ label: `${reviewFyName(y)} to Date`, value: split ? '—' : reviewFySum(rows, 'actual_install_count', y, end).toLocaleString(),
+                                                             unit: split ? 'select HP Type: Total' : `domestic heat pump installations, ${reviewFyLabel(y, end)}` })); };
+            if (!e || e.status === 'no_dfes_baseline') {   // v1.8.1 (F1): missing or zero DFES 31 March 2025 value
+                const why = e && e.baseline === 'zero' ? 'the DFES 31 March 2025 value for this area is zero' : 'no DFES 2026 series for this area';
+                kpis.push({ label: 'Forecast accuracy', value: '—', unit: `<span class="review-acc-status" data-status="${e ? e.status : 'missing'}" data-baseline="${e ? e.baseline || '' : ''}">no DFES baseline — ${why}: nothing is rebased or compared (never shown as zero)</span>`
+                                                                         + (tech === 'ev' ? `<span class="review-acc-sub">${reviewEsc(C.ev_no_dfes_note)}</span>` : '') });
+                if (tech === 'hp' && currentHpSubtype === 'Total') {   // no comparison, but the FY 2025/26 installations KPI (v1.6, D4 PROVISIONAL label) is kept
+                    const end = reviewCutoff('Heat Pump'), rows = reviewHpChartRows(filteredData.slice().sort((a, b) => a.period.localeCompare(b.period)));
+                    kpis.push({ label: 'Domestic Heat Pump Installations', value: reviewFySum(rows, 'actual_install_count', REVIEW_BASE_FY, end).toLocaleString(),
+                                unit: `${reviewFyLabel(REVIEW_BASE_FY, end)} (MCS + LCT Register) · PROVISIONAL` });
+                }
+                later(); return true;
+            }
+            if (e.status === 'not_split') {
+                kpis.push({ label: 'Forecast accuracy', value: '—', unit: '<span class="review-acc-status" data-status="not_split">installations are not split by heat pump type: select HP Type: Total for the accuracy comparison</span>' });
+                later(); return true;
+            }
+            const a = e.at[T], T2 = tech === 'ev' ? C.ev_dates.find(d => d > T && e.at[d]) : null, a2 = T2 ? e.at[T2] : null;
+            const dl = reviewDateLabel(T);
+            if (tech === 'ev') kpis.push({ label: `Actual · ${dl} (published C1)`, value: `<span class="review-acc" data-series="actual" data-value="${a.actual}">${N(a.actual)}</span>`,
+                unit: `vehicles: published C1 stock (excl. buses / HGVs), not rebased<span class="review-acc-sub">since the DFES 31 Mar 2025 start ${N(e.dfes0)}: ${reviewSigned(a.actual - e.dfes0)} — includes the C1 − DFES difference at 31 March 2025 (${reviewEvC1Text({ c1d: e.c1_minus_dfes0 })}; C1 published at 31 Mar 2025: ${N(e.actual0_raw)})</span>`
+                      + (a2 ? `<span class="review-acc-sub">${reviewDateLabel(T2)} (latest C1 quarter): ${N(a2.actual)} published</span>` : '') });
+            else kpis.push({ label: `Actual · ${dl}`, value: `<span class="review-acc" data-series="actual" data-value="${a.actual}">${N(a.actual)}</span>`,
+                unit: `installed position: DFES 31 Mar 2025 stock ${N(e.dfes0)} + FY 2025/26 domestic heat pump installations ${N(a.installs)} (MCS + LCT Register) · PROVISIONAL` });
+            REVIEW_SER.forEach(s => {
+                const m = a.series[s], m2 = a2 ? a2.series[s] : null;
+                if (!m) { kpis.push({ label: `${S[s]} vs actual · ${dl}`, value: '—', unit: `no % variance: forecast missing or zero (forecast ${N(a.forecasts[s])})` }); return; }
+                let unit = `forecast ${N(m.forecast)}${s === 'dfes' ? ' (as published)' : ' (rebased)'} · actual − forecast ${reviewSigned(m.variance)} · ${m.side}`;
+                if (s !== 'dfes') unit += `<span class="review-acc-sub">as published: ${N(a[s + '_raw'])}</span>`;
+                if (tech === 'hp') unit += `<span class="review-acc-sub">actual additions ÷ forecast additions: ${m.add_ratio == null ? '—' : m.add_ratio.toFixed(2)} (${N(a.actual_additions)} vs ${N(m.forecast_additions)})</span>`;
+                if (m2) unit += `<span class="review-acc-sub">${reviewDateLabel(T2)} (latest C1 quarter; forecast interpolated): ${reviewPct(m2.pct)}</span>`;
+                kpis.push({ label: `${S[s]} vs actual · ${dl}`, value: `<span class="review-acc" data-series="${s}" data-pct="${m.pct}" data-variance="${m.variance}" data-forecast="${m.forecast}">${reviewPct(m.pct)}</span>${reviewRagBadge(m.rag)}`, unit });
+            });
+            kpis.push({ label: `Closest forecast · ${dl}`, value: `<span class="review-acc" data-series="closest" data-value="${a.closest || ''}">${reviewClosest(a)}</span>`,
+                unit: `lowest |% variance|${a.closest_tied && a.closest_tied.length > 1 ? ` (tied within ${C.equal_tol_pp} pp)` : ''}<span class="review-acc-sub">${reviewEffect('laep', a.laep_effect)}</span><span class="review-acc-sub">${reviewEffect('tresp', a.tresp_effect)}</span>`
+                      + `<span class="review-acc-sub">% = (actual − forecast) ÷ forecast; RAG: green ≤${C.rag.green}%, amber ≤${C.rag.amber}%, red >${C.rag.amber}% (${C.rag.label})</span>`
+                      + (tech === 'ev' ? `<span class="review-acc-sub review-ev-note">${reviewEsc(reviewEvNote(Object.assign({ applied: true, noBaseline: false }, { c1d: e.c1_minus_dfes0 })))}</span>` : '') });
+            later();
+            return true;
+        }
+        // ---- D: LAEP accuracy overview (tab)
+        let reviewTab = 'dashboard', reviewOvTech = 'ev';
+        function reviewShowTab(tab) {
+            reviewTab = tab;
+            document.querySelectorAll('.review-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+            ['.controls-section', '#kpis', '#reviewNote', '#reviewKey', '.charts-section'].forEach(s => { const el = document.querySelector(s); if (el) el.style.display = tab === 'dashboard' ? '' : 'none'; });
+            document.getElementById('reviewOverview').style.display = tab === 'overview' ? 'block' : 'none';
+            if (tab === 'overview') reviewRenderOverview();
+            else window.dispatchEvent(new Event('resize'));
+        }
+        function reviewRenderOverview() {
+            const box = document.getElementById('reviewOverview'); if (!box) return;
+            const tech = reviewOvTech, O = REVIEW_ACC.overview[tech], C = REVIEW_ACC.constants, A = REVIEW_ACC[tech], S = C.short;
+            const N = v => v == null ? '—' : Math.round(v).toLocaleString();
+            const pctTd = m => m ? `<td data-pct="${m.pct}" style="color:${REVIEW_RAG_COL[m.rag]};font-weight:600">${reviewPct(m.pct)}</td>` : '<td>—</td>';
+            const serTds = ser => REVIEW_SER.map(s => { const m = ser ? ser[s] : null; return m ? `<td>${N(m.forecast)}</td><td>${reviewSigned(m.variance)}</td>${pctTd(m)}` : '<td>—</td><td>—</td><td>—</td>'; }).join('');
+            const effTd = v => `<td data-effect="${v}" style="text-align:left">${reviewDot(v)}${v}</td>`;
+            const serHead = REVIEW_SER.map(s => `<th>${S[s]}</th><th>actual − ${S[s]}</th><th>% (${S[s]})</th>`).join('');
+            const what = tech === 'ev' ? 'EV vehicles (BEV + PHEV)' : 'domestic heat pumps incl. hybrids';
+            const dates = tech === 'ev' ? C.ev_dates : C.hp_dates;
+            // v1.8.1 (F3): EV rows carry their own C1 − DFES difference at 31 March 2025 (and the caveat for that value in the row's tooltip)
+            const c1dTd = (v, cav) => tech === 'ev' ? `<td data-c1d="${v == null ? '' : v}"${cav ? ` title="${reviewEsc(cav)}"` : ''}>${v == null ? '—' : reviewSigned(v)}</td>` : '';
+            const c1dTh = tech === 'ev' ? '<th title="C1 − DFES at 31 March 2025 of the area: included in the EV variance (positive: forecasts look closer to actuals than a pure growth comparison; negative: further)">C1 − DFES at 31 Mar 2025</th>' : '';
+            let net = `<table data-table="network"><thead><tr><th>Area</th><th>Date</th><th>${tech === 'ev' ? 'Actual (published C1)' : 'Actual'}</th>${c1dTh}${serHead}<th>Closest</th><th>LAEP effect (HT vs HTB)</th><th>tRESP effect (DFES vs HT)</th></tr></thead><tbody>`;
+            ['UKPN Total', 'EPN', 'LPN', 'SPN'].forEach(g => dates.forEach(T => { const e = A.dno[g].Total, a = e && e.at ? e.at[T] : null; if (!a) return;
+                net += `<tr data-area="${g}" data-date="${T}"><td>${g}</td><td>${reviewDateLabel(T)}${a.interpolated_forecasts ? ' *' : ''}</td><td>${N(a.actual)}</td>${c1dTd(e.c1_minus_dfes0, null)}${serTds(a.series)}<td>${reviewClosest(a)}</td>${effTd(a.laep_effect)}${effTd(a.tresp_effect)}</tr>`; }));
+            net += '</tbody></table>';
+            const grp = { all: 'All LAEPs counted', informed: 'Informed DFES = Yes', control: 'Control group (Informed DFES = No)' };
+            // v1.8 (P3): closer / equal / further counts for both effects (rebased HT / HTB and area-split)
+            const cnt = (d, k) => k === 'laep' ? { closer: d.ht_closer, equal: d.equal, further: d.ht_further, unavailable: d.unavailable }
+                                               : { closer: d.dfes_closer, equal: d.dfes_equal, further: d.dfes_further, unavailable: d.dfes_unavailable || 0 };
+            const cntAttr = (d, k, b) => { const c = cnt(d, k); return ['closer', 'equal', 'further', 'unavailable'].map(x => `data-${k}-${b}-${x}="${c[x]}"`).join(' '); };
+            let sum = '<table data-table="summary"><thead><tr><th>Group</th><th>LAEPs</th><th>LAEP effect: HT vs HTB (HT / HTB rebased)</th><th>LAEP effect: HT vs HTB (area-split)</th><th>tRESP effect: DFES vs HT (HT rebased)</th><th>tRESP effect: DFES vs HT (area-split)</th></tr></thead><tbody>';
+            Object.keys(grp).forEach(k => { const d = O.summary[k];
+                sum += `<tr data-group="${k}" data-ht-closer-raw="${d.raw.ht_closer}" data-ht-closer-split="${d.split.ht_closer}" ${cntAttr(d.raw, 'laep', 'raw')} ${cntAttr(d.split, 'laep', 'split')} ${cntAttr(d.raw, 'tresp', 'raw')} ${cntAttr(d.split, 'tresp', 'split')}>`
+                     + `<td>${grp[k]}</td><td>${d.n}</td><td>${reviewEffectCounts(cnt(d.raw, 'laep'), d.n)}</td><td>${reviewEffectCounts(cnt(d.split, 'laep'), d.n)}</td><td>${reviewEffectCounts(cnt(d.raw, 'tresp'), d.n)}</td><td>${reviewEffectCounts(cnt(d.split, 'tresp'), d.n)}</td></tr>`; });
+            sum += '</tbody></table><p style="font-size:12px;color:#666;margin:2px 0 8px">closer = the first series (HT; DFES) has the lower |% variance| by more than ' + C.equal_tol_pp + ' pp; equal = within ' + C.equal_tol_pp + ' pp; further = higher.</p>';
+            let tae = `<table data-table="tae"><thead><tr><th>Total absolute error over the counted LAEPs</th>${REVIEW_SER.map(s => `<th>${S[s]}</th>`).join('')}</tr></thead><tbody>`;
+            [['raw', 'HT / HTB rebased'], ['split', 'Area-split test']].forEach(([b, lab]) => { tae += `<tr data-basis="${b}"><td>${lab}</td>${REVIEW_SER.map(s => `<td>${N(O.total_abs_error[b][s])}</td>`).join('')}</tr>`; });
+            tae += '</tbody></table>';
+            let rows = `<table data-table="laep"><thead><tr><th>LAEP</th><th>Informed DFES</th><th>LAs</th><th>${tech === 'ev' ? 'Actual (published C1)' : 'Actual'}</th>${c1dTh}${serHead}<th>Closest</th><th>LAEP effect</th><th>tRESP effect</th>`
+                     + `${REVIEW_SER.map(s => `<th>Area-split % (${S[s]})</th>`).join('')}<th>Closest (area-split)</th><th>LAEP effect (area-split)</th><th>tRESP effect (area-split)</th></tr></thead><tbody>`;
+            O.rows.forEach(r => { const sp = r.split || {};
+                rows += `<tr data-laep="${reviewEsc(r.laep)}" data-excluded="${r.excluded}" data-control="${r.control}"${r.ev_caveat ? ` data-ev-caveat="${reviewEsc(r.ev_caveat)}"` : ''}${r.excluded ? ` class="review-excluded" title="${reviewEsc(r.reason)}"` : ''}>`
+                      + `<td>${reviewEsc(r.laep)}${r.excluded ? ' (excluded †)' : ''}</td><td>${r.informed}${r.control ? ' (control)' : ''}</td><td>${r.las}</td><td>${N(r.actual)}</td>${c1dTd(r.c1_minus_dfes0, r.ev_caveat)}${serTds(r.series)}`
+                      + `<td>${reviewClosest(r)}</td>${effTd(r.laep_effect)}${effTd(r.tresp_effect)}`
+                      + REVIEW_SER.map(s => pctTd(sp.series ? sp.series[s] : null)).join('') + `<td>${reviewClosest(sp)}</td>${effTd(sp.laep_effect || 'unavailable')}${effTd(sp.tresp_effect || 'unavailable')}</tr>`; });
+            rows += '</tbody></table>';
+            const k = O.scaling, ukA = A.dno['UKPN Total'].Total.at[C.t_main];
+            const allAboveUk = ukA && REVIEW_SER.every(s => ukA.series[s] && ukA.series[s].forecast > ukA.actual);
+            const cav = [
+                `One year of overlap: actuals and forecasts overlap only at 31 March 2025 (the common DFES start) and 31 March 2026${tech === 'ev' ? `; EV also has quarterly C1 to ${reviewDateLabel(C.ev_dates[C.ev_dates.length - 1])}, compared with interpolated monthly forecasts (* in the table)` : ''}.`,
+                `Forecasts above actuals: at UKPN level ${allAboveUk ? 'every forecast is above' : 'not every forecast is above'} the actual; in ${O.all_forecasts_above} of ${O.summary.all.n} counted LAEPs every forecast is above the actual. When forecasts overshoot, "closest" favours the lowest forecast.`,
+                'DFES 2026 was published in March 2026, so at 31 March 2026 it is close to a nowcast; HT and HTB date from November 2025.',
+                'Heat pump actuals are provisional (Policy B: MCS plus LCT Register records not confirmed as MCS duplicates); the heat pump actual = DFES 31 March 2025 stock + FY 2025/26 installations, so the comparison is effectively FY installations against forecast additions.',
+                'EV actuals (DfT VEH0135 via C1) exclude buses and HGVs; the DFES EV stock includes motorcycles, taxis and PHVs.',
+                ...(tech === 'ev' ? [C.ev_variance_caveat + ' Each LAEP\'s own C1 − DFES value is in its row (column "C1 − DFES at 31 Mar 2025"; hover it for that LAEP\'s caveat).',
+                                     C.ev_note.replace('({c1_minus_dfes} at this geography;', `(${reviewEvC1Text({ c1d: C.ukpn_ev_c1_minus_dfes0 })} at UKPN Total; each area's own value is shown in its row and its EV dashboard view;`)] : []),
+                'Solar PV and EV chargers are not assessable: Solar PV has DFES capacity bands only (no HT / HTB; different units) and there is no charger forecast.',
+                `Area-split test: each forecast's additions since 31 March 2025 are scaled so that, summed over the UKPN local authorities with data (${k.dfes.las}), they equal the actual additions (k: ${REVIEW_SER.map(s => `${S[s]} ${k[s].k == null ? '—' : k[s].k.toFixed(3)}`).join(', ')}); the scaled forecast is compared with the actual. This removes the overall level bias and tests only the geographic split.`,
+                `RAG on |% variance|: green ≤${C.rag.green}%, amber ≤${C.rag.amber}%, red >${C.rag.amber}% (${C.rag.label}). "Equal" = |%| within ${C.equal_tol_pp} percentage points.`,
+                `Coverage: ${REVIEW_ACC.coverage.text}`,
+                ...Object.entries(O.excluded).map(([n, why]) => `† ${n}: ${why}.`),
+                'Control group: LAEPs whose LAEP data did not inform DFES (lookup flag "Informed DFES" = No).'];
+            box.innerHTML = `<div class="review-ov" data-tech="${tech}"><div style="display:flex;gap:8px;margin-bottom:8px">`
+                + ['ev', 'hp'].map(t => `<button type="button" class="review-tab review-ov-tech${t === tech ? ' active' : ''}" data-tech="${t}">${t === 'ev' ? 'EV vehicles' : 'Heat pumps'}</button>`).join('') + '</div>'
+                + `<h3 style="margin:6px 0">LAEP accuracy overview — ${what}, ${reviewDateLabel(C.t_main)} (HT and HTB rebased to the DFES 31 March 2025 value of each area${tech === 'ev' ? '; EV actual = published C1' : ''})</h3>`
+                + `<div class="review-box"><strong>Caveats</strong><ul style="margin:4px 0 0 18px">${cav.map(c => `<li>${reviewEsc(c)}</li>`).join('')}</ul></div>`
+                + `<h4>Network</h4><div style="overflow-x:auto">${net}</div><h4>Summary: LAEP effect (HT vs HTB) and tRESP effect (DFES vs HT)</h4><div style="overflow-x:auto">${sum}${tae}</div>`
+                + `<h4>Every LAEP</h4><div style="overflow-x:auto">${rows}</div>`
+                + `<p style="font-size:12px;color:#666">% = (actual − forecast) ÷ forecast; negative = forecast above actual. Effects: closer / further / equal by |% variance| (${C.rag.label} RAG colours on the %).</p></div>`;
+            box.querySelectorAll('.review-ov-tech').forEach(b => b.addEventListener('click', () => { reviewOvTech = b.dataset.tech; reviewRenderOverview(); }));
+            window.__reviewOverviewShown = tech;
+        }
+        // ---- A2: rendered layout check (legend vs plot area, axis tick labels and titles), used by the self-test and the browser runner
+        function reviewLayoutCheck() {
+            const box = el => { if (!el) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? { l: r.left, t: r.top, r: r.right, b: r.bottom } : null; };
+            const union = els => els.map(box).filter(Boolean).reduce((u, r) => u ? { l: Math.min(u.l, r.l), t: Math.min(u.t, r.t), r: Math.max(u.r, r.r), b: Math.max(u.b, r.b) } : r, null);
+            const hit = (a, b) => !!(a && b && a.l < b.r - 0.5 && b.l < a.r - 0.5 && a.t < b.b - 0.5 && b.t < a.b - 0.5);
+            const inside = (a, b) => !a || !b || (a.l >= b.l - 1 && a.r <= b.r + 1 && a.t >= b.t - 1 && a.b <= b.b + 1);
+            return REVIEW_CHARTS.map(id => {
+                const gd = document.getElementById(id);
+                if (!gd || !gd.data || !gd.data.length || !gd.offsetParent) return null;
+                const leg = box(gd.querySelector('.legend .bg')) || union(Array.from(gd.querySelectorAll('.legend .traces')));
+                const plot = box(gd.querySelector('.draglayer .nsewdrag')), xt = union(Array.from(gd.querySelectorAll('.xtick text'))), yt = union(Array.from(gd.querySelectorAll('.ytick text')));
+                const xti = box(gd.querySelector('.g-xtitle text') || gd.querySelector('.xtitle')), yti = box(gd.querySelector('.g-ytitle text') || gd.querySelector('.ytitle'));
+                const svg = box(gd.querySelector('.main-svg'));
+                const bad = [];
+                if (hit(leg, plot)) bad.push('legend/plot area'); if (hit(leg, xt)) bad.push('legend/x tick labels'); if (hit(leg, xti)) bad.push('legend/x title');
+                if (hit(leg, yti)) bad.push('legend/y title'); if (hit(leg, yt)) bad.push('legend/y tick labels'); if (hit(xti, xt)) bad.push('x title/x tick labels');
+                if (hit(yti, yt)) bad.push('y title/y tick labels'); if (!inside(leg, svg)) bad.push('legend outside the chart'); if (!inside(xt, svg)) bad.push('x tick labels outside the chart');
+                return { id, ok: !!leg && !!plot && bad.length === 0, overlaps: bad, legend: leg, plot, legendNames: gd.data.map(t => t.name), height: svg ? Math.round(svg.b - svg.t) : null,
+                         inPlotTitle: Array.from(gd.querySelectorAll('.gtitle')).some(e => e.textContent.trim() !== '') };
+            }).filter(Boolean);
+        }
+        document.getElementById('reviewBasis').addEventListener('change', e => { reviewBasis = e.target.value; updateDashboard(); });
+        document.querySelectorAll('#reviewTabs .review-tab').forEach(b => b.addEventListener('click', () => reviewShowTab(b.dataset.tab)));
+        const reviewUpdateChartsV16 = updateCharts;
+        updateCharts = function () {
+            reviewUpdateChartsV16();
+            try { reviewRebaseCaveats(); reviewKeyPanel(); } catch (e) { window.__reviewErrors.push('review v1.8: ' + e.message); }
+        };
+"""
+REVIEW_JS += ACCURACY_JS
+
 SELFTEST_JS = r"""
         // ---------------- REVIEW BUILD self-test (runs only with #selftest; drives the real page and records results)
         async function reviewSelfTest() {
             const res = { started: new Date().toISOString(), cases: [], checks: [] };
             const sleep = ms => new Promise(r => setTimeout(r, ms));
             const until = async (f, ms) => { const t = Date.now(); while (Date.now() - t < ms) { try { if (f()) return true; } catch (e) {} await sleep(100); } return false; };
-            const chart = id => { const el = document.getElementById(id); return (el && el.data) ? el.data.map(t => ({ name: t.name, n: (t.y || []).filter(v => v != null).length, sum: (t.y || []).reduce((a, v) => a + (+v || 0), 0) })) : []; };
+            const chart = id => { const el = document.getElementById(id); return (el && el.data) ? el.data.map(t => ({ name: t._long || t.name, short: t.name, n: (t.y || []).filter(v => v != null).length, sum: (t.y || []).reduce((a, v) => a + (+v || 0), 0) })) : []; };
+            const cards = () => ({ acc: Object.fromEntries(Array.from(document.querySelectorAll('#kpis .review-acc')).map(s => [s.dataset.series, Object.assign({}, s.dataset, { text: s.textContent })])),
+                                   effects: Object.fromEntries(Array.from(document.querySelectorAll('#kpis .review-effect')).map(s => [s.dataset.effect, s.dataset.value])),
+                                   status: (document.querySelector('#kpis .review-acc-status') || { dataset: {} }).dataset.status || null });
             const snap = (label) => ({ label, tech: currentTech, level: currentGeographyLevel, area: currentArea, la: currentLa, laep: currentLaep,
                 kpis: Array.from(document.querySelectorAll('#kpis .kpi-card')).map(c => c.innerText.replace(/\s+/g, ' ').trim()),
                 monthlyTitle: (document.getElementById('monthlyChartTitle') || {}).textContent, stockTitle: (document.getElementById('stockChartTitle') || {}).textContent,
@@ -701,11 +1223,17 @@ SELFTEST_JS = r"""
                 dfesMarch: currentTech === 'Heat Pump' && currentGeographyLevel !== 'LSOA' ? Object.fromEntries(filteredData.filter(d => /-03$/.test(d.period) && d.period <= '2031-03').map(d => [d.period, d.dfes_monthly_benchmark])) : undefined,
                 opening: currentTech === 'Heat Pump' && currentGeographyLevel !== 'LSOA' ? ((hpDisplayRows(filteredData).find(d => d.dfes_opening_stock) || {}).dfes_opening_stock || null) : undefined,
                 note: ((document.getElementById('reviewNote') || {}).textContent || ''), lsoa: currentLsoa,
-                monthlyRaw: (currentTech === 'EV Chargers' || currentTech === 'Heat Pump') ? ((document.getElementById('monthlyChart') || {}).data || []).map(t => ({ name: t.name, y: t.y })) : undefined,
+                monthlyRaw: (currentTech === 'EV Chargers' || currentTech === 'Heat Pump') ? ((document.getElementById('monthlyChart') || {}).data || []).map(t => ({ name: t._long || t.name, y: t.y })) : undefined,
                 monthlyX: currentTech === 'Heat Pump' ? reviewHpChartRows(filteredData).map(d => d.period).sort() : undefined,
-                sensOn: reviewShowSens,
+                sensOn: reviewShowSens, basis: reviewBasis, cards: cards(), layout: reviewLayoutCheck(),
+                evCumCaveat: ((document.getElementById('evCumulativeCaveat') || {}).textContent || ''),
+                ann: currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA' ? Object.fromEntries(['stockChart', 'monthlyChart', 'evCumulativeChart'].map(id => [id,
+                    ((((document.getElementById(id) || {}).layout) || {}).annotations || []).map(a => a.text)])) : undefined,
+                rebase: window.__reviewRebase ? Object.assign({}, window.__reviewRebase) : null,
+                key: ((document.getElementById('reviewKey') || {}).textContent || ''),
                 raw: currentGeographyLevel !== 'LSOA' ? Object.fromEntries(['monthlyChart', 'stockChart', 'evCumulativeChart'].map(id => [id,
-                    ((document.getElementById(id) || {}).data || []).map(t => ({ name: t.name, sens: !!t._sens, type: t.type, x: Array.from(t.x || []).map(String), y: Array.from(t.y || []) }))])) : undefined });
+                    ((document.getElementById(id) || {}).data || []).map(t => ({ name: t._long || t.name, short: t.name, sens: !!t._sens, type: t.type, x: Array.from(t.x || []).map(String), y: Array.from(t.y || []),
+                                                                                 cd: Array.isArray(t.customdata) && typeof t.customdata[0] === 'string' ? Array.from(t.customdata) : undefined }))])) : undefined });
             const setSens = async v => { const el = document.getElementById('showSens'); if (el.checked !== v) { el.checked = v; el.dispatchEvent(new Event('change')); } await sleep(700); };
             const setTech = async t => { const s = document.getElementById('technology'); s.value = t; s.dispatchEvent(new Event('change')); await sleep(700); };
             const pickLsoa = async code => { const i = document.getElementById('lsoaSearch'); i.value = code; i.dispatchEvent(new Event('input')); await sleep(300);
@@ -754,12 +1282,37 @@ SELFTEST_JS = r"""
                 for (const ls of LSOAS) { if (await pickLsoa(ls)) res.cases.push(snap(`${t} | LSOA | ${ls}`)); else res.cases.push({ label: `${t} | LSOA | ${ls}`, missing: true }); }
                 await setLevel('Network');
             }
+            // v1.7 / v1.8: "HT / HTB as published" toggle (EV and Heat Pump, UKPN Total) — HT / HTB at published levels; the EV actual is published either way; cards unchanged
+            for (const t of ['EV Vehicles', 'Heat Pump']) {
+                await setTech(t); await setLevel('Network'); await pick('licenceArea', 'UKPN Total');
+                const bs = document.getElementById('reviewBasis'); bs.value = 'published'; bs.dispatchEvent(new Event('change')); await sleep(800);
+                res.cases.push(snap(`${t} | Network | UKPN Total | as published`));
+                bs.value = 'rebased'; bs.dispatchEvent(new Event('change')); await sleep(800);
+            }
+            // v1.7: LAEP accuracy overview tab, EV and Heat Pump
+            res.overview = {};
+            document.querySelector('.review-tab[data-tab="overview"]').click(); await sleep(500);
+            for (const t of ['ev', 'hp']) {
+                const b = document.querySelector(`.review-ov-tech[data-tech="${t}"]`); if (b) { b.click(); await sleep(400); }
+                const ov = document.querySelector('#reviewOverview .review-ov');
+                const tab = name => Array.from(document.querySelectorAll(`#reviewOverview table[data-table="${name}"] tbody tr`));
+                res.overview[t] = { shown: !!ov && ov.dataset.tech === t, visible: !!ov && ov.offsetParent !== null, chartsHidden: document.querySelector('.charts-section').style.display === 'none',
+                    laep: tab('laep').map(r => ({ laep: r.dataset.laep, excluded: r.dataset.excluded === 'true', control: r.dataset.control === 'true', greyed: r.classList.contains('review-excluded'),
+                                                  c1d: (r.querySelector('td[data-c1d]') || { dataset: {} }).dataset.c1d, evCaveat: r.dataset.evCaveat || null,
+                                                  pct: Array.from(r.querySelectorAll('td[data-pct]')).map(td => +td.dataset.pct), effects: Array.from(r.querySelectorAll('td[data-effect]')).map(td => td.dataset.effect), text: r.innerText.replace(/\s+/g, ' ').trim() })),
+                    network: tab('network').map(r => ({ area: r.dataset.area, date: r.dataset.date, pct: Array.from(r.querySelectorAll('td[data-pct]')).map(td => +td.dataset.pct), effects: Array.from(r.querySelectorAll('td[data-effect]')).map(td => td.dataset.effect), text: r.innerText.replace(/\s+/g, ' ').trim() })),
+                    summary: tab('summary').map(r => ({ group: r.dataset.group, htCloserRaw: +r.dataset.htCloserRaw, htCloserSplit: +r.dataset.htCloserSplit, counts: Object.assign({}, r.dataset), text: r.innerText.replace(/\s+/g, ' ').trim() })),
+                    tae: tab('tae').map(r => r.innerText.replace(/\s+/g, ' ').trim()),
+                    caveats: ((document.querySelector('#reviewOverview .review-box') || {}).innerText || '') };
+            }
+            document.querySelector('.review-tab[data-tab="dashboard"]').click(); await sleep(800);
+            res.afterOverview = { chartsVisible: document.querySelector('.charts-section').style.display === '' };
             // disposable test: add one synthetic actual month for EPN, confirm the Heat Pump charts extend to it, then remove it
             {
                 await setTech('Heat Pump'); await setLevel('Network'); await pick('hpSubtype', 'Total'); await pick('licenceArea', 'UKPN Total');
                 const c0 = reviewCutoff('Heat Pump'), nxt = (() => { let [y, m] = c0.split('-').map(Number); m += 1; if (m > 12) { m = 1; y += 1; } return `${y}-${String(m).padStart(2, '0')}`; })();
                 const tmpl = hpActualDno.find(r => r.DNO === 'EPN' && r.period === c0);
-                const fake = Object.assign({}, tmpl, { period: nxt, actual_install_count: 1, actual_cumulative_count: (+tmpl.actual_cumulative_count || 0) + 1, __reviewSynthetic: true });
+                const fake = Object.assign({}, tmpl, { period: nxt, actual_install_count: 1, actual_cumulative_count: nxt.slice(5) === '04' ? 1 : (+tmpl.actual_cumulative_count || 0) + 1, __reviewSynthetic: true });
                 hpActualDno.push(fake); updateDashboard(); await sleep(800);
                 const during = snap('Heat Pump | Network | UKPN Total | synthetic month');
                 hpActualDno.splice(hpActualDno.indexOf(fake), 1); updateDashboard(); await sleep(800);
@@ -791,7 +1344,7 @@ SELFTEST_JS = r"""
                               passed: by('Heat Pump').every(c => !oldWords.test([kp(c), names(c), c.monthlyTitle, c.stockTitle, c.caveat, c.stockCaveat, c.note].join(' | '))) });
             const near = (a, b) => a != null && b != null && Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(b));
             const bbOf = st => st === 'Domestic' ? ['Lct_BB005'] : st === 'Hybrid' ? ['Lct_BB006'] : ['Lct_BB005', 'Lct_BB006'];
-            const ukpnCases = by('Heat Pump').filter(c => c.level === 'Network' && c.area === 'UKPN Total' && c.sensOn !== false);
+            const ukpnCases = by('Heat Pump').filter(c => c.level === 'Network' && c.area === 'UKPN Total' && c.sensOn !== false && c.basis !== 'published');
             res.checks.push({ check: 'Heat Pump UKPN Total: DFES 31 March values = DFES 2026 network-level totals (every HP Type); opening = network-level 31 March 2025 stock',
                               passed: ukpnCases.length === 3 && ukpnCases.every(c => Object.keys(c.dfesMarch || {}).length >= 6 && Object.entries(c.dfesMarch).every(([p, v]) => near(v, bbOf(c.subtype).reduce((a, b) => a + __REVIEW_X.hpUkpn[b][p], 0))))
                                       && ukpnCases.filter(c => c.subtype === 'Total').every(c => near(c.opening, __REVIEW_X.hpUkpn.opening)) });
@@ -802,30 +1355,60 @@ SELFTEST_JS = r"""
             const noSeries = by('Heat Pump').filter(c => c.level === 'LA' && ['E06000061', 'E07000225'].includes(c.la));
             res.checks.push({ check: 'Heat Pump areas with no DFES 2026 series (North Northamptonshire, Chichester): no zero DFES line, neutral KPI, actuals shown',
                               passed: noSeries.length === 2 && noSeries.every(c => !(c.monthly || []).concat(c.stock || []).some(t => /^DFES/.test(t.name || '')) && /no DFES 2026 series for this area/.test(kp(c)) && (c.monthly || []).some(t => /Domestic heat pump installations/.test(t.name) && t.n > 0)) });
-            const hpFy = hpActualDno.reduce((a, r) => a + (+r.actual_install_count || 0), 0);
-            res.checks.push({ check: `Heat Pump UKPN Total: Domestic Heat Pump Installations KPI = sum of embedded actuals (${hpFy.toLocaleString()})`,
-                              passed: ukpnCases.filter(c => c.subtype === 'Total').every(c => kp(c).toLowerCase().includes(`domestic heat pump installations ${hpFy.toLocaleString()}`)) });
+            const hpFy = hpActualDno.filter(r => r.period >= '2025-04' && r.period <= '2026-03').reduce((a, r) => a + (+r.actual_install_count || 0), 0);
+            res.checks.push({ check: `Heat Pump UKPN Total: actual card = DFES 31 March 2025 stock + FY 2025/26 domestic heat pump installations (sum of embedded actuals, ${hpFy.toLocaleString()})`,
+                              passed: ukpnCases.filter(c => c.subtype === 'Total').every(c => kp(c).toLowerCase().includes(`fy 2025/26 domestic heat pump installations ${hpFy.toLocaleString()}`)) });
+            res.checks.push({ check: 'Heat Pump: FY 2025/26 installations labelled PROVISIONAL (KPI and About these figures note; D4, approved 2026-12-08)',
+                              passed: hpTot.length > 0 && hpTot.every(c => /FY 2025\/26.*PROVISIONAL/.test(kp(c)) && /PROVISIONAL: FY 2025\/26 heat pump additions may change as later MCS months confirm LCT Register records as MCS duplicates/.test(c.note || '')) });
+            {   // v1.6: financial years after FY 2025/26 get a "to date" KPI (sum of the embedded months), only when the data reach them
+                const CUTK = __REVIEW_META.cutoffs, later = [];
+                const sumRows = (rows, y, end) => rows.filter(r => r.period >= `${y}-04` && r.period <= `${y + 1}-03` && r.period <= end).reduce((a, r) => a + (+r.actual_install_count || 0), 0);
+                const fyN = y => `FY ${y}/${String(y + 1).slice(2)} to Date`;
+                for (const [tech, end, rows] of [['Heat Pump', CUTK.hp_actual, hpActualDno], ['Solar PV', CUTK.solar_actual, stageData.filter(r => r.tech_type === 'Solar PV')],
+                                                 ['EV Chargers', CUTK.chargers_actual, stageData.filter(r => r.tech_type === 'EV Charger')]]) {
+                    const c = res.cases.find(x => ok(x) && x.tech === tech && x.level === 'Network' && x.area === 'UKPN Total' && (tech !== 'Heat Pump' || (x.subtype === 'Total' && x.sensOn !== false)));
+                    for (let y = 2026; end && y <= reviewFyStart(end); y++) later.push({ tech, y, want: `${fyN(y)} ${sumRows(rows, y, end).toLocaleString()}`, got: c ? kp(c) : '' });
+                    if (end && end <= '2026-03') later.push({ tech, y: null, want: null, got: c ? kp(c) : '', none: true });
+                }
+                res.laterFyKpis = later.map(l => ({ tech: l.tech, want: l.want }));
+                res.checks.push({ check: `Financial years after FY 2025/26: "to date" KPI = sum of the embedded months at UKPN Total (Heat Pump to ${CUTK.hp_actual}, Solar PV to ${CUTK.solar_actual}, chargers to ${CUTK.chargers_actual}); none when the data end by March 2026`,
+                                  passed: later.length > 0 && later.every(l => l.none ? !/FY 20\d\d\/\d\d to Date/i.test(l.got) : l.got.toLowerCase().includes(l.want.toLowerCase())), expected: later.map(l => l.want).filter(Boolean).join('; ') });
+            }
             res.checks.push({ check: 'Solar PV: no Ahead/Behind or % of DFES; MCS in kWp DC and LCT G98 in kW AC', passed: by('Solar PV').every(c => !/Ahead|Behind|% of DFES/.test(kp(c))) && by('Solar PV').filter(c => c.level !== 'LSOA').every(c => /kWp DC/.test(names(c)) && /kW AC/.test(names(c))) });
             res.checks.push({ check: 'EV Chargers: domestic series is notifications; ZapMap flows labelled first listed; no ZapMap "installed"', passed: by('EV Chargers').filter(c => c.level !== 'LSOA').every(c => /notifications/.test(names(c)) && /first listed/.test(names(c)) && !/ZapMap[^|]*installed/i.test(names(c))) });
             res.checks.push({ check: 'EV Vehicles: stock and nowcast labels present at network level', passed: by('EV Vehicles').filter(c => c.level === 'Network').every(c => /Stock|stock/.test(kp(c) + names(c))) });
             {   // review builds exclude buses and HGVs: what the page plots = the embedded (adjusted) values, at every network area and EV Type
                 const EVX = __REVIEW_META.ev_exclusion, CUTX = __REVIEW_META.cutoffs, rt = (c, f) => (((c.raw || {}).stockChart) || []).find(f);
-                const evAll = by('EV Vehicles').filter(c => c.level === 'Network' && !/nowcast off|sensitivity off/.test(c.label));
+                const evAll = by('EV Vehicles').filter(c => c.level === 'Network' && !/nowcast off|sensitivity off|as published/.test(c.label));
                 const dfesAt = c => evForecastDno.filter(r => r.forecast_source === 'DFES' && r.period === '2025-03' && (c.area === 'UKPN Total' ? ['EPN', 'LPN', 'SPN'] : [c.area]).includes(r.DNO)
                                                            && (c.subtype === 'Total' ? ['BEV', 'PHEV'] : [c.subtype]).includes(r.EV_Type)).reduce((a, r) => a + (parseFloat(r.value) || 0), 0);
-                res.checks.push({ check: 'EV Vehicles (Network, every area and EV Type): 31 March 2025 starting point = the DFES opening stock as published (exactly); estimated stock, SMMT nowcast points and Latest Actual Stock KPI = embedded values excluding buses and HGVs',
+                // v1.8 (option B, approved 2026-12-10): 31 March 2025 = DFES of the area; later points = the embedded (published) values, no offset
+                // (v1.8.1, F4: the metadata keeps the C1 value at 31 March 2025 as c1_2025_03, not under "actual")
+                res.checks.push({ check: 'EV Vehicles (Network, every area and EV Type): 31 March 2025 point = the DFES opening stock as published (exactly); estimated stock and SMMT nowcast points after it = the embedded published values (buses and HGVs excluded), no offset; the card shows the latest C1 actual as published',
                                   passed: !!EVX && evAll.length >= 12 && evAll.every(c => { const e = EVX.expected[c.area][c.subtype], st = rt(c, t => t.name === 'Estimated EV stock'); if (!st) return false;
+                                      const d0 = EVX.anchor_dfes[c.area][c.subtype];
                                       const pts = Object.keys(e.actual).filter(p => p > '2025-03');
+                                      if (!('c1_2025_03' in e) || '2025-03' in e.actual) return false;
                                       const okA = pts.length > 0 && pts.every(p => { const i = st.x.findIndex(x => x.slice(0, 7) === p); return i >= 0 && st.y[i] === e.actual[p]; });
                                       const i0 = st.x.findIndex(x => x.slice(0, 7) === '2025-03');
-                                      const okO = i0 >= 0 && st.y[i0] === dfesAt(c) && st.y[i0] === EVX.anchor_dfes[c.area][c.subtype];
+                                      const okO = i0 >= 0 && st.y[i0] === dfesAt(c) && st.y[i0] === d0;
                                       const nc = rt(c, t => t.name === 'SMMT provisional nowcast'), np = Object.keys(e.nowcast);
                                       const okN = np.length === 0 ? !nc : !!nc && np.every(p => { const i = nc.x.findIndex(x => x.slice(0, 7) === p); return i >= 0 && nc.y[i] === e.nowcast[p]; });
                                       return okA && okO && okN && kp(c).includes(e.actual[CUTX.ev_actual].toLocaleString()); }) });
+                const pub = by('EV Vehicles').find(c => /as published/.test(c.label));
+                res.checks.push({ check: '"HT / HTB as published" toggle (EV, UKPN Total): EV estimated stock and SMMT nowcast identical to the default view (always published); HT / HTB at their published levels (= embedded raw values at 31 March 2026); cards unchanged',
+                                  passed: !!pub && (() => { const reb = res.cases.find(c => c.tech === 'EV Vehicles' && c.level === 'Network' && c.area === 'UKPN Total' && c.subtype === 'Total' && !/\|.*\|.*\|/.test(c.label));
+                                      const same = n => JSON.stringify(rt(pub, t => t.name === n)) === JSON.stringify(rt(reb, t => t.name === n));
+                                      const a = __REVIEW_X.acc.ev.dno['UKPN Total'].Total.at[__REVIEW_X.acc.constants.t_main];
+                                      const htAt = (c, s) => { const t = ((c.raw || {}).stockChart || []).find(x => x.short === s && !x.sens); if (!t) return null; const i = t.x.findIndex(x => x.slice(0, 7) === __REVIEW_X.acc.constants.t_main); return i < 0 ? null : t.y[i]; };
+                                      return !!reb && same('Estimated EV stock') && same('SMMT provisional nowcast') && near(htAt(pub, 'HT'), a.ht_raw) && near(htAt(pub, 'HTB'), a.htb_raw)
+                                          && JSON.stringify(reb.cards) === JSON.stringify(pub.cards) && pub.rebase && pub.rebase.applied === false; })() });
                 res.checks.push({ check: 'EV Vehicles: every Network / LA / LAEP view carries the buses and HGVs note (About these figures and every chart caveat)',
                                   passed: !!EVX && by('EV Vehicles').filter(c => c.level !== 'LSOA').every(c => (c.note || '').includes(EVX.note) && (c.caveat || '').includes(EVX.note) && (c.stockCaveat || '').includes(EVX.note)) });
             }
-            res.checks.push({ check: 'LAEP views carry the LAEP-coverage note (not compared with UKPN totals)', passed: res.cases.filter(c => ok(c) && c.level === 'LAEP').every(c => /LAEPs cover/.test(c.note || '')) });
+            res.checks.push({ check: 'LAEP views carry the LAEP-coverage note (A5 wording; not compared with UKPN totals)', passed: res.cases.filter(c => ok(c) && c.level === 'LAEP').every(c => (c.note || '').includes(__REVIEW_X.acc.coverage.text) && /not compared with UKPN totals/.test(c.note || ''))
+                                                                                                    && /^\d+ local authorities \(districts, unitaries and London boroughs\) in \d+ LAEPs; .*County Councils? also participates? as upper-tier councils\.$/.test(__REVIEW_X.acc.coverage.text)
+                                                                                                    && document.getElementById('reviewLaepNote').textContent === __REVIEW_X.acc.coverage.text });
             res.checks.push({ check: 'LSOA views (Heat Pump, Solar PV, EV Chargers) render KPIs and charts', passed: res.cases.filter(c => ok(c) && c.level === 'LSOA' && c.tech !== 'EV Vehicles').every(c => (c.kpis || []).length > 0 && (c.monthly || []).some(t => t.n > 0)) });
             res.checks.push({ check: 'EV Vehicles at LSOA shows no data (no C1 LSOA release)', passed: by('EV Vehicles').filter(c => c.level === 'LSOA').every(c => (c.monthly || []).every(t => t.n === 0) || !(c.kpis || []).length) });
             res.checks.push({ check: 'public charging blank after the ZapMap snapshot (not zero)', passed: by('EV Chargers').filter(c => c.level === 'Network').every(c => { const t = (c.monthlyRaw || []).find(x => /DEVICES first listed/.test(x.name)); return !t || t.y.slice(-2).every(v => v == null); }) });
@@ -874,7 +1457,7 @@ SELFTEST_JS = r"""
             res.checks.push({ check: `Heat Pump installed-stock chart: sensitivity anchor at 31 March 2026 = the installed-position value = the annual sensitivity start; overlay ends at the latest actual month (${CUT.hp_actual})`,
                               passed: hpTotS.length > 0 && hpTotS.every(c => { const pos = rawT(c, 'stockChart', t => /^Installed position/.test(t.name)), sl = rawT(c, 'stockChart', t => t.sens); if (!pos || !sl) return false;
                                   const at = (t, p) => t.y[t.x.indexOf(p)];
-                                  return /^Sensitivity/.test(sl.name) && ((c.raw || {}).stockChart || []).filter(t => /^Installed position/.test(t.name)).length === 1 && nearR(at(pos, '2026-03'), ss(c)[0]) && nearR(at(sl, '2026-03'), ss(c)[0]) && sl.x[sl.x.length - 1] === CUT.hp_actual && pos.x[pos.x.length - 1] === CUT.hp_actual
+                                  return /^(ED3 submitted sensitivity|Sensitivity)/.test(sl.name) && ((c.raw || {}).stockChart || []).filter(t => /^Installed position/.test(t.name)).length === 1 && nearR(at(pos, '2026-03'), ss(c)[0]) && nearR(at(sl, '2026-03'), ss(c)[0]) && sl.x[sl.x.length - 1] === CUT.hp_actual && pos.x[pos.x.length - 1] === CUT.hp_actual
                                       && sl.y.every((v, i) => (v == null) === (sl.x[i] < '2026-03')); }) });
             const hpMon = res.cases.filter(c => ok(c) && c.tech === 'Heat Pump' && c.level !== 'LSOA' && c.sensOn);
             res.checks.push({ check: `Heat Pump monthly chart: ends at the latest actual month (${CUT.hp_actual}); no sensitivity additions before April 2026 or after that month`,
@@ -913,13 +1496,27 @@ SELFTEST_JS = r"""
                                       && res.cases.filter(c => ok(c) && c.level !== 'LSOA' && c.tech === 'Solar PV').every(c => sx(c).length > 0 && sx(c).every(x => x === CUT.solar_actual))
                                       && res.cases.filter(c => ok(c) && c.level !== 'LSOA' && c.tech === 'EV Chargers').every(c => sx(c).length > 0 && sx(c).every(x => x <= CUT.chargers_actual))
                                       && res.cases.filter(c => ok(c) && c.level !== 'LSOA' && c.tech === 'EV Chargers').every(c => { const pub = rawT(c, 'monthlyChart', t => /DEVICES first listed/.test(t.name)); return !pub || pub.y.every((v, i) => v == null || c.monthlyX == null); }) });
-            res.checks.push({ check: 'New actual data extends the cutoff automatically (disposable in-page test: a synthetic month is added, then removed)', passed: !!(res.extension && res.extension.passed) });            const offC = res.cases.filter(c => ok(c) && c.sensOn === false);
+            res.checks.push({ check: 'New actual data extends the cutoff automatically (disposable in-page test: a synthetic month is added, then removed)', passed: !!(res.extension && res.extension.passed) });
+            {   // v1.6: cumulative lines are one continuous total from April 2025 (no April reset, no re-anchoring to a later DFES 31 March value)
+                const contCases = res.cases.filter(c => ok(c) && c.level !== 'LSOA' && ((c.tech === 'Heat Pump' && c.subtype === 'Total') || c.tech === 'Solar PV' || c.tech === 'EV Chargers'));
+                const pairs = { 'Heat Pump': [t => /^Installed position|^Domestic heat pump installations since/.test(t.name), t => t.name === 'Domestic heat pump installations'],
+                                'Solar PV': [t => t.name === 'MCS cumulative capacity added (kWp DC)', t => t.name === 'MCS-certified installations (domestic rooftop, kWp DC)'],
+                                'EV Chargers': [t => /^Domestic charger notifications since 1 April 2025/.test(t.name), t => /^Domestic charger notifications \(LCT Register/.test(t.name)] };
+                const bad = [], spans = [];
+                contCases.forEach(c => { const s = rawT(c, 'stockChart', pairs[c.tech][0]), m = rawT(c, 'monthlyChart', pairs[c.tech][1]);
+                    if (!s || !m || s.y.length !== m.y.length) { bad.push(c.label + ': traces missing'); return; }
+                    if (s.x.some(x => x >= '2026-04') && s.x.includes('2026-03')) spans.push(c.label);
+                    s.y.forEach((v, i) => { if (i > 0 && v != null && s.y[i - 1] != null && !nearR(v - s.y[i - 1], +m.y[i])) bad.push(`${c.label} ${s.x[i]}`); }); });
+                res.checks.push({ check: `Cumulative lines (Heat Pump installed position, Solar PV capacity added, domestic chargers) rise by exactly each month's actuals through the latest month, across financial-year boundaries (no reset or step in April)`,
+                                  passed: contCases.length > 0 && !bad.length, cases: contCases.length, cases_crossing_april_2026: spans.length, mismatches: bad.slice(0, 10) });
+            }            const offC = res.cases.filter(c => ok(c) && c.sensOn === false);
             const onOf = c => res.cases.find(o => ok(o) && o.sensOn && o.tech === c.tech && o.level === 'Network' && o.area === c.area && o.subtype === 'Total' && !/\|.*\|.*\|/.test(o.label));
-            res.checks.push({ check: 'Sensitivity tick-box off: no sensitivity traces and the v1.3 windows (HP to March 2026); actual, DFES and NESO values identical to the sensitivity-on view',
+            const hpWin = (() => { const out = []; let [y, m] = [2025, 4]; while (`${y}-${String(m).padStart(2, '0')}` <= CUT.hp_actual) { out.push(`${y}-${String(m).padStart(2, '0')}`); m += 1; if (m > 12) { m = 1; y += 1; } } return out; })();
+            res.checks.push({ check: `Sensitivity tick-box off: no sensitivity traces; Heat Pump charts keep the April 2025 to ${CUT.hp_actual} window; actual, DFES and NESO values identical to the sensitivity-on view`,
                               passed: offC.length === 4 && offC.every(c => { const on = onOf(c); if (!on) return false;
                                   const all = id => (c.raw[id] || []);
-                                  const noSens = ['monthlyChart', 'stockChart', 'evCumulativeChart'].every(id => all(id).every(t => !t.sens && !/^Sensitivity/.test(t.name || '')));
-                                  const win = c.tech !== 'Heat Pump' || (c.monthlyX[c.monthlyX.length - 1] === '2026-03' && all('monthlyChart')[0].x.length === 12);
+                                  const noSens = ['monthlyChart', 'stockChart', 'evCumulativeChart'].every(id => all(id).every(t => !t.sens && !/^(ED3 submitted sensitivity|Sensitivity)/.test(t.name || '')));
+                                  const win = c.tech !== 'Heat Pump' || (c.monthlyX[c.monthlyX.length - 1] === CUT.hp_actual && all('monthlyChart')[0].x.length === hpWin.length);
                                   const same = ['monthlyChart', 'stockChart'].every(id => all(id).every(t => { const o = (on.raw[id] || []).find(q => q.name === t.name); return o && t.x.every((x, i) => { const j = o.x.indexOf(x); return j >= 0 && (t.y[i] == null ? o.y[j] == null : nearR(o.y[j], t.y[i])); }); }));
                                   return noSens && win && same; }) });
             res.checks.push({ check: 'Sensitivity tables: one row per year with original and sensitivity stock and annual additions matching the chart',
@@ -928,6 +1525,114 @@ SELFTEST_JS = r"""
                               passed: by('EV Chargers').every(c => c.longTerm && c.longTerm.lt.length === 0 && c.longTerm.sens.length === 0 && (c.level === 'LSOA' || /not currently available/.test(c.longTerm.ltMsg))) });
             res.checks.push({ check: 'Heat Pump areas with no DFES 2026 series: no long-term or sensitivity lines (not shown as zero)',
                               passed: noSeries.every(c => c.longTerm && c.longTerm.lt.length === 0 && c.longTerm.sens.length === 0) });
+            {   // ---------------- v1.7 checks (stakeholder feedback, approved 2026-12-08)
+                const A = __REVIEW_X.acc, C = A.constants;
+                const allowed = new Set(['Actual', 'DFES 2026', 'HT', 'HTB', 'SMMT nowcast', 'ED3 sensitivity']);
+                const shorts = c => Object.values(c.raw || {}).flat().map(t => t.short);
+                const evhp = res.cases.filter(c => ok(c) && ['EV Vehicles', 'Heat Pump'].includes(c.tech) && c.level !== 'LSOA');
+                res.checks.push({ check: 'A1: EV and Heat Pump legends use only the short names (Actual, DFES 2026, HT, HTB, SMMT nowcast, ED3 sensitivity); every legend name in every view is at most 32 characters; the visible series key carries the full definitions',
+                                  passed: evhp.length > 0 && evhp.every(c => shorts(c).every(s => allowed.has(s)) && ['dfes', 'ht', 'htb', 'actual', 'sens'].every(k => (c.key || '').includes(C.key[k])) && (c.tech !== 'EV Vehicles' || c.key.includes(C.key.smmt)))
+                                          && res.cases.filter(ok).every(c => shorts(c).every(s => (s || '').length <= 32) && (c.layout || []).every(l => l.legendNames.every(n => (n || '').length <= 32))) });
+                const lay = res.cases.filter(ok).flatMap(c => (c.layout || []).map(l => Object.assign({ label: c.label }, l)));
+                res.checks.push({ check: `A2: legend above the plot with no overlap of the plot area, axis tick labels or axis titles; charts 480 px high; no in-plot title (self-test viewport ${window.innerWidth} x ${window.innerHeight})`,
+                                  passed: lay.length > 0 && lay.every(l => l.ok && Math.abs(l.height - 480) <= 1 && !l.inPlotTitle), charts: lay.length, bad: lay.filter(l => !(l.ok && Math.abs(l.height - 480) <= 1 && !l.inPlotTitle)).slice(0, 6) });
+                const tip = id => { const el = document.getElementById(id); return el && el.closest('label') ? el.closest('label').title : ''; };
+                res.checks.push({ check: 'A3: series selector items carry the series definitions as tooltips (Actual, DFES 2026, HT, HTB, SMMT nowcast, ED3 sensitivity)',
+                                  passed: tip('showActual') === C.key.actual && tip('showDfes') === C.key.dfes && tip('showNesoHt') === C.key.ht && tip('showNesoHtb') === C.key.htb && tip('showSmmt') === C.key.smmt && tip('showSens') === C.key.sens });
+                res.checks.push({ check: 'A4: sensitivity chart relabelled "ED3 submitted sensitivity" with what it represents and how it is calculated (values checked above, unchanged)',
+                                  passed: evhp.filter(c => c.longTerm && !c.longTerm.sensMsg && c.longTerm.sens.length).length > 0 && evhp.every(c => !c.longTerm || c.longTerm.sensMsg || !c.longTerm.sens.length || /^ED3 submitted sensitivity/.test(c.longTerm.sensTitle)) });
+                const accOf = c => { const lvl = c.level === 'Network' ? 'dno' : c.level === 'LA' ? 'la' : 'laep', g = c.level === 'Network' ? c.area : c.level === 'LA' ? c.la : c.laep;
+                                     return ((A[c.tech === 'EV Vehicles' ? 'ev' : 'hp'][lvl] || {})[g] || {})[c.subtype] || null; };
+                const atP = (t, p) => { if (!t) return null; const i = t.x.findIndex(x => x.slice(0, 7) === p); return i < 0 ? null : t.y[i]; };
+                const sh = (c, s) => ((c.raw || {}).stockChart || []).find(t => t.short === s && !t.sens);
+                const plotted = t => !!t && t.y.some(v => v != null);
+                const rebCases = evhp.filter(c => c.basis === 'rebased' && c.sensOn !== false && !/nowcast off/.test(c.label));
+                const rebBad = [];
+                rebCases.forEach(c => { const e = accOf(c); if (!e) { rebBad.push(c.label + ': no accuracy entry'); return; }
+                    if (e.status !== 'ok' && e.status !== 'not_split') { if (plotted(sh(c, 'HT')) || plotted(sh(c, 'HTB'))) rebBad.push(c.label + ': HT / HTB plotted without a DFES baseline'); return; }
+                    const a = e.at[C.t_main], want = { 'DFES 2026': a.forecasts.dfes, HT: a.forecasts.ht, HTB: a.forecasts.htb };
+                    if (e.status === 'ok') want.Actual = a.actual;
+                    Object.entries(want).forEach(([s, v]) => { const got = atP(sh(c, s), C.t_main); if (v != null && !near(got, v)) rebBad.push(`${c.label} ${s}: chart ${got} vs card ${v}`); });
+                    if (c.tech === 'EV Vehicles') ['Actual', 'DFES 2026', 'HT', 'HTB'].forEach(s => { const got = atP(sh(c, s), C.t0); if (!near(got, e.dfes0)) rebBad.push(`${c.label} ${s} at ${C.t0}: ${got} vs ${e.dfes0}`); }); });
+                res.checks.push({ check: 'B: default charts (EV and Heat Pump, every Network / LA / LAEP case and type): Actual (EV: published C1), DFES 2026, HT and HTB (rebased) at 31 March 2026 = the embedded accuracy values; every EV line (Actual, DFES 2026, HT, HTB) starts at the DFES 31 March 2025 value of the area',
+                                  passed: rebCases.length >= 30 && !rebBad.length, cases: rebCases.length, mismatches: rebBad.slice(0, 10) });
+                res.checks.push({ check: 'B: rebasing note visible in every rebased EV / Heat Pump view (About these figures, series key, stock chart note)',
+                                  passed: rebCases.every(c => (c.note || '').includes(C.rebase_note) && (c.key || '').includes(C.rebase_note) && ((accOf(c) || {}).status === 'no_dfes_baseline' || (c.stockCaveat || '').includes(C.rebase_note))) });
+                {   // v1.8 (option B) / v1.8.1 (F2): the approved EV note with this geography's C1 − DFES value in the stock chart note, About these figures,
+                    // series key and the accuracy card; the growth note in the cumulative and quarterly notes; the June 2025 step annotated on all three EV charts
+                    const evc = rebCases.filter(c => c.tech === 'EV Vehicles' && (accOf(c) || {}).status !== 'no_dfes_baseline'), nb = [];
+                    evc.forEach(c => { const e = accOf(c); if (!e || e.status !== 'ok') { nb.push(c.label + ': no accuracy entry'); return; }
+                        const c1t = reviewEvC1Text({ c1d: e.c1_minus_dfes0 }), want = C.ev_note.replace('{c1_minus_dfes}', c1t);
+                        const g = C.ev_growth_note.replace('{c1_minus_dfes}', c1t), ann = e.c1_minus_dfes0 == null ? null : reviewEvStepAnnotation({ x: ['2025-06'], y: [0] }, e.c1_minus_dfes0).text;
+                        if (!(c.stockCaveat || '').includes(want)) nb.push(c.label + ': stock note');
+                        if (!(c.note || '').includes(want) || !(c.key || '').includes(want)) nb.push(c.label + ': About / key');
+                        if (!kp(c).includes(want)) nb.push(c.label + ': card note');
+                        if (!kp(c).includes(`includes the C1 − DFES difference at 31 March 2025 (${c1t};`)) nb.push(c.label + ': card C1 − DFES');
+                        if (!(c.evCumCaveat || '').includes(g) || !(c.caveat || '').includes(g)) nb.push(c.label + ': growth note');
+                        if (/DFES–C1|DFES − C1/.test([c.stockCaveat, c.note, c.key, kp(c), c.evCumCaveat, c.caveat].join(' '))) nb.push(c.label + ': old DFES − C1 wording');
+                        if (ann && !['stockChart', 'monthlyChart', 'evCumulativeChart'].every(id => ((c.ann || {})[id] || []).includes(ann))) nb.push(c.label + ': June 2025 annotation'); });
+                    res.checks.push({ check: 'v1.8.1: EV note (published C1; line starts at DFES 31 March 2025; first-quarter change includes the C1 − DFES difference at 31 March 2025, signed, value per geography) in the stock chart note, About these figures, series key and accuracy card; growth note on the cumulative and quarterly charts; June 2025 step annotated',
+                                      passed: evc.length >= 15 && !nb.length, cases: evc.length, mismatches: nb.slice(0, 10) });
+                }
+                {   // hovers: HT / HTB (rebased) carry the as-published value at 31 March 2026; the EV actual (published) names the DFES start and the first-quarter difference
+                    const fmt = v => v == null ? '—' : Math.round(v).toLocaleString('en-GB'), cdAt = (t, p) => { if (!t || !t.cd) return undefined; const i = t.x.findIndex(x => x.slice(0, 7) === p); return i < 0 ? undefined : t.cd[i]; };
+                    const hb = [], cnt = { ev: 0, hp: 0, evActual: 0 };
+                    rebCases.forEach(c => { const e = accOf(c); if (!e || e.status !== 'ok') return; const a = e.at[C.t_main], ev = c.tech === 'EV Vehicles';
+                        Object.entries({ HT: a.ht_raw, HTB: a.htb_raw }).forEach(([s, v]) => { const got = cdAt(sh(c, s), C.t_main);
+                            if (got === undefined) { if (ev && v != null) hb.push(`${c.label} ${s}: no as-published hover value`); return; }
+                            cnt[ev ? 'ev' : 'hp'] += 1; if (got !== fmt(v)) hb.push(`${c.label} ${s}: hover ${got} vs ${fmt(v)}`); });
+                        if (ev) { const t = sh(c, 'Actual'), h0 = cdAt(t, C.t0), h1 = cdAt(t, '2025-06'), hm = cdAt(t, C.t_main);
+                            const inc = reviewEvFirstQ(e.c1_minus_dfes0);
+                            cnt.evActual += 1;
+                            if (!h0 || !/DFES 31 Mar 2025 start/.test(h0) || !h1 || !h1.includes(inc) || hm !== 'published C1 (excl. buses/HGVs)') hb.push(`${c.label} Actual hover: ${h0} | ${h1} | ${hm}`); } });
+                    res.checks.push({ check: 'B: stock-chart hovers: HT / HTB show the as-published value (= embedded raw values at 31 March 2026); the EV actual (published C1) shows the DFES start at 31 March 2025 and the C1 − DFES difference (signed) on the June 2025 point',
+                                      passed: cnt.ev > 0 && cnt.evActual > 0 && !hb.length, hover_values: cnt, mismatches: hb.slice(0, 10) });
+                }
+                res.checks.push({ check: 'B: no DFES 31 March 2025 value (Heat Pump: North Northamptonshire, Chichester): nothing rebased is plotted; "no DFES baseline" in the cards and the chart note (never zero)',
+                                  passed: noSeries.length === 2 && noSeries.every(c => (c.cards || {}).status === 'no_dfes_baseline' && /no DFES baseline/i.test(kp(c)) && /No DFES baseline/.test(c.stockCaveat || '') && !((c.raw || {}).stockChart || []).some(t => ['HT', 'HTB'].includes(t.short) && plotted(t))) });
+                {   // v1.8.1 (F1): EV areas whose DFES 31 March 2025 value is ZERO (North Northamptonshire, Chichester; all fuels) have no DFES baseline
+                    const zc = by('EV Vehicles').filter(c => c.level === 'LA' && ['E06000061', 'E07000225'].includes(c.la) && c.subtype === 'Total'), zb = [];
+                    zc.forEach(c => { const e = accOf(c), st = sh(c, 'Actual'), sc = (c.raw || {}).stockChart || [];
+                        if (!e || e.status !== 'no_dfes_baseline' || e.baseline !== 'zero') zb.push(`${c.label}: accuracy status ${e && e.status}/${e && e.baseline}`);
+                        if ((c.cards || {}).status !== 'no_dfes_baseline' || !/no DFES baseline — the DFES 31 March 2025 value for this area is zero/.test(kp(c))) zb.push(c.label + ': card');
+                        if (!st || atP(st, C.t0) != null || !plotted(st)) zb.push(`${c.label}: actual line at 31 March 2025 ${st ? atP(st, C.t0) : 'no line'} (must be omitted; line starts at the first C1 value)`);
+                        if (sc.some(t => ['HT', 'HTB'].includes(t.short) && plotted(t))) zb.push(c.label + ': HT / HTB plotted');
+                        if (['stockChart', 'monthlyChart', 'evCumulativeChart'].some(id => ((c.ann || {})[id] || []).length)) zb.push(c.label + ': first-quarter annotation shown');
+                        if (!(c.stockCaveat || '').includes(C.ev_no_dfes_note) || !kp(c).includes(C.ev_no_dfes_note)) zb.push(c.label + ': no-DFES note');
+                        if (/including March 2025|including 31 March 2025/.test([c.stockCaveat, c.caveat, c.evCumCaveat].join(' '))) zb.push(c.label + ': chart note still describes a 31 March 2025 point'); });
+                    res.checks.push({ check: 'v1.8.1 (F1): EV areas with a ZERO DFES 31 March 2025 value (North Northamptonshire, Chichester): no DFES baseline — no 31 March 2025 point (the actual line starts at the first published C1 value), HT / HTB not plotted, no first-quarter annotation, no accuracy comparison, "no DFES baseline … is zero" card and the no-DFES note (never zero)',
+                                      passed: zc.length === 2 && !zb.length, cases: zc.length, mismatches: zb.slice(0, 10) });
+                }
+                const cardBad = [];
+                evhp.filter(c => c.sensOn !== false).forEach(c => { const e = accOf(c), k = c.cards || {};
+                    if (!e || e.status !== 'ok') { if ((k.status || null) !== (e ? e.status : 'missing')) cardBad.push(`${c.label}: status ${k.status} vs ${e && e.status}`); return; }
+                    const a = e.at[C.t_main], x = k.acc || {};
+                    REVIEW_SER.forEach(s => { const m = a.series[s], y = x[s]; if (m ? (!y || !near(+y.pct, m.pct) || y.text !== reviewPct(m.pct)) : !!y) cardBad.push(`${c.label} ${s}`); });
+                    if (!x.actual || !near(+x.actual.value, a.actual)) cardBad.push(`${c.label} actual`);
+                    if (!x.closest || x.closest.value !== (a.closest || '')) cardBad.push(`${c.label} closest`);
+                    if ((k.effects || {}).laep !== a.laep_effect || (k.effects || {}).tresp !== a.tresp_effect) cardBad.push(`${c.label} effects`); });
+                res.checks.push({ check: 'C: accuracy cards (EV and Heat Pump, every case) show the embedded rebased values: actual, % variance of DFES 2026 / HT / HTB with RAG, closest forecast, LAEP-effect and tRESP-effect indicators; neutral status with no DFES baseline or no type split',
+                                  passed: evhp.length > 0 && !cardBad.length, mismatches: cardBad.slice(0, 10) });
+                const ovOk = t => { const o = (res.overview || {})[t], O = A.overview[t]; if (!o || !o.shown || !o.visible || !o.chartsHidden) return false;
+                    const rows = o.laep, hz = rows.find(r => r.laep === 'Hounslow LAEP');
+                    const okRows = rows.length === O.rows.length && rows.every((r, i) => { const R = O.rows[i];
+                        const want = REVIEW_SER.map(s => R.series && R.series[s] ? R.series[s].pct : null).filter(v => v != null)
+                                     .concat(REVIEW_SER.map(s => R.split && R.split.series[s] ? R.split.series[s].pct : null).filter(v => v != null));
+                        return r.laep === R.laep && r.excluded === R.excluded && r.control === R.control && r.greyed === R.excluded && r.pct.length === want.length
+                            && r.pct.every((v, j) => near(v, want[j])) && r.effects[0] === R.laep_effect && r.effects[1] === R.tresp_effect
+                            && (t !== 'ev' ? r.c1d === undefined : (R.c1_minus_dfes0 == null ? r.c1d === '' : near(+r.c1d, R.c1_minus_dfes0)) && r.evCaveat === (R.ev_caveat || null)); });
+                    const s = Object.fromEntries(o.summary.map(x => [x.group, x]));
+                    const cmap = { laep: { closer: 'ht_closer', equal: 'equal', further: 'ht_further', unavailable: 'unavailable' },
+                                   tresp: { closer: 'dfes_closer', equal: 'dfes_equal', further: 'dfes_further', unavailable: 'dfes_unavailable' } };
+                    const okCounts = ['all', 'informed', 'control'].every(g => s[g] && ['laep', 'tresp'].every(k => ['raw', 'split'].every(b => Object.entries(cmap[k]).every(([x, f]) =>
+                        +s[g].counts[`${k}${b[0].toUpperCase() + b.slice(1)}${x[0].toUpperCase() + x.slice(1)}`] === (O.summary[g][b][f] || 0)))) && /closer \d+ · equal \d+ · further \d+/.test(s[g].text));
+                    return okRows && okCounts && rows.length === 14 && !!hz && hz.excluded && hz.greyed && O.summary.all.n === O.rows.filter(r => !r.excluded && r.series).length
+                        && ['all', 'informed', 'control'].every(g => s[g] && s[g].htCloserRaw === O.summary[g].raw.ht_closer && s[g].htCloserSplit === O.summary[g].split.ht_closer)
+                        && o.network.length >= 4 && /One year of overlap/.test(o.caveats) && /Hounslow/.test(o.caveats) && /forecast and actual geographies differ for this LAEP/.test(o.caveats) && /Control group/.test(o.caveats)
+                        && (t !== 'ev' || o.caveats.includes(C.ev_variance_caveat)); };
+                res.checks.push({ check: 'D: LAEP accuracy overview renders for EV and Heat Pump: 14 LAEPs (Hounslow greyed and excluded from counts, general reason; control group flagged), per-LAEP % variance and effects (HT / HTB rebased, EV actual published; and area-split) = embedded values, EV rows: own C1 − DFES value and geography-specific caveat (v1.8.1), summary closer / equal / further counts, network table and caveats (EV: C1 − DFES variance caveat); dashboard restored afterwards',
+                                  passed: ovOk('ev') && ovOk('hp') && !!(res.afterOverview && res.afterOverview.chartsVisible) });
+            }
             res.preloadMs = window.__reviewPreloadMs || null;
             res.checks.push({ check: 'no external script or stylesheet', passed: !Array.from(document.querySelectorAll('script[src],link[href]')).some(e => /^https?:/i.test(e.src || e.href)) });
             res.errors = window.__reviewErrors.slice(0, 50);
@@ -961,10 +1666,10 @@ PAGE_REPLACEMENTS = [
     ("<title>", "<title>[REVIEW BUILD — NOT LIVE] "),
     # EV Chargers: domestic notified chargers in the existing series; public and non-domestic as separate traces
     ("name: 'Actual chargers installed',", "name: 'Domestic charger notifications (LCT Register, Connected; deduplicated)',"),
-    ("yAxisTitle = 'Chargers';", "yAxisTitle = 'Count (units in legend: chargers, devices, connectors)';"),
+    ("yAxisTitle = 'Chargers';", "yAxisTitle = 'Count';   // review v1.7: units in the series key and hover"),
     ("document.getElementById('monthlyCaveat').textContent = 'DFES forecasts vehicle uptake rather than charger deployment, so no direct benchmark is shown.';",
      "document.getElementById('monthlyCaveat').textContent = 'Domestic notified chargers: LCT Register EV charge points at domestic premises with status Connected (repeat notifications counted once; all ratings, no 7.6 kW cut-off). Public: ZapMap snapshot devices and connectors by first-listing month (not installation dates). Series are different units and are never added together. No DFES charger forecast exists.';"),
-    ("name: 'Cumulative chargers',", "name: 'Domestic charger notifications since 1 April (LCT Register)',"),
+    ("name: 'Cumulative chargers',", "name: 'Domestic charger notifications since 1 April 2025 (LCT Register)',"),
     ("chartTitle = 'Monthly EV Charger Installations';", "chartTitle = 'EV Chargers: Monthly Notifications and Public Listings';"),
     ("chartTitle = 'Cumulative Charger Installations Since 1 April 2025';", "chartTitle = 'EV Chargers: Cumulative Since 1 April 2025';"),
     ("""                    <div class="chart" id="stockChart"></div>
@@ -987,7 +1692,9 @@ PAGE_REPLACEMENTS = [
             </div>"""),
     ('<label id="showSmmtLabel"><input type="checkbox" id="showSmmt" checked> SMMT nowcast</label>',
      '<label id="showSmmtLabel"><input type="checkbox" id="showSmmt" checked> SMMT nowcast</label>\n                    '
-     '<label id="showSensLabel" title="Illustrative review sensitivities (not DFES scenarios); shown to the latest actual month here, in full in the sensitivity charts"><input type="checkbox" id="showSens" checked> Sensitivity</label>'),
+     '<label id="showSensLabel" title="ED3 submitted sensitivities (not DFES scenarios); shown to the latest actual month here, in full in the sensitivity charts"><input type="checkbox" id="showSens" checked> Sensitivity</label>\n                    '
+     '<label id="reviewBasisLabel" title="HT / HTB basis. Rebased (default): HT and HTB start at the DFES 31 March 2025 value of the area and show their own growth since then. As published: HT and HTB at their published levels. The EV actual is always the published C1 stock (its line starts at the DFES 31 March 2025 value); DFES is always as published.">'
+     '<select id="reviewBasis" style="padding:2px 4px;font-size:0.9em"><option value="rebased" selected>HT / HTB rebased (default)</option><option value="published">HT / HTB as published</option></select></label>'),
     ("const periods = monthlyData.map(d => d.period);", "monthlyData = reviewClipRows(monthlyData);   // review: actuals charts end at the latest actual month\n            const periods = monthlyData.map(d => d.period);"),
     ("const periods = stockData.map(d => d.period);", "stockData = reviewClipRows(stockData);\n            const periods = stockData.map(d => d.period);"),
     ("monthlyData = hpDisplayRows(monthlyData);", "monthlyData = reviewHpChartRows(monthlyData);"),
@@ -1000,7 +1707,20 @@ PAGE_REPLACEMENTS = [
             reviewEvSens(traces, 'quarterly', series);
             Plotly.newPlot('monthlyChart', traces, layout, { responsive: true });"""),
     ("Plotly.newPlot('stockChart', traces, evDateLayout(", "reviewEvSens(traces, 'stock', series);\n            Plotly.newPlot('stockChart', traces, evDateLayout("),
-    ('<div class="kpis-section" id="kpis"></div>', '<div class="kpis-section" id="kpis"></div>\n            <div id="reviewNote" style="margin:-6px 0 16px;padding:8px 12px;background:#f1f3f9;border-left:3px solid #667eea;border-radius:4px;font-size:13px;line-height:1.45"></div>'),
+    ('<div class="kpis-section" id="kpis"></div>', '<div class="kpis-section" id="kpis"></div>\n            <div id="reviewNote" style="margin:-6px 0 16px;padding:8px 12px;background:#f1f3f9;border-left:3px solid #667eea;border-radius:4px;font-size:13px;line-height:1.45"></div>'
+                                                   '\n            <div id="reviewKey" style="margin:0 0 16px;padding:8px 12px;background:#fff;border:1px solid #e0e0e0;border-radius:4px;font-size:12.5px;line-height:1.45"></div>'),
+    # v1.7 (approved 2026-12-08): dashboard / LAEP accuracy overview tabs
+    ("""            <!-- Controls -->
+            <div class="controls-section">""", """            <div id="reviewTabs" style="display:flex;gap:8px;margin:0 0 16px;flex-wrap:wrap">
+                <button type="button" class="review-tab active" data-tab="dashboard">Dashboard</button>
+                <button type="button" class="review-tab" data-tab="overview" title="EV and Heat Pump: actual vs DFES 2026, HT and HTB for every LAEP at 31 March 2026 (HT / HTB rebased; EV actual published)">LAEP accuracy overview</button>
+            </div>
+            <div id="reviewOverview" style="display:none"></div>
+            <!-- Controls -->
+            <div class="controls-section">"""),
+    # A5 coverage wording (the count comes from the LA-LAEP lookup; the build checks it equals the embedded coverage text)
+    ('<p class="laep-note">LAEP coverage currently available for 62 councils (63.8% of UKPN LSOAs)</p>',
+     '<p class="laep-note" id="reviewLaepNote">__LAEP_COVERAGE__</p>'),
     ('<button class="geo-btn" data-level="LAEP">LAEP</button>', '<button class="geo-btn" data-level="LAEP">LAEP</button>\n                        <button class="geo-btn" data-level="LSOA" title="Review build only">LSOA (review)</button>'),
     ("""                } else if (currentGeographyLevel === 'Network') {
                     document.getElementById('licenceAreaGroup').style.display = 'flex';
@@ -1044,7 +1764,7 @@ PAGE_REPLACEMENTS = [
     ("if (currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA' && evIntegrationLoaded) {",
      "if (currentTech === 'EV Vehicles' && currentGeographyLevel !== 'LSOA') {   // review build: EV only from the embedded integration files (buses / HGVs excluded), never the comparison-file EV rows"),
     ("caveat = 'No DFES benchmark available (chargers vs vehicles are different measures). Chart shows cumulative installations since 1 April 2025.';",
-     "caveat = 'Cumulative domestic notified chargers since 1 April (LCT Register, Connected), with public devices first listed on ZapMap shown separately (snapshot-based; removed devices absent). No DFES charger forecast exists.';"),
+     "caveat = 'Cumulative domestic notified chargers since 1 April 2025 (LCT Register, Connected; one continuous total across financial years), with public devices first listed on ZapMap shown separately (snapshot-based; removed devices absent). No DFES charger forecast exists.';"),
     ("""                kpis.push({
                     label: 'FY Total Capacity',
                     value: (lastMonth.actual_cumulative_kw / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}),
@@ -1070,6 +1790,19 @@ PAGE_REPLACEMENTS = [
                     value: lastMonth.actual_cumulative_count.toLocaleString(),
                     unit: 'Connected, deduplicated (LCT Register); not verified unique devices'"""),
     # extra traces and KPI hooks
+    # REVIEW v1.6 (multi-year candidates): the publication's cumulative columns are financial-year-to-date (reset each April) and its
+    # DFES opening is per financial year; the review keeps ONE continuous line from 1 April 2025, anchored (Heat Pump) at the DFES
+    # 31 March 2025 stock only: never re-anchored to a later DFES 31 March value (no step), never reset (no saw-tooth)
+    ("y: stockData.map(d => d.actual_cumulative_count != null && d.comparison_point_type === 'Observation' ? openingStock + d.actual_cumulative_count : null),",
+     "y: reviewContinuous(stockData, 'actual_cumulative_count').map((c, i) => c != null && stockData[i].comparison_point_type === 'Observation' ? openingStock + c : null),"),
+    ("y: stockData.map(d => openingCapacity + d.actual_cumulative_kw),",
+     "y: reviewContinuous(stockData, 'actual_cumulative_kw').map(c => c == null ? null : openingCapacity + c),"),
+    ("y: stockData.map(d => d.dfes_cumulative_benchmark),", "y: reviewContinuous(stockData, 'dfes_cumulative_benchmark'),"),
+    ("chartTitle = 'Domestic Rooftop Solar PV (MCS): Cumulative Capacity Added Since 1 April';",
+     "chartTitle = 'Domestic Rooftop Solar PV (MCS): Cumulative Capacity Added Since 1 April 2025';"),
+    ("Cumulative MCS array capacity (kWp, DC) added since 1 April.",
+     "Cumulative MCS array capacity (kWp, DC) added since 1 April 2025 (one continuous total across financial years; the ≤4 kW band "
+     "reference accumulates its own annual uptake / 12 per month over the same months)."),
     ("""                traces = [actualTrace, ...window._extraHpTraces];
             }
 """, """                traces = [actualTrace, ...window._extraHpTraces];
@@ -1098,7 +1831,8 @@ def _hp_page_replacements():
                "DFES, Holistic Transition and Holistic Transition Basic monthly values are month-on-month changes in interpolated stock (12 equal "
                "steps per regulatory year) and are not rebased to actuals.';")
     stock = ("caveat = 'Where a DFES 2026 31 March 2025 stock exists, the installed position adds cumulative domestic heat pump installations "
-             "since April to it. DFES, Holistic Transition and Holistic Transition Basic are independent interpolated stock trajectories and "
+             "since 1 April 2025 to it, as one continuous total across financial years (not re-anchored to later DFES 31 March values). "
+             "DFES, Holistic Transition and Holistic Transition Basic are independent interpolated stock trajectories and "
              "are not rebased to actuals.';")
     return [(old[0], monthly), (old[1], stock),
             ("chartTitle = 'Monthly Heat Pump Installations';", "chartTitle = 'Monthly Domestic Heat Pump Installations';"),
@@ -1114,6 +1848,9 @@ def _transform(page, data_js, extras_js, meta, vendor_dir):
             raise BuildError(f"review anchor not found exactly once ({out.count(old_e)}): {old.strip()[:80]!r}")
         out = out.replace(old_e, new_e)
     out = out.replace("__REVIEW_JS__", REVIEW_JS.replace("\n", eol)).replace("__SELFTEST_JS__", SELFTEST_JS.replace("\n", eol))
+    if out.count("__LAEP_COVERAGE__") != 1 or not meta.get("laep_coverage"):
+        raise BuildError("LAEP coverage wording placeholder not found exactly once, or no coverage text")
+    out = out.replace("__LAEP_COVERAGE__", html_escape(meta["laep_coverage"]))
     for name, (fn, sha, tag) in VENDOR.items():
         p = os.path.join(vendor_dir, fn)
         js = open(p, "rb").read()
@@ -1266,19 +2003,29 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
         lt["solar"], solar_info = RF.solar_annual(sp["path"], st.geo, cache_dir=os.path.join(REPO, "review_build", "cache"), sha=sp["sha256"])
         extras["lt"] = lt
         # heat pump sensitivity baseline = the installed-position value the page shows at 31 March 2026:
-        # DFES 31 March 2025 stock (UKPN Total: network-level) + installations in FY 2025/26 (Total HP Type only)
-        hp_base = {}
-        for lvl, geo_col in (("dno", "DNO"), ("la", "LAD22CD"), ("laep", "LAEP")):
-            a_ = pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_{lvl}.csv"]), dtype={geo_col: str})
-            for g, grp in a_.groupby(geo_col):
-                op_ = grp.dfes_opening_stock.dropna().unique()
-                if len(op_) > 1:
-                    raise BuildError(f"hp_actuals_{lvl} {g}: more than one DFES opening value")
-                fy_ = grp[grp.period == "2026-03"].actual_cumulative_count
-                hp_base.setdefault(lvl, {})[str(g)] = {"opening": float(op_[0]) if len(op_) else None,
-                                                       "fy_installs": float(fy_.iloc[0]) if len(fy_) else None}
+        # DFES 31 March 2025 stock (UKPN Total: network-level) + installations in FY 2025/26 (Total HP Type only).
+        # Candidates spanning several financial years carry one DFES opening per year: only the 31 March 2025 one is used.
+        hp_base, hp_later = hp_baselines({lvl: (pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_{lvl}.csv"]), dtype={geo_col: str}), geo_col)
+                                          for lvl, geo_col in (("dno", "DNO"), ("la", "LAD22CD"), ("laep", "LAEP"))})
         hp_base["dno"]["UKPN Total"] = {"opening": hp_ukpn["opening"], "fy_installs": sum(hp_base["dno"][d]["fy_installs"] for d in ("EPN", "LPN", "SPN"))}
+        for fy_rec in (hp_later.get("dno", {}).get("EPN") or []):     # UKPN Total: network-level DFES stock at the same 31 March
+            y = int(fy_rec["anchor_date"][:4]) - 1
+            parts = [next((r for r in hp_later["dno"].get(d, []) if r["fy"] == fy_rec["fy"]), None) for d in ("EPN", "LPN", "SPN")]
+            inst = None if any(p is None or p["review_position"] is None for p in parts) else \
+                sum(p["review_position"] - hp_base["dno"][d]["opening"] for p, d in zip(parts, ("EPN", "LPN", "SPN")))
+            dfes_n = sum(ctrl["network"][bb][y] for bb in HP_PARAM_BB.values())
+            pos = None if inst is None else hp_ukpn["opening"] + inst
+            hp_later["dno"].setdefault("UKPN Total", []).append({"fy": fy_rec["fy"], "anchor_date": fy_rec["anchor_date"], "dfes_opening": dfes_n,
+                                                                 "review_position": pos, "dfes_minus_review": None if pos is None else dfes_n - pos, "used": False})
         extras["sens"] = RF.sensitivities(lt["hp"], lt["ev"], hp_base)
+        # v1.7 (approved 2026-12-08): common DFES 31 March 2025 baseline and forecast-accuracy figures, from the embedded files
+        progress("forecast accuracy (HT / HTB rebased to the DFES 31 March 2025 value; EV actual published; cards and LAEP overview)")
+        from data_manager import review_accuracy as RA
+        from data_manager import review_status as RS_
+        ev_latest = RS_.detect_cutoffs(lambda rel: files.get(rel)).get("ev_actual")
+        extras["acc"] = RA.build(files, hp_ukpn, os.path.join(REPO, "lookups", "LA-LAEP lookup.csv"), ev_latest=ev_latest)
+        if extras["acc"]["coverage"]["las"] != sum(1 for l in st.geo.ukpn_lads if st.geo.lad_laep.get(l)):
+            raise BuildError("LAEP coverage: the LA-LAEP lookup count differs from the UKPN LAs with an LAEP")
         lt_info = {"years": [RF.YEARS[0], RF.YEARS[-1]], "final_fy": RF.fy_label(RF.YEARS[-1]), "solar_lsoas": solar_info["lsoas"],
                    "sensitivities": {"hp": dict(RF.HP_SENS, baseline="actual-based installed position at 31 March 2026",
                                                 months=list(RF.HP_MONTHS)), "ev": dict(RF.EV_SENS, months=list(RF.EV_MONTHS))},
@@ -1303,6 +2050,7 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
     las = list(st.geo.ukpn_lads)
     cutoffs["zapmap_listed"] = cman["zapmap"]["latest_added"][:7]
     meta = {"built_at": built, "zapmap_snapshot": cman["zapmap"]["latest_added"][:10], "version": REVIEW_VERSION, "cutoffs": cutoffs,
+            "laep_coverage": extras["acc"]["coverage"]["text"],
             "ukpn_las": len(las), "laep_las": sum(1 for l in las if st.geo.lad_laep.get(l)),
             "provisional": {"Heat Pump": ", ".join(prov.period), "Solar PV": ", ".join(prov.period),
                             "EV Chargers": ", ".join(cper[cper.status == "PROVISIONAL"].period),
@@ -1319,6 +2067,7 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
                      ["Heat Pump / Solar PV", f"sealed candidate {mcs_candidate} (seal {man['seal_sha256'][:16]}, QA {man['qa']['passed']}/{man['qa']['total']}); "
                                               f"MCS sources to {man['months'][-1]}; LCT Register vintage {man['lct_register']['latest_modified']}; DFES 2026 HolisticTransition"],
                      ["Heat Pump / Solar provisional months", "; ".join(f"{r.period} ({r.flags})" for r in prov.itertuples())],
+                     ["Heat Pump FY 2025/26", HP_FY_PROVISIONAL],
                      ["Solar PV", "MCS domestic rooftop (all unique in-scope MCS, kWp DC, project assumption); LCT G98 additions kW AC shown separately; "
                                   "DFES <=4 kW and 4-150 kW bands are references only"],
                      ["EV Chargers", f"charger candidate {charger_candidate} (seal {cman['seal_sha256'][:16]}); LCT Register vintage {cman['lct_register']['vintage']}; "
@@ -1326,7 +2075,7 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
                      ["EV Charger provisional months", "; ".join(f"{r.period} ({r.flags})" for r in cper[cper.status == "PROVISIONAL"].itertuples())],
                      ["Not shown", "LSOA-level extra series (public chargers, LCT G98) - LSOA view shows the main series only"]],
             "ev_exclusion": {"note": EX.NOTE, "split_id": ev_split, "seal": split_man["seal_sha256"], "excluded": list(EX.EXCLUDED),
-                             "nowcast": ev_rep["nowcast"].get("state"), "expected": ev_review, "live": ev_live,
+                             "nowcast": ev_rep["nowcast"].get("state"), "expected": EX.page_expected(ev_review), "live": ev_live,
                              "anchor_period": EX.ANCHOR_PERIOD, "anchor_dfes": ev_dfes, "source": EX.source_text(split_man)}}
     page = _transform(page, json.dumps(emb), json.dumps(extras, separators=(",", ":")), meta, vendor_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -1367,8 +2116,35 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
         "network_level": {bb: {str(y): v for y, v in ctrl["network"][bb].items()} for bb in HP_PARAM_BB.values()},
         "opening_2025_03_31": hp_ukpn["opening"], "qa_table": "hp_dfes_control_qa.csv"}
     manifest["hp_no_series_areas"] = extras["hpNoSeries"]
+    manifest["hp_later_fy_dfes_openings"] = {
+        "note": "Diagnostic only, not used: the candidate's later financial years carry the DFES stock at 31 March of their first year as "
+                "dfes_opening_stock. The review keeps one continuous installed position anchored at the DFES 31 March 2025 stock "
+                "(+ every installation since April 2025) and never re-anchors to a later DFES value. review_position = that position at "
+                "the same date (None when a month is missing).",
+        "dno": hp_later.get("dno", {}),
+        "la_laep_geographies": {lvl: len(hp_later.get(lvl, {})) for lvl in ("la", "laep")},
+        "la_laep_file": "hp_later_fy_dfes_openings.csv"}
+    pd.DataFrame([dict(level=lvl, geography=g, **r) for lvl, gs in hp_later.items() for g, rs in gs.items() for r in rs],
+                 columns=["level", "geography", "fy", "anchor_date", "dfes_opening", "review_position", "dfes_minus_review", "used"]
+                 ).to_csv(os.path.join(out_dir, "hp_later_fy_dfes_openings.csv"), index=False, lineterminator="\n")
     manifest["cutoffs"] = cutoffs
     manifest["long_term_and_sensitivities"] = lt_info
+    acc = extras["acc"]
+    manifest["accuracy"] = {
+        "approved": "stakeholder feedback, user 2026-12-08 (Review v1.7): common DFES 31 March 2025 baseline; accuracy cards; LAEP overview. "
+                    "EV option B, user 2026-12-10 (Review v1.8): EV actual = published C1 after 31 March 2025 (start = DFES 31 March 2025). "
+                    "Review v1.8.1 fixes F1-F4, user 2026-12-10: zero / missing DFES 31 March 2025 value = no DFES baseline; C1 - DFES wording",
+        "method": "HT / HTB: rebased(t) = DFES(t0) + (series(t) - series(t0)), t0 = 2025-03, same geography and type; EV actual and SMMT nowcast "
+                  "as published (excl. buses / HGVs; the line starts at DFES(t0); c1_minus_dfes0 = C1(t0) - DFES(t0) reported, not added); DFES as "
+                  "published; DFES(t0) missing or zero = no DFES baseline (not compared, not in the area-split scaling); "
+                  "pct = (actual - forecast) / forecast * 100; see data_manager/review_accuracy.py",
+        "ev_c1_minus_dfes0_network": {g: acc["ev"]["dno"][g]["Total"].get("c1_minus_dfes0") for g in ("UKPN Total", "EPN", "LPN", "SPN")},
+        "no_dfes_baseline": {tech: {lvl: sorted(f"{g}|{ty}|{e.get('baseline')}" for g, ts in acc[tech].get(lvl, {}).items() for ty, e in ts.items()
+                                                if e.get("status") == "no_dfes_baseline") for lvl in ("dno", "la", "laep")} for tech in ("ev", "hp")},
+        "constants": {k: v for k, v in acc["constants"].items() if k != "key"}, "key": acc["constants"]["key"], "coverage": acc["coverage"],
+        "network": {tech: {g: {"dfes0": acc[tech]["dno"][g]["Total"].get("dfes0"), "at": acc[tech]["dno"][g]["Total"].get("at")}
+                           for g in ("UKPN Total", "EPN", "LPN", "SPN")} for tech in ("ev", "hp")},
+        "overview": {tech: {k: v for k, v in acc["overview"][tech].items() if k != "rows"} for tech in ("ev", "hp")}}
     json.dump(manifest, open(os.path.join(out_dir, "build_manifest.json"), "w", encoding="utf-8"), indent=1, default=str)
     with open(os.path.join(out_dir, ".gitignore"), "w", encoding="utf-8") as f:
         f.write("# offline review build output: not committed\n*\n")

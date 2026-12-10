@@ -5,6 +5,7 @@ Every test runs in a temporary workspace with fixture lookups; nothing reads or 
 datasets (the real-file smoke test is opt-in: LCT_MCS_REAL_SMOKE=1).
 """
 import csv
+import datetime as dt
 import hashlib
 import io
 import json
@@ -21,6 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from data_manager.mcs import candidate as CAND  # noqa: E402
 from data_manager.mcs import contract as K  # noqa: E402
+from data_manager.mcs import matching as M  # noqa: E402
+from data_manager import lct_register as LR  # noqa: E402
 from data_manager.mcs.geography import Geography  # noqa: E402
 from data_manager.mcs.store import SourceError, Store  # noqa: E402
 import mcs_fixtures as MF  # noqa: E402
@@ -578,7 +581,9 @@ def test_mcs_candidate_reads_the_registered_lct_register(store, tmp_path, compar
     reg1 = CH.registry(store.root)["current"]["lct_register"]
     assert CAND.resolve_paths(store)["lct_path"] == reg1["path"]
     m1 = CAND.build(store, progress=lambda *_: None, **kw)
-    assert m1["lct_register"]["sha256"] == reg1["sha256"] == m1["inputs"]["lct_register_sha256"] and m1["warnings"] == []
+    assert m1["lct_register"]["sha256"] == reg1["sha256"] == m1["inputs"]["lct_register_sha256"]
+    # no registration warning; the only warning is the date-quality report (2026-12-07: dates after the vintage are reported)
+    assert m1["warnings"] == CAND.lct_date_warnings(m1["lct_register"]) and all("after the register vintage" in w for w in m1["warnings"])
     assert m1["lct_register"]["registration"]["state"] == "REGISTERED" and m1["lct_register"]["format"] == "PASCAL"
     assert "lct_register_adapter" not in m1["inputs"]                                       # PascalCase: ids as before
     assert CAND.current_inputs(store, **kw)[1] == m1["input_fingerprint"]                   # current
@@ -589,7 +594,7 @@ def test_mcs_candidate_reads_the_registered_lct_register(store, tmp_path, compar
     m2 = CAND.build(store, progress=lambda *_: None, **kw)
     reg2 = CH.registry(store.root)["current"]["lct_register"]
     assert m2["lct_register"]["sha256"] == reg2["sha256"] and m2["lct_register"]["format"] == "DATABRICKS"
-    assert m2["inputs"]["lct_register_adapter"]["version"] == "lct-register-adapter/1" and m2["candidate_id"] != m1["candidate_id"]
+    assert m2["inputs"]["lct_register_adapter"]["version"] == LR.ADAPTER_VERSION and m2["candidate_id"] != m1["candidate_id"]
     assert m2["qa"]["passed"] == m2["qa"]["total"]
     same = [n for n in m1["files_sha256"] if n != "qa.csv"]
     assert [n for n in same if m1["files_sha256"][n] != m2["files_sha256"].get(n)] == []   # identical outputs from either format
@@ -613,29 +618,32 @@ def test_mcs_import_rows_qa_metric_and_threshold(store, tmp_path):
     m = CAND.build(store, lct_path=_mcs_import_register(tmp_path), **kw)
     d = store.path("candidates", m["candidate_id"])
     qa = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check")
-    assert qa.passed["lct_mcs_import_rows_matched"]
+    assert qa.passed["lct_mcs_import_rows_matched_reported"] and "lct_mcs_import_rows_matched" not in qa.index   # D3: informational only
     mi = m["lct_register"]["mcs_import"]
     assert (mi["rows_in_mcs_covered_months"], mi["confirmed"], mi["unmatched_not_confirmed"], mi["match_rate_confirmed"]) == (2, 2, 0, 1.0)
     assert mi["threshold_max_unmatched_share"] == CAND.MCS_IMPORT_MAX_UNMATCHED_SHARE == 0.05
     t = pd.read_csv(os.path.join(d, "lct_mcs_import_matching.csv"))
     assert t.mcs_import_rows.sum() == 2 and t.month_covered_by_mcs_source.all()          # MI0 (Jan 2024) is outside the candidate months
-    # an MCS_IMPORT row with no MCS partner in a covered month: 1 of 3 unconfirmed (33%) > 5% -> the check fails (Policy B unchanged)
+    # an MCS_IMPORT row with no MCS partner in a covered month: 1 of 3 unconfirmed (33%). 2026-12-08 (D3): MCS_IMPORT rows are excluded
+    # from LCT additions in every policy, so the share is reported (informational), never a gate, and MI3 is not counted
     R = MF.lct_row
     bad = {**R("MI3", "Heat Pump", "2025-04-20", "5", "kW", "1999999999991", "AB1 1AB", dno="SPN", modified="2026-01-02 08:00:00.5"), "_source": "MCS_IMPORT"}
     m2 = CAND.build(store, lct_path=_mcs_import_register(tmp_path, [bad]), **kw)
     qa2 = pd.read_csv(os.path.join(store.path("candidates", m2["candidate_id"]), "qa.csv")).set_index("check")
-    assert not qa2.passed["lct_mcs_import_rows_matched"] and "33.3%" in qa2.detail["lct_mcs_import_rows_matched"]
+    det2 = qa2.detail["lct_mcs_import_rows_matched_reported"]
+    assert qa2.passed["lct_mcs_import_rows_matched_reported"] and "33.3%" in det2 and det2.startswith("INFO")
+    assert set(qa2.index[~qa2.passed.astype(bool)]) <= {"hp_dfes_available", "solar_dfes_available"}   # fixture has no DFES workbooks
     mi2 = m2["lct_register"]["mcs_import"]
     assert (mi2["rows_in_mcs_covered_months"], mi2["confirmed"], mi2["distinct"], mi2["unmatched_share"]) == (3, 2, 1, 0.3333)
     pol = pd.read_csv(os.path.join(store.path("candidates", m2["candidate_id"]), "policy_totals_dno.csv"))
     b = pol[(pol.policy == "B_MCS_PLUS_LCT_UNCONFIRMED") & (pol.technology == "Heat Pump")].installs.sum()
     a = pol[(pol.policy == "A_MCS_ONLY") & (pol.technology == "Heat Pump")].installs.sum()
-    assert b - a == 2                                                                       # MI3 and S1: same treatment as any register row
+    assert b - a == 1                                                                       # S1 only: MI3 (MCS_IMPORT) is excluded (D3)
     # PascalCase register (no source column): no MCS_IMPORT check
     p = MF.lct_file(tmp_path / "pascal.csv", [MF.lct_row("K1", "Heat Pump", "2025-04-01", "5", "kW", "1000000000001", "AB1 1AA")])
     m3 = CAND.build(store, lct_path=p, **kw)
     qa3 = pd.read_csv(os.path.join(store.path("candidates", m3["candidate_id"]), "qa.csv")).set_index("check")
-    assert "lct_mcs_import_rows_matched" not in qa3.index and "mcs_import" not in m3["lct_register"]
+    assert "lct_mcs_import_rows_matched_reported" not in qa3.index and "mcs_import" not in m3["lct_register"]
 
 
 def test_mcs_import_per_month_rate_flag_and_warning(store, tmp_path, monkeypatch):
@@ -662,16 +670,16 @@ def test_mcs_import_per_month_rate_flag_and_warning(store, tmp_path, monkeypatch
     assert apr.month_mcs_import_rows.tolist() == [3] and apr.month_unmatched_not_confirmed.tolist() == [1]
     assert apr.month_unmatched_share.tolist() == [0.3333] and apr.month_flag.tolist() == ["ABOVE_MONTH_THRESHOLD"]
     qa2 = pd.read_csv(os.path.join(d2, "qa.csv")).set_index("check")
-    assert not qa2.passed["lct_mcs_import_rows_matched"]                                   # aggregate gate unchanged
+    assert qa2.passed["lct_mcs_import_rows_matched_reported"]                              # D3: aggregate is informational only
     det = qa2.detail["lct_mcs_import_rows_matched_by_month"]
     assert qa2.passed["lct_mcs_import_rows_matched_by_month"] and det.startswith("WARNING") and "2025-04 33.3% of 3" in det
     assert m2["lct_register"]["mcs_import"]["months_above_month_threshold"] == [
         {"period": "2025-04", "rows": 3, "unmatched_not_confirmed": 1, "unmatched_share": 0.3333, "explained_by": None}]
     assert len(m2["warnings"]) == 1 and "2025-04 33.3% of 3" in m2["warnings"][0]
-    pol = pd.read_csv(os.path.join(d2, "policy_totals_dno.csv"))                           # Policy B unchanged
+    pol = pd.read_csv(os.path.join(d2, "policy_totals_dno.csv"))                           # D3: MI3 (MCS_IMPORT) not counted
     b = pol[(pol.policy == "B_MCS_PLUS_LCT_UNCONFIRMED") & (pol.technology == "Heat Pump")].installs.sum()
     a = pol[(pol.policy == "A_MCS_ONLY") & (pol.technology == "Heat Pump")].installs.sum()
-    assert b - a == 2
+    assert b - a == 1
 
 
 def test_mcs_import_month_already_provisional_for_unusable_mpans_is_noted_not_warned(store, tmp_path, monkeypatch):
@@ -697,6 +705,32 @@ def test_mcs_mpan_unusable_months_follow_periods_csv():
     assert CAND._mcs_mpan_unusable_months(["2025-11", "2025-12"], cov, mcs_c, "2026-09-01") == {"2025-12"}
 
 
+def test_mcs_candidate_with_the_real_databricks_null_and_z_formats(store, tmp_path):
+    """2026-12-07 adapter fix: 'Z' modification stamps give the vintage; 'null' installation dates are missing (LEGACY rows take
+    commissioning_date); UKPN Connected rows left without a usable date, and dates after the vintage, are manifest warnings."""
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    kw = dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"), progress=lambda *_: None)
+    Z = "2026-11-23T09:52:13.189Z"
+    R = lambda k, date, src, comm="", status="Connected": {**MF.lct_row(k, "Heat Pump", date, "5", "kW", "10000000005" + k[-2:], "AB1 1AA",
+                                                                         status=status, modified=Z), "Commissioning_Date": comm, "_source": src}
+    rows = [R("LG01", "null", "LEGACY", "2025-04-18"), R("SC02", "null", "SAP_CRM", "2025-04-19"), R("SC03", "NULL", "SAP_CRM", status="Offered"),
+            R("SC04", "2034-06-12", "SAP_CRM")]
+    p = MF.lct_file_full(tmp_path / "db.csv", rows, "DATABRICKS")
+    info, lct = M.load_lct(p, store.geo, today=dt.date(2026, 12, 7))
+    s = lct.set_index("record_id")
+    assert info["latest_modified"] == "2026-11-23" and info["vintage_cutoff"] == "2026-11-23"
+    assert (s.date["LG01"], s.date_status["LG01"]) == ("2025-04-18", "VALID")             # LEGACY: commissioning_date fallback
+    assert s.date_status.to_dict() == {"LG01": "VALID", "SC02": "INVALID", "SC03": "INVALID", "SC04": "AFTER_VINTAGE"}
+    assert info["installation_date_missing_ukpn_connected"] == {"Heat Pump": 1} and info["installation_date_after_vintage_ukpn"] == 1
+    m = CAND.build(store, lct_path=p, **kw)
+    assert m["lct_register"]["latest_modified"] == "2026-11-23" and m["inputs"]["lct_register_adapter"]["version"] == LR.ADAPTER_VERSION
+    w = " ".join(m["warnings"])
+    assert "1 UKPN Connected Heat Pump / Solar PV rows have no usable installation date" in w and "excluded from monthly counts" in w
+    assert "1 UKPN Heat Pump / Solar PV rows are dated after the register vintage 2026-11-23" in w
+    lm = pd.read_csv(os.path.join(store.path("candidates", m["candidate_id"]), "lct_register_monthly.csv"))
+    assert lm[lm.period == "2025-04"].installs.sum() == 1                                  # only the LEGACY row (dated from commissioning)
+
+
 def test_mcs_import_metric_for_pascalcase_initiate_request_keeps_candidate_ids(store, tmp_path):
     """PascalCase export: MCS_IMPORT rows are those with Initiate_Request == "MCS_Import"; the same metric and checks are
     reported, and the fingerprint inputs (so the candidate id) are exactly as before (no adapter entry, no new key)."""
@@ -720,7 +754,7 @@ def test_mcs_import_metric_for_pascalcase_initiate_request_keeps_candidate_ids(s
     d = store.path("candidates", m["candidate_id"])
     qa = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check")
     assert "lct_mcs_import_rows_matched" not in qa.index                                    # the Databricks gate is not applied
-    assert qa.passed["lct_mcs_import_rows_matched_reported"] and qa.detail["lct_mcs_import_rows_matched_reported"].startswith("WARNING")
+    assert qa.passed["lct_mcs_import_rows_matched_reported"] and qa.detail["lct_mcs_import_rows_matched_reported"].startswith("INFO")
     assert "33.3%" in qa.detail["lct_mcs_import_rows_matched_reported"]
     assert not [c for c in qa.index[~qa.passed.astype(bool)] if "mcs_import" in c]          # no MCS_IMPORT item fails
     # 3 rows < MCS_IMPORT_MONTH_MIN_ROWS (50): the month is above 10% but only noted, not warned
@@ -729,7 +763,7 @@ def test_mcs_import_metric_for_pascalcase_initiate_request_keeps_candidate_ids(s
     assert "fewer than 50 rows (noted, too few to warn): 2025-04 33.3% of 3" in det
     assert mi["month_min_rows"] == CAND.MCS_IMPORT_MONTH_MIN_ROWS == 50
     assert mi["months_above_month_threshold"][0]["explained_by"] == "BELOW_MIN_ROWS: fewer than 50 rows"
-    assert any("PascalCase Initiate_Request" in w and "33.3%" in w for w in m["warnings"])
+    assert not any("PascalCase Initiate_Request" in w for w in m["warnings"])                # D3: informational, no longer a warning
     assert not any("per-month" in w for w in m["warnings"])
     t = pd.read_csv(os.path.join(d, "lct_mcs_import_matching.csv"), keep_default_na=False)
     assert t.mcs_import_rows.sum() == 3 and t.month_flag.tolist() == ["ABOVE_MONTH_THRESHOLD_BELOW_MIN_ROWS"]
@@ -739,7 +773,7 @@ def test_outputs_version_is_bumped_and_the_status_page_fingerprint_follows_it(st
     """Content-addressed ids never cover different contents: OUTPUTS_VERSION is part of the fingerprint, and the status page
     (review_status.mcs_current_inputs) takes it from the same method_spec, so both call a candidate stale together."""
     from data_manager import review_status as RS
-    assert CAND.OUTPUTS_VERSION == "20b.2" and CAND.method_spec()["outputs"] == CAND.OUTPUTS_VERSION
+    assert CAND.OUTPUTS_VERSION == "20b.4" and CAND.method_spec()["outputs"] == CAND.OUTPUTS_VERSION
     _reg(store, tmp_path, "UKPN Data for April 2025", april())
     kw = dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"),
               lct_path=str(tmp_path / "none_lct.csv"))
@@ -747,7 +781,134 @@ def test_outputs_version_is_bumped_and_the_status_page_fingerprint_follows_it(st
     cache = RS.HashCache(str(tmp_path / "c.json"))
     fp, cid = CAND.current_inputs(store)[1:]
     rs_fp = RS.mcs_current_inputs(store, cache)[1]       # equality with CAND: test_review_status::test_cached_mcs_fingerprint_equals_candidate_fingerprint
-    monkeypatch.setattr(CAND, "OUTPUTS_VERSION", "20b.1")                                   # the previous version
+    monkeypatch.setattr(CAND, "OUTPUTS_VERSION", "20b.3")                                   # the previous version
     old_fp, old_cid = CAND.current_inputs(store)[1:]
     assert old_fp != fp and old_cid != cid
     assert RS.mcs_current_inputs(store, cache)[1] != rs_fp                                  # the status page follows the same constant
+
+
+# ---------------------------------------------------------------- 2026-12-08 approved D2 (HP repeat notifications) and D3 (MCS_IMPORT excluded)
+def _lct_kw(tmp_path):
+    return dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"), progress=lambda *_: None)
+
+
+def _additions(d, policy="B_MCS_PLUS_LCT_UNCONFIRMED"):
+    pol = pd.read_csv(os.path.join(d, "policy_totals_dno.csv"))
+    t = lambda p: pol[pol.policy == p].groupby("technology").installs.sum()
+    return (t(policy) - t("A_MCS_ONLY")).fillna(0).astype(int).to_dict()
+
+
+@pytest.mark.parametrize("fmt", ["PASCAL", "DATABRICKS"])
+def test_mcs_import_rows_are_excluded_from_lct_additions_in_every_policy(store, tmp_path, fmt):
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    R = MF.lct_row
+    m_ = dict(dno="SPN", modified="2026-01-02 08:00:00.5")
+    imp = (lambda r: {**r, "Initiate_Request": "MCS_Import"}) if fmt == "PASCAL" else (lambda r: {**r, "_source": "MCS_IMPORT"})
+    rows = [imp(R("MI1", "Heat Pump", "2025-04-20", "5", "kW", "1999999999991", "AB1 1AB", **m_)),    # no MCS partner: would be B and C
+            imp(R("MP1", "Solar PV", "2025-04-21", "3", "kW", "1999999999992", "AB1 1AB", **m_)),     # solar MCS_IMPORT, no MCS partner
+            imp(R("MI2", "Heat Pump", "2025-04-01", "5", "kW", "1000000000001", "AB1 1AA", modified=m_["modified"])),   # CONFIRMED
+            R("S1", "Heat Pump", "2025-04-16", "6", "kW", "1999999999993", "AB1 1AB", **m_),
+            R("S2", "Solar PV", "2025-04-17", "3", "kW", "1999999999994", "AB1 1AB", **m_)]
+    p = MF.lct_file_full(tmp_path / f"{fmt}.csv", rows, fmt)
+    m = CAND.build(store, lct_path=p, **_lct_kw(tmp_path))
+    d = store.path("candidates", m["candidate_id"])
+    for pol in ("B_MCS_PLUS_LCT_UNCONFIRMED", "C_MCS_PLUS_LCT_DISTINCT"):
+        assert _additions(d, pol) == {"Heat Pump": 1, "Solar PV": 1}, pol                    # S1 and S2 only
+    qa = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check")
+    assert qa.passed["lct_mcs_import_excluded_from_policies"]
+    assert set(qa.index[~qa.passed.astype(bool)]) <= {"hp_dfes_available", "solar_dfes_available"}     # fixture has no DFES workbooks
+    ex = m["lct_register"]["mcs_import_excluded"]
+    assert ex["rows_ukpn_valid_in_months"] == 3 and ex["would_count_policy_b"] == {"Heat Pump": 1, "Solar PV": 1}
+    t = pd.read_csv(os.path.join(d, "lct_mcs_import_excluded.csv"))
+    assert t.rows.sum() == 3 and t.would_count_policy_b.sum() == 2
+    ss = pd.read_csv(os.path.join(d, "solar_series_totals_dno.csv")).groupby("solar_series").installs.sum()
+    assert sum(int(ss.get(k, 0)) for k in ("LCT_ADDITIONAL_G98", "LCT_ADDITIONAL_G99", "LCT_ADDITIONAL_UNKNOWN")) == 1
+    sc = pd.read_csv(os.path.join(d, "solar_connection_records.csv")).set_index("record_id")
+    pols = ["A_MCS_ONLY", "B_MCS_PLUS_LCT_UNCONFIRMED", "C_MCS_PLUS_LCT_DISTINCT"]
+    assert "MP1" not in sc.index or not sc.loc["MP1", pols].astype(bool).any()
+
+
+def test_heat_pump_repeat_notifications_are_counted_once_and_solar_is_unaffected(store, tmp_path):
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    R = MF.lct_row
+    m_ = dict(dno="SPN", modified="2026-01-02 08:00:00.5")
+    rows = [R("H1", "Heat Pump", "2025-04-10", "5", "kW", "1999999999981", "AB1 1AB", **m_),
+            R("H2", "Heat Pump", "2025-04-10", "5.0", "kW", "1999999999981", "AB1 1AB", **m_),   # repeat of H1 (same MPAN, date, rating)
+            R("H3", "Heat Pump", "2025-04-10", "6", "kW", "1999999999981", "AB1 1AB", **m_),     # other rating: kept
+            R("H4", "Heat Pump", "2025-04-12", "5", "kW", "1999999999981", "AB1 1AB", **m_),     # other date: kept
+            R("X1", "Heat Pump", "2025-04-14", "5", "kW", "1999999999982", "AB1 1AB", status="Exclude", **{k: v for k, v in m_.items()}),
+            R("X2", "Heat Pump", "2025-04-14", "5", "kW", "1999999999982", "AB1 1AB", **m_),     # same key as X1 (not counted): X2 counted once, never zero
+            R("P1", "Solar PV", "2025-04-15", "3", "kW", "1999999999983", "AB1 1AB", **m_),
+            R("P2", "Solar PV", "2025-04-15", "3", "kW", "1999999999983", "AB1 1AB", **m_)]     # identical solar rows: D2 is Heat Pump only
+    p = MF.lct_file_full(tmp_path / "rep.csv", rows, "PASCAL")
+    m = CAND.build(store, lct_path=p, **_lct_kw(tmp_path))
+    d = store.path("candidates", m["candidate_id"])
+    assert _additions(d) == {"Heat Pump": 4, "Solar PV": 2}                                  # H1, H3, H4, X2; P1 and P2
+    rep = m["lct_register"]["hp_repeat_notifications"]
+    assert (rep["removed"], rep["removed_ukpn_connected_in_months"]) == (1, 1)
+    t = pd.read_csv(os.path.join(d, "lct_hp_repeat_notifications.csv"))
+    assert t.groupby(["period", "dno", "status"]).removed.sum().to_dict() == {("2025-04", "SPN", "Connected"): 1}
+    qa = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check")
+    assert qa.passed["lct_hp_repeat_notifications_counted_once"]
+    assert set(qa.index[~qa.passed.astype(bool)]) <= {"hp_dfes_available", "solar_dfes_available"}     # fixture has no DFES workbooks
+    pairs = pd.read_csv(os.path.join(d, "match_pairs.csv"))
+    assert "H2" not in set(pairs.lct_id)                                                     # removed before matching
+
+
+def _rep_frame(status, technology=None, mpan=None, mcs_import=None, scope=None, date_status=None):
+    n = len(status)
+    return pd.DataFrame({"record_id": [f"r{i}" for i in range(n)], "technology": technology or ["Heat Pump"] * n,
+                         "mpan": mpan or ["1"] * n, "date": ["2025-04-01"] * n, "period": ["2025-04"] * n, "rating_key": ["5.0"] * n,
+                         "status": status, "scope_status": scope or ["UKPN"] * n, "date_status": date_status or ["VALID"] * n,
+                         "mcs_import": mcs_import or [False] * n})
+
+
+def test_repeat_notification_flags_heat_pump_only_first_in_register_order():
+    f = _rep_frame(["Connected"] * 6, technology=["Heat Pump", "Heat Pump", "Heat Pump", "Solar PV", "Solar PV", "Heat Pump"],
+                   mpan=["1", "1", "", "2", "2", ""])
+    assert M.repeat_notifications(f).tolist() == [False, True, False, False, False, False]  # no MPAN: never a repeat; solar never
+
+
+def test_repeat_notification_is_counted_once_never_zero_expired_first_connected_second():
+    """Approved 2026-12-08 (D2 clarified): de-duplication only among rows that would otherwise be counted. An Expired (or any
+    non-counted) first row never suppresses a later Connected row; two Connected rows still count once."""
+    assert M.repeat_notifications(_rep_frame(["Expired", "Connected"])).tolist() == [False, False]
+    assert M.repeat_notifications(_rep_frame(["Expired", "Connected", "Connected"])).tolist() == [False, False, True]
+    assert M.repeat_notifications(_rep_frame(["Connected", "Expired"])).tolist() == [False, False]   # non-counted rows never flagged
+    assert M.repeat_notifications(_rep_frame(["Connected", "Connected"], mcs_import=[True, False])).tolist() == [False, False]
+    assert M.repeat_notifications(_rep_frame(["Connected", "Connected"], scope=["OUTSIDE_UKPN", "UKPN"])).tolist() == [False, False]
+    assert M.repeat_notifications(_rep_frame(["Connected", "Connected"], date_status=["AFTER_VINTAGE", "VALID"])).tolist() == [False, False]
+    assert M.repeat_notifications(_rep_frame(["Connected", "Connected"]), months=["2025-05"]).tolist() == [False, False]
+
+
+def test_expired_first_repeat_does_not_zero_the_connected_heat_pump(store, tmp_path):
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    R = MF.lct_row
+    m_ = dict(dno="SPN", modified="2026-01-02 08:00:00.5")
+    rows = [R("E1", "Heat Pump", "2025-04-14", "5", "kW", "1999999999982", "AB1 1AB", status="Expired", **m_),
+            R("C1", "Heat Pump", "2025-04-14", "5", "kW", "1999999999982", "AB1 1AB", **m_)]
+    m = CAND.build(store, lct_path=MF.lct_file_full(tmp_path / "exp.csv", rows, "PASCAL"), **_lct_kw(tmp_path))
+    assert _additions(store.path("candidates", m["candidate_id"]))["Heat Pump"] == 1
+    assert m["lct_register"]["hp_repeat_notifications"]["removed"] == 0
+
+
+def test_mcs_import_rows_are_removed_before_the_policy_matching(store, tmp_path):
+    """Approved 2026-12-08 (D3 ordering): an MCS_IMPORT row must not take the MCS partner of another register row. MI2 (gap 0)
+    and S2 (gap 8 days) both qualify for the single MCS record at MPAN ...002: with MI2 in the matching S2 stays DISTINCT and
+    is counted; with MI2 removed first S2 is CONFIRMED and not counted. The MCS_IMPORT match-rate metric comes from a separate
+    diagnostic pass and is unchanged (MI1 and MI2 CONFIRMED)."""
+    _reg(store, tmp_path, "UKPN Data for April 2025", april())
+    R = MF.lct_row
+    s2 = {**R("S2", "Heat Pump", "2025-04-10", "5", "kW", "1000000000002", "AB1 1AA", modified="2026-01-02 08:00:00.5"), "_source": "SAP_CRM"}
+    m = CAND.build(store, lct_path=_mcs_import_register(tmp_path, [s2]), **_lct_kw(tmp_path))
+    d = store.path("candidates", m["candidate_id"])
+    assert _additions(d)["Heat Pump"] == 1                                                   # S1 only; S2 is a confirmed MCS duplicate
+    pairs = pd.read_csv(os.path.join(d, "match_pairs.csv"))
+    assert "S2" in set(pairs.lct_id) and not set(pairs.lct_id) & {"MI0", "MI1", "MI2"}
+    diag = pd.read_csv(os.path.join(d, "match_pairs_mcs_import_diagnostic.csv"))
+    assert set(diag.lct_id) == {"MI1", "MI2"}
+    mi = m["lct_register"]["mcs_import"]
+    assert (mi["rows_in_mcs_covered_months"], mi["confirmed"], mi["unmatched_not_confirmed"]) == (2, 2, 0)
+    qa = pd.read_csv(os.path.join(d, "qa.csv")).set_index("check")
+    assert qa.passed["lct_mcs_import_excluded_from_policies"] and qa.passed["one_to_one_assignment"]
+    assert set(qa.index[~qa.passed.astype(bool)]) <= {"hp_dfes_available", "solar_dfes_available"}

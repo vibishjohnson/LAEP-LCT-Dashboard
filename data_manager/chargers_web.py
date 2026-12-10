@@ -43,7 +43,10 @@ def lct_register_page():
     ws = _ext()["workspace"]
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     reg = CH.registry(ws)
-    return render_template("lct_register.html", cur=LR.resolve(ws, repo), history=[h for h in reg["history"] if h["kind"] == "lct_register"])
+    cur = LR.resolve(ws, repo)
+    # a profile stored by an older adapter version is recomputed in the background into the workspace cache (no re-upload)
+    prof = LR.current_profile(cur["registration"], ws, repo) if cur["registered"] else None
+    return render_template("lct_register.html", cur=cur, prof=prof, history=[h for h in reg["history"] if h["kind"] == "lct_register"])
 
 
 @bp.route("/api/lct-register/upload", methods=["POST"])

@@ -84,12 +84,19 @@ reused only when path, size and modification time are unchanged; the review-buil
    (`data_manager/lct_register.py:163-175`, `data_manager/mcs/candidate.py:313-314`, `:751`).
 
 **QA on MCS_IMPORT rows.** LCT Register rows that are copies of MCS certificates (`source = MCS_IMPORT` in the Databricks extract;
-`Initiate_Request = MCS_Import` in the PascalCase export) go through the same Policy B de-duplication against MCS (unchanged). The
-MCS candidate QA reports their match rate (`data_manager/mcs/candidate.py:44-53`, `:436-521`):
-- Databricks extract: aggregate share not confirmed as MCS must be **≤ 5%** (failing check `lct_mcs_import_rows_matched`);
-- PascalCase export: the same share is **reported only** (`lct_mcs_import_rows_matched_reported`; warning above 5%, never fails);
+`Initiate_Request = MCS_Import` in the PascalCase export) are **excluded from LCT additions in every policy** for Heat Pump and Solar PV
+(D3, approved by user 2026-12-08; `lct_mcs_import_excluded.csv`, QA `lct_mcs_import_excluded_from_policies`) and are removed before
+the matching used for the policies. A separate diagnostic matching pass (with them included) gives their match rate in the MCS
+candidate QA, **for information only** (no longer a gate):
+- aggregate share not confirmed as MCS (both formats): `lct_mcs_import_rows_matched_reported` (never fails; 5% shown as a reference);
 - per month: **warning only** when a month owned by a registered MCS source has **> 10%** not confirmed and **≥ 50** MCS_IMPORT rows
   (`lct_mcs_import_rows_matched_by_month`; months already PROVISIONAL for unusable MCS MPANs are noted, not warned).
+
+**Heat pump repeat notifications** (D2, approved by user 2026-12-08): LCT Register Heat Pump rows with the same MPAN, installation date
+and rating count once, never zero (de-duplicated only among rows that would otherwise be counted - Connected, UKPN, valid date, not
+MCS_IMPORT; first such row in register order kept; removed before matching; `lct_hp_repeat_notifications.csv`). Solar PV is not
+de-duplicated this way. **FY 2025/26 heat pump figures are PROVISIONAL** in review builds (D4): they may change as later MCS months confirm
+LCT Register records as MCS duplicates.
 
 **"Solar & Battery"** rows (Databricks extract only) are not a recognised technology under the existing classifier: they are
 reported in the profile, not reclassified (`data_manager/lct_register.py:19-20`).
@@ -105,6 +112,12 @@ reported in the profile, not reclassified (`data_manager/lct_register.py:19-20`)
 
 Domestic charger notifications (Connected, repeat notifications counted once) and public charging (ZapMap devices / connectors by
 first-listing month) are kept separate. Months after the ZapMap snapshot are blank, never zero.
+
+**Domestic chargers with a blank property type** (D1, approved by user 2026-12-08; `data_manager/chargers.py`, `evcc-method/2`): a
+Connected charger whose Property_Type is blank counts as domestic when its rating (Import_Rating, kW) is 7.6 kW or less or unknown,
+otherwise as non-domestic. "Domestic" and "Non Domestic" are used as recorded; other values such as "Unknown" stay non-domestic / unknown.
+The candidate reports counts per route (`private_domestic_routes.csv`, manifest `domestic_classification`) and warns (QA
+`property_type_blank_share`, never failing) when more than 10% of counted UKPN Connected chargers have a blank Property_Type.
 
 ## 4. EV vehicles (C1 actuals and SMMT nowcast)
 

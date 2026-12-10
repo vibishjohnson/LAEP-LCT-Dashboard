@@ -17,6 +17,18 @@ def _j(p):
     return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else None
 
 
+def tm(v, d=0, suffix="", sign=False):
+    """Table number with the typographic minus (v1.8.1, F4): -1234.4 -> '−1,234'; sign=True adds '+' to positives; a value that rounds
+    to zero has no sign; None / NaN -> '—'."""
+    if v is None or pd.isna(v):
+        return "—"
+    r = round(float(v), d)
+    if r == 0:
+        r = 0.0
+    body = f"{abs(r):,.{d}f}{suffix}"
+    return ("−" if r < 0 else "+" if (sign and r > 0) else "") + body
+
+
 def write(out_dir):
     bm = _j(os.path.join(out_dir, "build_manifest.json"))
     dq = _j(os.path.join(out_dir, "data_qa_results.json")) or {"checks": []}
@@ -38,10 +50,19 @@ def write(out_dir):
     hpB = fy(pt[(pt.technology == "Heat Pump") & (pt.policy == "B_MCS_PLUS_LCT_UNCONFIRMED")])
     ser = fy(ss).groupby("solar_series")[["installs", "kw_dc_mcs", "kw_ac_lct", "uncertain_matches"]].sum()
     pvs = fy(pv).groupby("series")[["chargers", "kw_rating_sum", "rating_unknown", "above_7_6kw", "repeat_premises"]].sum()
+    # D1 (approved 2026-12-08): domestic classification routes, FY 2025/26 (UKPN), from the charger candidate
+    rp = os.path.join(cdir, "private_domestic_routes.csv")
+    routes = fy(pd.read_csv(rp)).groupby("domestic_route").chargers.sum() if os.path.exists(rp) else pd.Series(dtype=int)
+    rt = lambda k: int(routes.get(k, 0))
+    dcl = cman.get("domestic_classification") or {}
+    # D2 / D3 (approved 2026-12-08): what the MCS candidate removed / excluded
+    hp_rep = (mman.get("lct_register") or {}).get("hp_repeat_notifications") or {}
+    mi_ex = (mman.get("lct_register") or {}).get("mcs_import_excluded") or {}
     out = bm["output"]
     sys.path.insert(0, REPO)
     from data_manager import chargers as CH
     from data_manager.mcs import geography
+    from data_manager.review_build import HP_FY_PROVISIONAL as HP_PROV
     _, recs = CH.lct_chargers(cman["lct_register"]["path"], geography.load(REPO))
     w = recs[(recs.scope_status == "UKPN") & (recs.date_status == "VALID") & (recs.period >= "2025-04") & (recs.period <= "2026-03")]
     wd = w[w.series == "PRIVATE_DOMESTIC"]
@@ -66,7 +87,7 @@ def write(out_dir):
     la_names = lk.drop_duplicates("LAD22CD").set_index("LAD22CD").LAD22NM
     ctab = "\n".join(
         f"| {r.anchor_date} | {r.technology_detail} | {r.ukpn_network_level:,.1f} | {r.EPN_source_modelled:,.0f} | {r.LPN_source_modelled:,.0f} | {r.SPN_source_modelled:,.0f} | "
-        f"{r.sum_dno:,.0f} | {r.network_minus_sum_dno:+,.1f} | {r.sum_la:,.0f} | {r.sum_laep:,.0f} |"
+        f"{r.sum_dno:,.0f} | {tm(r.network_minus_sum_dno, 1, sign=True)} | {r.sum_la:,.0f} | {r.sum_laep:,.0f} |"
         for r in ctrl[ctrl.source_year.isin([2024, 2025, 2026, 2030, 2050])].sort_values(["source_year", "building_block_id"]).itertuples())
     # v1.3 long-term trackers and sensitivities: tables straight from the data embedded in the packaged page
     import re
@@ -85,12 +106,12 @@ def write(out_dir):
         i0 = LT["years"].index(first)
         o = lt[i0:i0 + len(sv)]
         oa = [None if i == 0 and i0 == 0 else o[i] - (lt[i0 - 1] if i == 0 else o[i - 1]) for i in range(len(o))]   # no source year before 2024
-        sa = ["start"] + [f"{sv[i] - sv[i - 1]:,.0f}" for i in range(1, len(sv))]
+        sa = ["start"] + [tm(sv[i] - sv[i - 1]) for i in range(1, len(sv))]
         fy = LT["fy"][i0:i0 + len(sv)]
         head = f"| {label} | " + " | ".join(fy) + " |\n|---|" + "---|" * len(fy)
-        rows = [("Original DFES stock", [f"{v:,.0f}" for v in o]), ("Original annual addition", ["—" if v is None else f"{v:,.0f}" for v in oa]),
-                ("Sensitivity annual addition", sa), ("Sensitivity stock", [f"{v:,.0f}" for v in sv]),
-                ("Sensitivity minus original", [f"{a - b:,.0f}" for a, b in zip(sv, o)])]
+        rows = [("Original DFES stock", [tm(v) for v in o]), ("Original annual addition", [tm(v) for v in oa]),
+                ("Sensitivity annual addition", sa), ("Sensitivity stock", [tm(v) for v in sv]),
+                ("Sensitivity minus original", [tm(a - b) for a, b in zip(sv, o)])]
         return head + "\n" + "\n".join(f"| {n} | " + " | ".join(v) + " |" for n, v in rows)
 
     def sum_types(d, types):
@@ -123,8 +144,150 @@ def write(out_dir):
                    + row("Rooftop PV <=4 kW (MW)", LT["solar"]["dno"]["UKPN Total"]["le4"], 1000, 1) + "\n"
                    + row("Rooftop PV 4-150 kW (MW)", LT["solar"]["dno"]["UKPN Total"]["b4150"], 1000, 1) + "\n\n" + lt_tabs)
     size_mb = out["bytes"] / 1e6
+    # ---------------------------------------------------------------- v1.7 forecast accuracy (approved 2026-12-08): tables from the embedded figures
+    ACC = X.get("acc") or {}
+    acc_md, cov_text = "", (ACC.get("coverage") or {}).get("text") or f"{bm.get('laep_las', 62)} local authorities in LAEPs"
+    if ACC:
+        AC, SH = ACC["constants"], ACC["constants"]["short"]
+        pc = lambda m: "—" if not m else f"{tm(m['pct'], 1, '%', sign=True)} ({m['rag']})"
+        n0 = lambda v: tm(v)
+        sg = lambda v: "n/a" if v is None else tm(v, sign=True)
+        clo = lambda a: "—" if not a or not a.get("closest") else " = ".join(SH[s] for s in (a.get("closest_tied") or [a["closest"]]))
+
+        def nb_txt(tech):    # v1.8.1 (F1): LA-level geographies without a DFES baseline, with the types affected and why (missing / zero)
+            xs = []
+            for g, ts in sorted(ACC[tech].get("la", {}).items()):
+                hit = [(ty, e.get("baseline")) for ty, e in ts.items() if e.get("status") == "no_dfes_baseline"]
+                if hit:
+                    xs.append(f"{la_names.get(g, g)} ({g}: {', '.join(ty for ty, _ in hit)}; {'/'.join(sorted({b or 'missing' for _, b in hit}))})")
+            return "; ".join(xs) or "none"
+
+        def net_tab(tech):
+            rows = []
+            for g in ("UKPN Total", "EPN", "LPN", "SPN"):
+                e = ACC[tech]["dno"][g]["Total"]
+                for T, a in sorted((e.get("at") or {}).items()):
+                    rows.append(f"| {g} | {T}{' (forecasts interpolated)' if a.get('interpolated_forecasts') else ''} | {n0(e.get('dfes0'))} | "
+                            + (f"{sg(e.get('c1_minus_dfes0'))} | " if tech == "ev" else "") + f"{n0(a['actual'])} | "
+                                + " | ".join(f"{n0((a['series'][s] or {}).get('forecast'))} | {n0((a['series'][s] or {}).get('variance'))} | {pc(a['series'][s])}" for s in ("dfes", "ht", "htb"))
+                                + f" | {clo(a)} | {a['laep_effect']} | {a['tresp_effect']} |"
+                                + (" " + " / ".join("—" if not a["series"][s] or a["series"][s].get("add_ratio") is None else tm(a['series'][s]['add_ratio'], 2) for s in ("dfes", "ht", "htb")) + " |" if tech == "hp" else ""))
+            head = ("| Area | Date | DFES 31 Mar 2025 (start) | " + ("C1 − DFES at 31 Mar 2025 | Actual (published C1) | " if tech == "ev" else "Actual | ")
+                    + " | ".join(f"{SH[s]} | actual − {SH[s]} | % {SH[s]}" for s in ("dfes", "ht", "htb"))
+                    + " | Closest | LAEP effect (HT vs HTB) | tRESP effect (DFES vs HT) |" + (" Actual ÷ forecast additions (DFES / HT / HTB) |" if tech == "hp" else ""))
+            return head + "\n|" + "---|" * (head.count("|") - 1) + "\n" + "\n".join(rows)
+
+        def laep_tab(tech):
+            O = ACC["overview"][tech]
+            rows = []
+            ev = tech == "ev"
+            for r in O["rows"]:
+                sp = r.get("split") or {}
+                rows.append(f"| {r['laep']}{' †' if r['excluded'] else ''} | {r['informed']}{' (control)' if r['control'] else ''} | {n0(r['actual'])} | "
+                            + (f"{sg(r.get('c1_minus_dfes0'))} | " if ev else "")
+                            + " | ".join(pc((r['series'] or {}).get(s)) for s in ("dfes", "ht", "htb")) + f" | {clo(r)} | {r['laep_effect']} | {r['tresp_effect']} | "
+                            + " | ".join(pc((sp.get('series') or {}).get(s)) for s in ("dfes", "ht", "htb")) + f" | {clo(sp)} | {sp.get('laep_effect', '—')} | {sp.get('tresp_effect', '—')} |")
+            head = (f"| LAEP | Informed DFES | {'Actual (published C1)' if ev else 'Actual'} | " + ("C1 − DFES at 31 Mar 2025 | " if ev else "")
+                    + "% DFES 2026 | % HT | % HTB | Closest | LAEP effect | tRESP effect | "
+                    "Area-split % DFES 2026 | Area-split % HT | Area-split % HTB | Closest (area-split) | LAEP effect (area-split) | tRESP effect (area-split) |")
+            s = O["summary"]
+            share = lambda x, n: f"{x} of {n} ({100 * x / n:.0f}%)" if n else "—"
+            ce = lambda d, k: (f"closer {d['ht_closer']} · equal {d['equal']} · further {d['ht_further']}" + (f" · n/a {d['unavailable']}" if d['unavailable'] else "")) if k == "laep" else \
+                (f"closer {d['dfes_closer']} · equal {d['dfes_equal']} · further {d['dfes_further']}" + (f" · n/a {d.get('dfes_unavailable', 0)}" if d.get('dfes_unavailable') else ""))
+            summ = "\n".join(f"| {lab} | {s[g]['n']} | {ce(s[g]['raw'], 'laep')} | {ce(s[g]['split'], 'laep')} | "
+                             f"{ce(s[g]['raw'], 'tresp')} | {ce(s[g]['split'], 'tresp')} |"
+                             for g, lab in (("all", "All LAEPs counted"), ("informed", "Informed DFES = Yes"), ("control", "Control (Informed DFES = No)")))
+            tae = "\n".join(f"| {lab} | " + " | ".join(n0(O['total_abs_error'][b][x]) for x in ("dfes", "ht", "htb")) + " |" for b, lab in (("raw", "HT / HTB rebased"), ("split", "Area-split test")))
+            k = O["scaling"]
+            return (head + "\n|" + "---|" * (head.count("|") - 1) + "\n" + "\n".join(rows)
+                    + "\n\n| Group | LAEPs | LAEP effect: HT vs HTB (HT / HTB rebased) | LAEP effect (area-split) | tRESP effect: DFES vs HT (HT rebased) | tRESP effect (area-split) |\n|---|---|---|---|---|---|\n" + summ
+                    + "\n\n| Total absolute error over counted LAEPs | DFES 2026 | HT | HTB |\n|---|---|---|---|\n" + tae
+                    + f"\n\nArea-split scaling k (sum over {k['dfes']['las']} UKPN LAs of actual additions ÷ forecast additions): "
+                    + ", ".join(f"{SH[x]} {k[x]['k']:.3f}" for x in ("dfes", "ht", "htb") if k[x]["k"] is not None)
+                    + f". Every forecast above the actual in {O['all_forecasts_above']} of {s['all']['n']} counted LAEPs.")
+        acc_md = f"""## Forecast accuracy and the common DFES 31 March 2025 baseline (review build {bm.get('version', '')}; approved by the user 2026-12-08; EV option B approved 2026-12-10)
+Series (user definitions): **{AC['key']['dfes']}**; **{AC['key']['ht']}**; **{AC['key']['htb']}**. HT vs HTB = the effect of LAEP data;
+DFES vs HT = the effect of tRESP. {AC['key']['sens']}. {AC['key']['smmt']}. {AC['key']['actual']}.
+
+- **Common baseline (methodology change, approved):** for EV and Heat Pump, at every geography (Network, LA, LAEP) and type, HT and HTB are
+  rebased to the DFES 31 March 2025 value of the same geography and type: rebased(t) = DFES(t0) + (series(t) − series(t0)), t0 = 31 March 2025.
+  DFES and the ED3 sensitivities are unchanged (already DFES-based); the heat pump actual is already DFES 31 March 2025 stock + installations.
+  Without a DFES 31 March 2025 value — or with a DFES 31 March 2025 value of **zero** (Review v1.8.1, approved 2026-12-10) — nothing is rebased
+  or plotted ("no DFES baseline"; never zero), there is no accuracy comparison and the area is left out of the area-split scaling (its stock is
+  not counted as additions). "{AC['rebase_note']}" The page has an
+  "HT / HTB rebased (default) / as published" switch; cards and the overview always use the rebased HT / HTB.
+- **No DFES baseline in this build** (missing or zero DFES 31 March 2025 value; LA level, types affected): EV {nb_txt('ev')}. Heat Pump {nb_txt('hp')}.
+  Per fuel / HP Type and level: `build_manifest.json` → `accuracy.no_dfes_baseline`.
+- **EV actual (Review v1.8, option B, approved by the user 2026-12-10):** at every level and fuel the 31 March 2025 point is the DFES 31 March 2025
+  value of that geography / fuel (none where it is missing or zero: the line starts at the first published C1 value); every later point is the
+  **published** C1 value (excluding buses / HGVs) with no offset; the SMMT nowcast is published too. Page note: "{AC.get('ev_note', '')}"
+  (C1 − DFES value per geography in the chart note, hover and card; the June 2025 step is annotated; positive = the first-quarter step is
+  larger than C1 growth alone, negative = smaller).
+  Without a DFES 31 March 2025 value: "{AC.get('ev_no_dfes_note', '')}" Accuracy cards and the LAEP overview compare the published EV actual with
+  DFES / rebased HT / rebased HTB (area-split test scales to the sum of the published actuals). **{AC.get('ev_variance_caveat', '')}**
+  Each LAEP row of the overview shows its own C1 − DFES value and caveat.
+  Network C1 − DFES at 31 March 2025: {', '.join(f"{g} {sg(ACC['ev']['dno'][g]['Total'].get('c1_minus_dfes0'))}" for g in ('UKPN Total', 'EPN', 'LPN', 'SPN'))}.
+- **Accuracy cards** (EV and Heat Pump; Solar PV and EV chargers keep their cards — Solar PV has DFES bands only and no HT / HTB, chargers have no
+  forecast): actual, and for DFES 2026, HT and HTB the rebased forecast, actual − forecast and % = (actual − forecast) ÷ forecast (negative =
+  forecast above actual) with RAG green ≤ {AC['rag']['green']}%, amber ≤ {AC['rag']['amber']}%, red > {AC['rag']['amber']}% (**{AC['rag']['label']}**); closest
+  forecast (lowest |%|; ties within {AC['equal_tol_pp']} pp shown together); LAEP effect (green = HT closer than HTB, red = further, grey = equal /
+  unavailable) and tRESP effect (DFES vs HT). Dates: 31 March 2026; EV also the latest C1 quarter ({', '.join(AC['ev_dates'][1:]) or 'none'}) against
+  interpolated monthly forecasts (labelled). Heat pump: the actual is DFES 31 March 2025 stock + provisional FY 2025/26 installations (Policy B), so
+  the comparison is effectively FY installations vs forecast additions; cards also show actual additions ÷ forecast additions.
+- **Area-split test** (LAEP overview): each forecast's additions since 31 March 2025 are scaled so their sum over the UKPN local authorities with data
+  equals the actual additions there; the scaled forecast is then compared with the actual (removes the level bias; tests the geographic split).
+- **LAEP overview tab:** 14 LAEPs; summary counts of closer / equal / further for the LAEP effect (HT vs HTB) and the tRESP effect (DFES vs HT);
+  **Hounslow LAEP excluded from the counts** ({next(iter(ACC['overview']['ev']['excluded'].values()), '')}); LAEPs whose
+  "Informed DFES" flag is No (Peterborough, West London, Hounslow) are the control group. Coverage: {cov_text}
+- **Caveats:** one year of overlap (31 March 2025 start and 31 March 2026; EV also quarterly C1); where every forecast overshoots, "closest"
+  favours the lowest forecast; DFES 2026 was published in March 2026 (close to a nowcast at 31 March 2026); heat pump actuals are provisional;
+  EV actuals exclude buses and HGVs while the DFES EV stock includes motorcycles, taxis and PHVs; {AC.get('ev_variance_caveat', '')} Solar PV
+  and chargers are not assessable.
+- Figures: `data_manager/review_accuracy.py` (unit-tested; embedded), recomputed independently by `review_data_qa` and compared with the rendered
+  cards and tables by the browser test.
+
+### EV vehicles (BEV + PHEV) — network
+{net_tab('ev')}
+
+### Heat pumps (domestic incl. hybrids) — network
+{net_tab('hp')}
+
+### EV vehicles — LAEPs at 31 March 2026 († excluded from counts)
+{laep_tab('ev')}
+
+### Heat pumps — LAEPs at 31 March 2026 († excluded from counts)
+{laep_tab('hp')}
+"""
     prov = "; ".join(f"{r.period} ({r.flags})" for r in per[per.status == "PROVISIONAL"].itertuples())
     cprov = "; ".join(f"{r.period} ({r.flags})" for r in cper[cper.status == "PROVISIONAL"].itertuples())
+    mpan_m = [pd.Timestamp(p + "-01").strftime("%B %Y") for p in per[per["flags"].fillna("").astype(str).str.contains("MCS_MPAN_UNUSABLE")].period]
+    mpan_txt = (" and ".join(mpan_m) + " MCS MPANs unusable") if mpan_m else "No month with unusable MCS MPANs"
+    # ---------------------------------------------------------------- months after March 2026 (candidates spanning several financial years)
+    lat = bm.get("hp_later_fy_dfes_openings") or {}
+    lat_rows = "\n".join(f"| {g} | {r['anchor_date']} | {r['dfes_opening']:,.0f} | "
+                         + (f"{r['review_position']:,.0f} | {tm(r['dfes_minus_review'], sign=True)} |" if r.get("review_position") is not None else "n/a | n/a |")
+                         for g, rs in (lat.get("dno") or {}).items() for r in rs if r.get("dfes_opening") is not None)
+    multi_fy = (f"""## Months after March 2026 (candidates spanning several financial years; review build {bm.get('version', '')})
+- Data run to: Heat Pump {cut.get('hp_actual')}, Solar PV {cut.get('solar_actual')}, EV chargers {cut.get('chargers_actual')}, EV C1 {cut.get('ev_actual')}
+  (SMMT nowcast {cut.get('ev_nowcast')}). Monthly charts run from April 2025 to those months; provisional months are listed below and in the page note.
+- **Cumulative lines are one continuous total from 1 April 2025.** The publication files carry financial-year-to-date cumulative columns and,
+  for heat pumps, a DFES opening per financial year (the DFES stock at 31 March of that year's start). The review page adds each later year to the
+  previous years' closing totals, so nothing resets in April. The Heat Pump installed position stays anchored at the **DFES 31 March 2025 stock
+  only** plus every installation since April 2025; it is never re-anchored to a later DFES 31 March value (that would put a step in the line).
+  The later DFES openings are reported below as a diagnostic only.
+- **FY figures stay FY 2025/26** (KPI cards, Actual vs DFES, QA totals, the heat pump sensitivity baseline at 31 March 2026). Each later financial
+  year the data reach gets one extra "FY ... to Date" card (sum of its months to the latest month). Solar PV's DFES <=4 kW band reference
+  accumulates each year's band uptake / 12 per month over the same months; it remains a reference for a different population.
+- EV is unchanged (C1 actuals and SMMT nowcast, buses and HGVs excluded; Network start = DFES 31 March 2025 stock as published).
+
+| Heat Pump area | DFES stock at | DFES value (not used) | Review position at the same date | DFES minus review |
+|---|---|---|---|---|
+{lat_rows or '| (single financial year: no later DFES openings) | | | | |'}
+
+UKPN Total uses the network-level DFES values; EPN / LPN / SPN the source-modelled ones. The review position is the DFES 31 March 2025 stock plus
+gross notified installations (Policy B), so the difference mixes model and data
+differences and is not a reconciliation. LA / LAEP values: `hp_later_fy_dfes_openings.csv`.
+""")
     st = bt.get("selftest") or {}
     # ---------------------------------------------------------------- EV exclusion (review builds only, approved 2026-12-03)
     evb = bm.get("ev_bodytype") or {}
@@ -220,8 +383,11 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
 - Provisional SMMT nowcast `{smmt.get('candidate_id')}` (baseline {smmt.get('baseline_period')}, to {smmt.get('latest_nowcast_month')}); shown as provisional.
   {'The buses and HGVs of the baseline period are subtracted from every nowcast month (held flat; the nowcast is not split by body type).' if ev_nc.get('state') == 'adjusted' else 'Not shown by the page (stale baseline): unchanged.'}
 - Forecasts: DFES / UKPN Holistic Transition trajectories as published (not changed).
-- **Network starting point:** {anchor_note} At Network level (UKPN Total, EPN, LPN, SPN) the EV charts start on 31 March 2025 from that
-  DFES value ({anchor_txt}); LA and LAEP charts start from their C1 31 March 2025 actual (buses and HGVs excluded as above).
+- **Starting point at every level (Network, LA, LAEP):** {anchor_note} Every EV chart starts on 31 March 2025 from the DFES value of the
+  selected geography and fuel ({anchor_txt} at Network level; from Review v1.8, option B, approved 2026-12-10, LA and LAEP charts too); every
+  later point is the published C1 value (no offset), so the first-quarter change includes the C1 − DFES difference at 31 March 2025 (positive =
+  a larger first-quarter step). HT and HTB are rebased to the DFES 31 March 2025 value. Where that DFES value is missing or zero (Review
+  v1.8.1) there is no DFES baseline: no 31 March 2025 point (the line starts at the first published C1 value), no rebasing, no comparison.
 - **Split source:** {evb.get('source') or 'not recorded'} Split QA: {evb.get('qa_summary') or 'n/a'}.
 - The embedded copies of the `dashboard_comparison_*` files carry **no EV rows** (the page reads EV only from the adjusted integration
   files); their non-EV rows are byte-identical.
@@ -230,6 +396,12 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
 - Candidate `{mid}`: MCS + LCT Register (Connected only), Policy B: LCT records not confirmed as MCS duplicates are counted; confirmed
   duplicates counted once with MCS preferred; 183-day matching on MPAN + postcode + technology; uncertain matches kept and quantified.
 - FY 2025/26: **{int(hpB.installs.sum()):,}** installations (EPN {int(hpB[hpB.dno=='EPN'].installs.sum()):,}, LPN {int(hpB[hpB.dno=='LPN'].installs.sum()):,}, SPN {int(hpB[hpB.dno=='SPN'].installs.sum()):,}); uncertain matches {int(hpB.from_lct_possible.sum()):,}.
+- **{HP_PROV}** (D4, approved by user 2026-12-08.)
+- Approved by user 2026-12-08: **repeat LCT heat pump notifications count once, never zero** (D2: same MPAN, installation date and rating,
+  de-duplicated only among rows that would otherwise be counted; the first such row in register order is kept; {hp_rep.get('removed', 0):,} rows removed before matching, {hp_rep.get('removed_ukpn_connected_in_months', 0):,} of them UKPN Connected in the
+  candidate months), and **LCT Register rows imported from MCS (MCS_IMPORT) are never counted as LCT additions** (D3, Heat Pump and Solar PV,
+  every policy; they would have added {', '.join(f'{t} {n:,}' for t, n in sorted((mi_ex.get('would_count_policy_b') or {}).items())) or 'none'} to Policy B over the candidate months). They are
+  removed before the policy matching; their MCS match rate (separate diagnostic pass) is reported for information only.
 - **Reporting assumption: all Heat Pump actual installations are reported as domestic heat pump installations.** This is a project-specific
   reporting convention, not a verified source-level classification: the source records keep their own fields (MCS installation type includes
   Domestic and Commercial; MCS has no hybrid category) and nothing is removed, split or re-counted. The Domestic / Hybrid selector applies to
@@ -239,8 +411,9 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   (unrounded)', Holistic Transition), domestic and hybrid separately, for every year 2024-2050, and for the UKPN 31 March 2025 stock
   ({hpc.get('opening_2025_03_31', 0):,.1f}). The workbook gives **no EPN / LPN / SPN totals**, so licence areas, LAs and LAEPs keep the source-modelled
   (LSOA) values; the UKPN control is not redistributed and no local value is imputed. Differences are reported in QA_REPORT.md.
-- **Actual vs DFES:** shown side by side (FY installations and DFES FY uptake), with no percentage and no Ahead / Behind. After the domestic
-  relabelling the regulatory year (April-March) and the annual-flow basis match, but the measures are still not fully equivalent: actuals are
+- **Actual vs DFES:** until Review v1.6 shown side by side with no percentage; from Review v1.7 (approved 2026-12-08) the accuracy cards show
+  % variance against DFES 2026, HT and HTB on the common DFES 31 March 2025 baseline (see "Forecast accuracy" below; no Ahead / Behind wording). The
+  measures are still not fully equivalent: actuals are
   gross notified installations (MCS plus LCT records not confirmed as duplicates; the domestic label is an assumption and hybrids cannot be
   identified), DFES uptake is a change in modelled stock (domestic heat pumps incl. hybrids); local DFES excludes LSOAs the heating model does
   not cover while actuals include them; and actuals are allocated by the majority-licence lookup.
@@ -255,7 +428,7 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   values; EV and NESO / UKPN lines at UKPN Total are EPN + LPN + SPN. Solar PV shows the DFES 2026 Holistic Transition rooftop **<= 4 kW** and
   **4-150 kW** bands in MW (DFES size bands, not domestic or G98 classifications; aggregated from the workbook's LSOA values with the shared
   lookup, matching the network-level totals within 0.1 kW). EV chargers: no comparable long-term forecast (DFES forecasts vehicles).
-- **Heat Pump Sensitivity — 45% of DFES Annual Uptake** (illustrative, not a DFES scenario; Review v1.4): S(FY 2025/26) = the dashboard's
+- **ED3 submitted sensitivity — Heat Pump, 45% of DFES annual additions** (the sensitivity submitted for ED3; not a DFES scenario; Review v1.4, relabelled v1.7): S(FY 2025/26) = the dashboard's
   estimated installed heat pump stock at 31 March 2026 = DFES 31 March 2025 stock + installations in FY 2025/26 (the installed-position value;
   an actual-based estimate, not a stock census); S(y) = S(y-1) + 0.45 x (DFES(y) - DFES(y-1)) to FY 2032/33, each year's uptake spread over 12
   equal months. UKPN Total uses the network-level DFES stock and increments; licence areas, LAs and LAEPs their source-modelled values; areas
@@ -271,7 +444,7 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   run past March 2026. EV overlays show the delayed sensitivity over the displayed period (no additional EVs before April 2027). The full
   sensitivities to March 2033 and the long-term forecasts to FY 2050/51 are in their own charts. Annual charts, tables and overlays use the
   same embedded values (data_manager/review_forecasts.py).
-- **EV Sensitivity — Two-Year Delay in Uptake** (illustrative, not a DFES scenario): S(FY 2024/25) = DFES stock at 31 March 2025; no additions
+- **ED3 submitted sensitivity — EV two-year delay in uptake** (the sensitivity submitted for ED3; not a DFES scenario): S(FY 2024/25) = DFES stock at 31 March 2025; no additions
   in FY 2025/26 and FY 2026/27; from FY 2027/28 the DFES annual addition of two years earlier (FY 2027/28 receives the DFES FY 2025/26 addition)
   to FY 2032/33. BEV and PHEV separately; no C1 actuals or SMMT nowcast are used.
 - Both sensitivities use DFES 2026 Holistic Transition, the only DFES scenario in the dashboard's forecast files (the DFES workbooks also hold
@@ -302,8 +475,8 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
 ## EV Chargers (new review candidate `{cid}`)
 | Series | Unit | FY 2025/26 (UKPN) |
 |---|---|---|
-| Domestic notified chargers (LCT Register, Domestic property, Connected) | chargers (devices) | **{int(pvs.loc['PRIVATE_DOMESTIC','chargers']):,}** |
-| Non-domestic or unknown-property notified chargers | chargers | {int(pvs.loc['PRIVATE_NONDOMESTIC_OR_UNKNOWN','chargers']):,} |
+| Domestic notified chargers (LCT Register, Connected; Property_Type Domestic, or blank with rating <= 7.6 kW or unknown) | chargers (devices) | **{int(pvs.loc['PRIVATE_DOMESTIC','chargers']):,}** |
+| Non-domestic or unknown-property notified chargers (incl. blank Property_Type above 7.6 kW) | chargers | {int(pvs.loc['PRIVATE_NONDOMESTIC_OR_UNKNOWN','chargers']):,} |
 | V2G (bidirectional) chargers | chargers | {int(pvs.loc['V2G','chargers']) if 'V2G' in pvs.index else 0:,} |
 | Public devices first listed on ZapMap | devices | {int(fy(fl).devices_first_listed.sum()):,} |
 | Public connectors first listed on ZapMap | connectors | {int(fy(fl).connectors_first_listed.sum()):,} |
@@ -312,6 +485,13 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
 - The live dashboard's EV Charger series added LCT notifications (<= 7.6 kW) and ZapMap **connectors** into one count (FY 60,931). The review
   build replaces it with domestic notified chargers and shows public charging as separate traces in its own units.
 - Legacy 7.6 kW cut-off removed: {int(pvs.loc['PRIVATE_DOMESTIC','above_7_6kw']):,} domestic chargers above 7.6 kW (3-phase 11 / 22 kW) are now kept.
+- **Blank property type (D1, approved by user 2026-12-08):** a Connected charger whose Property_Type is blank is domestic when its rating is
+  7.6 kW or less or unknown, otherwise non-domestic; "Domestic" and "Non Domestic" are used as recorded and any other value (e.g. "Unknown")
+  stays non-domestic / unknown. FY 2025/26 (UKPN) domestic by route: Property_Type Domestic {rt('PROPERTY_TYPE_DOMESTIC'):,}; blank, <= 7.6 kW
+  {rt('BLANK_RATING_LE_7_6KW'):,}; blank, rating unknown {rt('BLANK_RATING_UNKNOWN'):,}. Non-domestic: blank, > 7.6 kW {rt('BLANK_RATING_ABOVE_7_6KW'):,};
+  Non Domestic {rt('PROPERTY_TYPE_NON_DOMESTIC'):,}; other {rt('PROPERTY_TYPE_OTHER'):,}. Over the whole candidate {dcl.get('blank_share', 0):.1%} of counted
+  Connected chargers have a blank Property_Type; the domestic share is {dcl.get('domestic_share', 0):.1%} (Property_Type Domestic alone:
+  {dcl.get('domestic_share_property_type_only', 0):.1%}).
 - **Notifications, not verified devices.** The domestic series counts LCT Register notifications (Connected). In FY 2025/26 (UKPN) there were
   {dedup['connected_domestic_records']:,} Connected domestic notifications: {dedup['same_meter_date_rating_removed']:,} repeated an earlier one exactly
   (same meter number, installation date and rating) and are counted once, leaving **{dedup['counted']:,}**. Of these, {dedup['later_repeat_at_same_meter_counted']:,}
@@ -325,6 +505,8 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   listed** in that month (not installed); the file is a snapshot listed at {cman['zapmap']['latest_added'][:10]}, removed devices are absent, and
   months after the snapshot are blank (not zero).
 
+{acc_md}
+{multi_fy}
 ## Vintages and provisional periods
 - MCS sources {mman['months'][0]} to {mman['months'][-1]}; LCT Register vintage {mman['lct_register']['latest_modified']}; ZapMap snapshot {cman['zapmap']['latest_added'][:10]}.
 - Heat Pump / Solar provisional months: {prov}.
@@ -333,12 +515,15 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
 ## Outstanding limitations
 - 378 MCS records in UKPN postcode districts still have unmatched postcodes (listed, not counted).
 - DFES 2026 heating model coverage (QA_REPORT.md, "Heat Pump DFES controls and coverage"); DFES 2026 solar shows an unusual EPN step (with the DFES team).
-- December 2025 MCS MPANs unusable (duplicates there matched on postcode, date and capacity only).
+- {mpan_txt} (duplicates there matched on postcode, date and capacity only).
 - ZapMap: {cman['zapmap']['scope'].get('POSTCODE_NOT_IN_LOOKUP', 0):,} connectors (mostly Scotland / Northern Ireland) have postcodes outside the England / Wales lookup; GB-wide file filtered to UKPN by postcode.
 - LSOA view (review only): main series only (public charging, LCT G98 and DFES 4-150 kW lines are shown at Network, LA and LAEP levels); no EV
   vehicle data at LSOA.
-- LAEPs cover {bm.get('laep_las', 62)} of {bm.get('ukpn_las', 121)} UKPN local authorities: LAEP figures are not comparable with UKPN totals and are never shown as a share of them.
-- Repeat-notification rule for chargers (same MPAN, date and rating = one charger) is an assumption for review.
+- LAEP coverage: {cov_text} LAEP figures are not comparable with UKPN totals and are never shown as a share of them.
+- Repeat-notification rule for chargers (same MPAN, date and rating = one charger) is an assumption for review; status is not part of the
+  charger key: where the first row in register order is not Connected, the repeat is not counted. Heat pumps (D2, approved 2026-12-08) count
+  a repeat once, never zero: only rows that would otherwise be counted (Connected, UKPN, valid date, not MCS_IMPORT) are de-duplicated.
+- {HP_PROV}
 
 ## Data classification
 Internal - UK Power Networks. Contains aggregated counts derived from the LCT Register (internal connection notifications), MCS installation
@@ -354,6 +539,9 @@ audience or publish without the separate approvals and licence checks.
                      for c in st.get("checks", []))
     shots = "\n".join(f"| {s['view']} | `browser_test/{s['file']}` | {'ready' if s.get('ready') else 'NOT READY'}{' / ' + s['error'] if s.get('error') else ''} | {' · '.join((s.get('kpis') or [])[:4])[:220]} |"
                       for s in bt.get("screenshots", []))
+    lay_rows = "\n".join(f"| {r['viewport']} | {r['view']} | {'PASS' if r['ok'] else 'FAIL'} | {len(r.get('charts') or [])} | "
+                         f"{'; '.join(c['id'] + ': ' + ', '.join(c['overlaps']) for c in r.get('charts') or [] if c.get('overlaps')) or 'none'} | "
+                         f"{', '.join('`browser_test/' + f + '`' for f in r.get('screenshots') or [])} |" for r in bt.get("layout") or [])
     qa = f"""# QA report (review build)
 
 Output `dashboard_review.html`: {out['bytes']:,} bytes, SHA-256 `{out['sha256']}`; {bm['embedded_uncompressed_bytes']:,} bytes of data embedded (gzip).
@@ -390,6 +578,14 @@ Output `dashboard_review.html`: {out['bytes']:,} bytes, SHA-256 `{out['sha256']}
 
 Full per-case results (KPI text, chart titles, trace names, point counts and sums): `browser_test/browser_test_results.json`.
 
+### Legend / axis layout check (Review v1.7, A2)
+Plotly's rendered DOM boxes (legend vs plot area, x / y tick labels and axis titles; legend and tick labels inside the chart) at each viewport;
+125% zoom on a 1366 x 768 screen is emulated as a 1093 x 614 CSS-pixel viewport at device scale factor 1.25.
+
+| Viewport | View | Result | Charts | Overlaps | Screenshots |
+|---|---|---|---|---|---|
+{lay_rows or '| (browser layout check not run) | | | | | |'}
+
 ## Long-term forecasts and sensitivities (values embedded in the page)
 {lt_tabs}
 
@@ -402,7 +598,7 @@ provides no EPN / LPN / SPN totals. Differences are not reconciled or allocated.
 |---|---|---|---|---|---|---|---|---|---|
 {ctab}
 
-LAEPs cover {bm.get('laep_las', 62)} of {bm.get('ukpn_las', 121)} UKPN local authorities, so the LAEP sum is a subset.
+LAEP coverage: {cov_text} The LAEP sum is therefore a subset of UKPN.
 
 Heat pump model coverage (source evidence, Phase 21C investigation; no values imputed, no zeros substituted):
 - {len(omit)} UKPN LSOAs (100% UKPN customer share) have no output from the DFES 2026 domestic heating model (one blank-parameter row per
@@ -422,17 +618,27 @@ Mark each item Agree / Comment. Note the technology, area and month for anything
 1. [ ] The "INTERNAL UKPN TEST BUILD — NOT LIVE" banner, vintages and provisional months are clear.
 2. [ ] EV vehicles: C1 actuals and the SMMT provisional nowcast exclude buses and HGVs (lower than the live dashboard by the excluded
        amounts in QA_REPORT.md); forecasts unchanged. The note "{ev_note}" is clear.
-3. [ ] Heat Pump: installations reported as "domestic heat pump installations" (reporting convention), with Actual vs DFES shown side by side
-       (no percentage, no Ahead / Behind), is acceptable.
+3. [ ] Heat Pump: installations reported as "domestic heat pump installations" (reporting convention); the accuracy cards (actual = DFES
+       31 March 2025 stock + provisional FY 2025/26 installations, % variance against DFES 2026 / HT / HTB, actual ÷ forecast additions) read clearly.
 4. [ ] Heat Pump: UKPN Total DFES lines use the DFES 2026 network-level totals; EPN / LPN / SPN, LA and LAEP lines use the source model's local
        values. Areas without a DFES series (North Northamptonshire, Chichester) read clearly.
 5. [ ] Solar PV: all MCS installations as "domestic rooftop" (kWp DC), LCT G98 additions shown separately (kW AC), DFES bands as references.
 6. [ ] EV Chargers: domestic charger notifications (de-duplicated) as the main series; public charging as ZapMap devices / EVSEs / connectors
        / locations, first listed, snapshot {cman['zapmap']['latest_added'][:10]}.
 7. [ ] Spot-check at least one LA, one LAEP and one LSOA you know well.
-7a. [ ] Long-Term Forecast to 2050 (EV, Heat Pump, Solar PV) and the two illustrative sensitivities (Heat Pump 45% of DFES annual uptake;
+7a. [ ] Long-Term Forecast to 2050 (EV, Heat Pump, Solar PV) and the two ED3 submitted sensitivities (Heat Pump 45% of DFES annual additions;
         EV two-year delay) are clear and clearly separate from official DFES scenarios.
-8. [ ] Anything missing that you need before a publication decision.
+7b. [ ] Review v1.7: short legend names (Actual, DFES 2026, HT, HTB, SMMT nowcast, ED3 sensitivity) with the series key and hover descriptions;
+        no legend / axis overlap on your screen (also at 125% zoom); selector tooltips.
+7c. [ ] Review v1.8 / v1.8.1: EV actual = published C1 after a DFES 31 March 2025 start (the first-quarter change includes the C1 − DFES
+        difference at 31 March 2025, signed; note, hover and annotation show it per area); HT / HTB start at the DFES 31 March 2025 value ("HT / HTB
+        rebased", default; "as published" switch). Areas with a missing or zero DFES 31 March 2025 value (e.g. North Northamptonshire, Chichester)
+        show no 31 March 2025 point and "no DFES baseline".
+7d. [ ] Review v1.7: accuracy cards (EV, Heat Pump) — % variance, RAG (provisional thresholds), closest forecast, LAEP effect (HT vs HTB) and
+        tRESP effect (DFES vs HT) — and the "LAEP accuracy overview" tab (Hounslow excluded, control group, area-split test, caveats).
+8. [ ] Months after March 2026 (if present): cumulative lines continue without a step or reset in April 2026; FY 2025/26 cards plus the
+       "FY ... to Date" card read clearly (see "Months after March 2026" in METHODOLOGY_AND_LIMITATIONS.md).
+9. [ ] Anything missing that you need before a publication decision.
 """
     for n, t in (("README_REVIEW.md", readme), ("METHODOLOGY_AND_LIMITATIONS.md", meth), ("QA_REPORT.md", qa), ("REVIEW_CHECKLIST.md", chk)):
         with open(os.path.join(out_dir, n), "w", encoding="utf-8", newline="\n") as f:

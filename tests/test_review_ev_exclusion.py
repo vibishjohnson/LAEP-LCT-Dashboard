@@ -24,6 +24,15 @@ PERIODS = ["2026-03", "2026-06"]
 BODY = ["Buses", "Cars", "HGV", "Motorcycles", "Other", "UNALLOCATED", "Vans"]
 LAS = {"E07000001": ("EPN", "LAEP1"), "E09000001": ("LPN", "LAEP2"), "E06000001": ("SPN", None)}
 C1_SHA = "c" * 64
+V_SHA = "7" * 64          # VEH0142 input of the synthetic splits (the "current" VEH0142 unless a test says otherwise)
+CURRENT_VEH = {"source": "FALLBACK", "path": "ev/VEH0142.csv", "sha256": V_SHA, "label": None, "quarter": None}
+STAGED_VEH = {"source": "STAGED", "path": "canonical.csv", "sha256": "8" * 64, "label": "VEH0142-2026Q2-v1", "version_id": 1, "quarter": "2026 Q2"}
+
+
+@pytest.fixture(autouse=True)
+def current_veh0142(monkeypatch):
+    """The VEH0142 the split builder would resolve now: the synthetic splits' own input unless a test changes it."""
+    monkeypatch.setattr(EX, "current_veh0142", lambda registry_root=None: CURRENT_VEH, raising=False)
 
 
 def _sha(b):
@@ -62,7 +71,7 @@ def _split_frames():
     return {"dno": dno, "la": la, "laep": lp}
 
 
-def make_split(c1_ws, c1_sha=C1_SHA, qa_ok=True, tweak=None, sid="EVBT-202606-0123456789ab", created="2026-12-03T09:00:00Z"):
+def make_split(c1_ws, c1_sha=C1_SHA, qa_ok=True, tweak=None, sid="EVBT-202606-0123456789ab", created="2026-12-03T09:00:00Z", veh_sha=V_SHA):
     """A sealed split folder as data_manager.ev_bodytype writes it (manifest seal, file hashes, QA)."""
     d = os.path.join(str(c1_ws), EB.SUBDIR, sid)
     os.makedirs(d)
@@ -74,7 +83,9 @@ def make_split(c1_ws, c1_sha=C1_SHA, qa_ok=True, tweak=None, sid="EVBT-202606-01
         p = os.path.join(d, EB.OUTPUT_FILES[k])
         f.to_csv(p, index=False, lineterminator="\n")
         files[EB.OUTPUT_FILES[k]] = EB.sha256_file(p)
-    m = {"schema": EB.SCHEMA, "split_id": sid, "created_at": created, "inputs": {"c1_lsoa": {"path": "x", "sha256": c1_sha}},
+    m = {"schema": EB.SCHEMA, "split_id": sid, "created_at": created,
+         "inputs": {"c1_lsoa": {"path": "x", "sha256": c1_sha}, "veh0142": {"path": "ev/VEH0142.csv", "sha256": veh_sha}},
+         "veh0142": {"source": "FALLBACK", "sha256": veh_sha, "latest_quarter": "2026 Q1"},
          "c1_release": {"release_id": "R-TEST"}, "qa": {"passed": 9 if qa_ok else 8, "failed": 0 if qa_ok else 1, "total": 9, "all_passed": qa_ok},
          "files_sha256": files, "periods": PERIODS}
     m["seal_sha256"] = EB.seal(m)
@@ -232,6 +243,72 @@ def test_newest_valid_skips_stale_and_failed(tmp_path):
     make_split(ws, sid="EVBT-202606-000000000003", created="2026-12-03T00:00:00Z", qa_ok=False)         # newest, failed QA
     assert EX.newest_valid(str(ws), C1_SHA) == "EVBT-202606-000000000001"
     assert EX.newest_valid(str(ws), "f" * 64) is None
+
+
+# ------------------------------------------------------------------ 2026-12-07: a split is current only for the VEH0142 the builder resolves now
+def test_split_is_stale_when_a_newer_veh0142_is_staged(tmp_path, monkeypatch):
+    from data_manager import review_status as RS
+    from tests.test_review_status import _FakeStore, _sealed_charger, _sealed_mcs
+    ws = tmp_path / "c1ws"
+    sid, _ = make_split(ws)
+    assert EX.validate_split(sid, str(ws), C1_SHA, CURRENT_VEH)["split_id"] == sid
+    with pytest.raises(EX.ExclusionError, match="stale – newer VEH0142 staged, rebuild split") as e:
+        EX.validate_split(sid, str(ws), C1_SHA, STAGED_VEH)
+    assert "VEH0142-2026Q2-v1" in str(e.value) and "/c1-refresh" in str(e.value)
+    with pytest.raises(EX.ExclusionError, match="VEH0142 input changed"):          # any other difference is stale too
+        EX.check_current(EX.validate_split(sid, str(ws)), C1_SHA, {**CURRENT_VEH, "sha256": "9" * 64})
+    assert EX.newest_valid(str(ws), C1_SHA, STAGED_VEH) is None and EX.newest_valid(str(ws), C1_SHA, CURRENT_VEH) == sid
+    # /data-status and validate_selection use the VEH0142 the builder would resolve now
+    monkeypatch.setattr(EX, "current_c1_lsoa", lambda: {"release_id": "R-TEST", "path": "x", "sha256": C1_SHA})
+    rows, err = RS.ev_splits(str(ws))
+    assert err is None and rows[0]["valid"] and rows[0]["current"]
+    monkeypatch.setattr(EX, "current_veh0142", lambda registry_root=None: STAGED_VEH)
+    rows, err = RS.ev_splits(str(ws))
+    assert (rows[0]["valid"], rows[0]["current"], rows[0]["intact"]) == (False, False, True)
+    assert "stale – newer VEH0142 staged, rebuild split" in rows[0]["problem"]
+    st = _FakeStore(str(tmp_path / "ws"))
+    _sealed_mcs(tmp_path / "ws", "MCSC-T", "2026-12-02T00:00:00Z", "fp")
+    _sealed_charger(tmp_path / "ws", "EVCC-T", "a", "b")
+    with pytest.raises(RS.SelectionError, match="newer VEH0142 staged"):
+        RS.validate_selection("MCSC-T", "EVCC-T", st, require_current=False, ev_split=sid, c1_workspace=str(ws))
+    assert RS.newest_valid_split(str(ws)) is None
+    monkeypatch.setattr(EX, "current_veh0142", lambda registry_root=None: (_ for _ in ()).throw(OSError("store unreadable")))
+    with pytest.raises(RS.SelectionError, match="current VEH0142"):              # unresolvable: refused, never assumed current
+        RS.validate_selection("MCSC-T", "EVCC-T", st, require_current=False, ev_split=sid, c1_workspace=str(ws))
+    rows, err = RS.ev_splits(str(ws))
+    assert not rows[0]["valid"] and "VEH0142" in err
+
+
+def test_split_built_from_fallback_is_stale_once_veh0142_is_staged_in_the_dft_store(tmp_path, monkeypatch):
+    """End to end with the real resolver (ev_bodytype.resolve_veh0142) and a temporary DfT store."""
+    from data_manager.ingestion.config import Settings
+    from data_manager.ingestion.registry import Registry, now, sha256_file
+    monkeypatch.undo()                                                            # the real EX.current_veh0142
+    root = str(tmp_path / "reg")
+    monkeypatch.setenv("LCT_SOURCE_REGISTRY", root)
+    cur = EX.current_veh0142()
+    assert cur["source"] in ("FALLBACK", "PRODUCTION") and cur["sha256"] == sha256_file(os.path.join(REPO, "ev", "VEH0142.csv"))
+    ws = tmp_path / "c1ws"
+    sid, _ = make_split(ws, veh_sha=cur["sha256"])
+    assert EX.validate_split(sid, str(ws), C1_SHA, EX.current_veh0142())["split_id"] == sid
+    reg = Registry(Settings(registry_root=root))
+    reg.ensure()
+    rel = "versions/VEH0142/2026_Q2/VEH0142-2026Q2-v1"
+    d = reg.path(rel)
+    os.makedirs(d)
+    for n, txt in (("original.ods", "ods-bytes"), ("canonical.csv", "Units,BodyType\n")):
+        open(os.path.join(d, n), "w").write(txt)
+    with reg.db() as c:
+        vid = c.execute("INSERT INTO versions (label, dataset, period_label, period_end, sha256, original_filename, format, size_bytes, "
+                        "rows, status, path, staged_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        ("VEH0142-2026Q2-v1", "VEH0142", "2026 Q2", "2026-06-30", sha256_file(os.path.join(d, "original.ods")),
+                         "veh0142.ods", "ods", 9, 1, "STAGED", rel, now())).lastrowid
+    json.dump({"version_id": vid, "files": {n: {"sha256": sha256_file(os.path.join(d, n))} for n in ("original.ods", "canonical.csv")}},
+              open(os.path.join(d, "manifest.json"), "w"))
+    with reg.db() as c:
+        c.execute("UPDATE versions SET manifest_sha256=? WHERE id=?", (sha256_file(os.path.join(d, "manifest.json")), vid))
+    with pytest.raises(EX.ExclusionError, match="stale – newer VEH0142 staged, rebuild split.*VEH0142-2026Q2-v1"):
+        EX.validate_split(sid, str(ws), C1_SHA, EX.current_veh0142())
 
 
 # ------------------------------------------------------------------ review_status / review_build integration

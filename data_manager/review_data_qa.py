@@ -118,9 +118,18 @@ def run(out_dir):
                     adet.append(f"{area} {dfes:,.0f}")
         check("EV Network 31 March 2025 starting point = the live DFES opening stock as published, exactly (UKPN / EPN / LPN / SPN, every fuel)",
               aok, "; ".join(adet))
-        check("EV page: the starting point is not modified (evOpeningBaseline as live: Network = DFES as published, LA / LAEP = C1 actual)",
+        check("EV page: base starting point code unchanged (evOpeningBaseline as live: Network = DFES as published); v1.8 option B (approved "
+              "2026-12-10) applied on top: reviewEvOpening starts LA / LAEP at the DFES 31 March 2025 value too (v1.8.1: none when that value is "
+              "missing or zero), reviewRebaseRows rebases HT / HTB only (the EV actual and the SMMT nowcast stay published, nothing added); "
+              "page metadata names the 31 March 2025 C1 value c1_2025_03 (not an expected actual)",
               "return { source: 'dfes', value: row ? row.dfes_monthly_benchmark : null };" in page and "reviewEvAnchorCut" not in page
-              and "return { source: 'actual', value: row && row.comparison_point_type === 'Observation' ? row.actual_install_count : null };" in page)
+              and "return { source: 'actual', value: row && row.comparison_point_type === 'Observation' ? row.actual_install_count : null };" in page
+              and "function reviewRebaseRows(" in page and "let reviewBasis = 'rebased';" in page and "function reviewEvOpening(" in page
+              and "evOpeningBaseline = function (rows) { return reviewEvOpeningAt(" in page
+              and "value: v == null || v === '' || +v === 0 ? null : v" in page and "info.noBaseline = info.dfes0 == null || info.dfes0 === 0;" in page
+              and "r.actual_install_count = reb(" not in page and "num(r.smmt) + info.offset" not in page and "num(r.smmt) + info.c1d" not in page
+              and all("2025-03" not in (f_.get("actual") or {}) and "c1_2025_03" in f_
+                      for a_ in (page_meta_x.get("expected") or {"": {"": {}}}).values() for f_ in a_.values()))
         check("EV body-type split source disclosed (VEH0142 source, latest quarter, carried-forward periods) in the page note data",
               page_meta_x.get("source") == bm["ev_bodytype"].get("source") and "VEH0142" in (page_meta_x.get("source") or ""), page_meta_x.get("source", ""))
     # Heat Pump monthly forecasts: re-interpolated linearly in the review build (live files unchanged)
@@ -277,12 +286,13 @@ def run(out_dir):
                     ebad.append((lvl, g, t))
     check("EV sensitivity = independent recalculation (annual FY 2024/25-2032/33 unchanged from v1.3 rule; monthly flat to March 2027, 12 equal steps, March = annual) for every geography and type",
           not ebad and n > 0, f"{n:,} series" + (f"; mismatches {ebad[:4]}" if ebad else ""))
-    # heat pump baseline: the installed-position inputs, read again from the embedded actuals files
+    # heat pump baseline: the installed-position inputs, read again from the embedded actuals files. The opening is the FY 2025/26
+    # one (DFES 31 March 2025 stock); later financial years carry their own DFES opening, which the review never uses (diagnostic only)
     base, hbad, hn = {}, [], 0
     for lvl, geo_col in (("dno", "DNO"), ("la", "LAD22CD"), ("laep", "LAEP")):
         a_ = pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_{lvl}.csv"]), dtype={geo_col: str})
         for g, grp in a_.groupby(geo_col):
-            o = grp.dfes_opening_stock.dropna()
+            o = grp[(grp.period >= "2025-04") & (grp.period <= "2026-03")].dfes_opening_stock.dropna()
             f = grp[grp.period == "2026-03"].actual_cumulative_count.sum()
             base[(lvl, str(g))] = (float(o.iloc[0]) if len(o) else None, float(f))
     base[("dno", "UKPN Total")] = (net["Lct_BB005"][2024] + net["Lct_BB006"][2024], sum(base[("dno", d)][1] for d in ("EPN", "LPN", "SPN")))
@@ -331,9 +341,30 @@ def run(out_dir):
           ", ".join(f"{k} {v}" for k, v in cut.items()))
     hpa = pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_dno.csv"]))
     pt = pd.read_csv(os.path.join(REPO, "lct_sources", "candidates", bm["mcs_candidate"]["id"], "policy_totals_dno.csv"))
-    pb = pt[(pt.technology == "Heat Pump") & (pt.policy == "B_MCS_PLUS_LCT_UNCONFIRMED") & (pt.period >= "2025-04") & (pt.period <= "2026-03")].installs.sum()
-    check("Heat Pump actual installations unchanged: FY 2025/26 embedded total = sealed candidate Policy B total = 17,090",
-          int(hpa.actual_install_count.sum()) == int(pb) == 17090, f"embedded {hpa.actual_install_count.sum():,.0f}; candidate {pb:,.0f}")
+    pt = pt[(pt.technology == "Heat Pump") & (pt.period >= "2025-04")]
+    modes = bm.get("month_modes") or {}
+    want = pd.concat([pt[(pt.policy == "B_MCS_PLUS_LCT_UNCONFIRMED") & pt.period.map(lambda p: modes.get(p) == "COMBINED")],
+                      pt[(pt.policy == "A_MCS_ONLY") & pt.period.map(lambda p: modes.get(p) == "MCS_ONLY_PROVISIONAL")]]).groupby("period").installs.sum()
+    got = hpa.groupby("period").actual_install_count.sum()
+    in_fy = lambda s: s[(s.index >= "2025-04") & (s.index <= "2026-03")]
+    check("Heat Pump actual installations = sealed candidate, every embedded month (Policy B where the LCT Register covers the month, else MCS only); "
+          "FY 2025/26 and later financial years reported",
+          set(got.index) == set(modes) and ((got - want.reindex(got.index).fillna(0)).abs() < 1e-9).all(),
+          f"FY 2025/26 embedded {in_fy(got).sum():,.0f}, candidate {in_fy(want).sum():,.0f}; "
+          + "; ".join(f"FY {y}/{str(y + 1)[2:]} to {got.index[(got.index >= f'{y}-04') & (got.index <= f'{y + 1}-03')].max()}: "
+                      f"{got[(got.index >= f'{y}-04') & (got.index <= f'{y + 1}-03')].sum():,.0f}"
+                      for y in sorted({int(p[:4]) - (int(p[5:7]) < 4) for p in got.index}) if y > 2025)
+          + f"; months {got.index.min()} to {got.index.max()}")
+    later = bm.get("hp_later_fy_dfes_openings") or {}
+    ld = later.get("dno") or {}
+    check("Heat Pump later financial years: the DFES 31 March openings they carry are NOT used (one continuous position from the 31 March 2025 "
+          "stock; diagnostic: DFES opening vs review position at the same date)",
+          all(not r.get("used") for rs in ld.values() for r in rs) and all(e["base"] is None or abs(e["base"] - (base.get(("dno", g), (0, 0))[0] or 0)
+                                                                                                         - base.get(("dno", g), (0, 0))[1]) < 1e-6
+                                                                          for g, e in SN["hp"]["dno"].items() if g != "UKPN Total"),
+          "; ".join(f"{g} {r['anchor_date']}: DFES {r['dfes_opening']:,.0f} vs review {r['review_position']:,.0f} ({r['dfes_minus_review']:+,.0f})"
+                    if r.get("review_position") is not None and r.get("dfes_opening") is not None else f"{g} {r['anchor_date']}: DFES {r.get('dfes_opening')}, review position n/a"
+                    for g, rs in ld.items() for r in rs) or "single financial year: no later openings")
     shell = re.sub(r"const __REVIEW_DATA = \{.*?\};\n", "", page, flags=re.S)
     shell = re.sub(r"// -+ REVIEW BUILD self-test.*?async function reviewShot", "", shell, flags=re.S)   # the self-test's own search patterns
     old = re.compile(r"domestic and commercial|domestic \+ commercial|I&C|mixed coverage|lack DFES|LSOAs missing|LSOAs lack|partial opening|Not like-for-like|"
@@ -380,15 +411,19 @@ def run(out_dir):
     cdir = os.path.join(REPO, "lct_sources", "chargers", "candidates", bm["charger_candidate"]["id"])
     pv = pd.read_csv(os.path.join(cdir, "private_dno_monthly.csv"))
     dom = pv[pv.series == "PRIVATE_DOMESTIC"].groupby("dno").chargers.sum()
-    emb_ev = fy[fy.tech_type == "EV Charger"].groupby("DNO").actual_install_count.sum()
-    check("EV Charger rows = charger candidate domestic notified chargers", (emb_ev.reindex(dom.index) == dom).all(), str(dom.to_dict()))
+    emb_ev = d[d.tech_type == "EV Charger"].groupby("DNO").actual_install_count.sum()
+    dom_fy = pv[(pv.series == "PRIVATE_DOMESTIC") & (pv.period >= "2025-04") & (pv.period <= "2026-03")].groupby("dno").chargers.sum()
+    check("EV Charger rows = charger candidate domestic notified chargers (every candidate month; FY 2025/26 reported)",
+          (emb_ev.reindex(dom.index) == dom).all() and (fy[fy.tech_type == "EV Charger"].groupby("DNO").actual_install_count.sum().reindex(dom_fy.index) == dom_fy).all(),
+          f"all months {dom.to_dict()}; FY 2025/26 {dom_fy.to_dict()}")
     sp = d[d.tech_type == "Solar PV"]
     check("Solar PV rows carry no DFES opening (no fabricated stock position)", sp.dfes_opening_stock.isna().all())
     check("Solar PV benchmark columns are the <=4 kW band reference only",
           set(sp.dfes_scenario.dropna()) == {"HolisticTransition (DFES 2026) <=4 kW rooftop band - reference only"})
     hpl = pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_la.csv"]))
-    check("Heat Pump LA openings are local (none equals a DNO total); unavailable left blank",
-          not hpl.dfes_opening_stock.isin([49548.0, 14655.0, 18620.0]).any(), f"blank LAs: {sorted(hpl[hpl.dfes_opening_stock.isna()].LAD22CD.unique())}")
+    dno_open = set(pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_dno.csv"])).dfes_opening_stock.dropna().round(3)) | {49548.0, 14655.0, 18620.0}
+    check("Heat Pump LA openings are local (none equals a DNO total, any financial year); unavailable left blank",
+          not hpl.dfes_opening_stock.round(3).isin(dno_open).any(), f"blank LAs: {sorted(hpl[hpl.dfes_opening_stock.isna()].LAD22CD.unique())}")
     check("EV Charger rows carry no DFES benchmark", d[d.tech_type == "EV Charger"][["dfes_monthly_benchmark", "dfes_cumulative_benchmark"]].isna().all().all())
     s = X["solar"]["dno"]["UKPN Total"]
     g98 = sum(v.get("g98_n") or 0 for p, v in s.items() if "2025-04" <= p <= "2026-03")
@@ -402,12 +437,274 @@ def run(out_dir):
     check("No record-level or personal fields embedded", not any(pers.search(files[f].decode("utf-8", "ignore").split("\n")[0]) for f in files),
           "column headers of every embedded file checked")
     check("No external script or stylesheet URLs in the page", not re.search(r'<script[^>]+src=|<link[^>]+href="https?:', page))
-    res = {"checks": Q, "fy_2025_26_ukpn": fy_tot,
+    acc_res = accuracy_qa(files, X, net, check)
+    res = {"checks": Q, "fy_2025_26_ukpn": fy_tot, "accuracy": acc_res,
+           "later_fy_ukpn": {t: {f"FY {y}/{str(y + 1)[2:]}": float(g_.actual_install_count.sum())
+                                 for y, g_ in d[(d.tech_type == t) & (d.period >= "2026-04")].assign(y=lambda x: x.period.str[:4].astype(int) - (x.period.str[5:7].astype(int) < 4)).groupby("y")}
+                             for t in ("Heat Pump", "Solar PV", "EV Charger")},
+           "latest_month_ukpn": {t: {"period": d[(d.tech_type == t) & d.actual_install_count.notna()].period.max(),
+                                     "installs": float(d[(d.tech_type == t) & (d.period == d[(d.tech_type == t) & d.actual_install_count.notna()].period.max())].actual_install_count.sum()),
+                                     "kw": round(float(d[(d.tech_type == t) & (d.period == d[(d.tech_type == t) & d.actual_install_count.notna()].period.max())].actual_total_kw.sum()), 1)}
+                                 for t in ("Heat Pump", "Solar PV", "EV Charger")},
            "fy_dno": fy[fy.tech_type.isin(["Heat Pump", "Solar PV", "EV Charger"])].groupby(["tech_type", "DNO"])[
                ["actual_install_count", "actual_total_kw"]].sum().round(1).reset_index().to_dict("records"),
            "embedded_files": {k: {"bytes": len(v), "sha256": sha(v)} for k, v in files.items()}}
     json.dump(res, open(os.path.join(out_dir, "data_qa_results.json"), "w", encoding="utf-8"), indent=1, default=str)
     return res
+
+
+def accuracy_qa(files, X, net, check, repo=REPO):
+    """v1.7 (approved 2026-12-08): the page's accuracy cards and LAEP overview (__REVIEW_X.acc) recomputed here from the embedded files with
+    independent code (data_manager.review_accuracy is not imported). net = the workbook's network-level heat pump totals read above.
+    Returns the recomputed network and LAEP tables (used by the browser runner and the docs)."""
+    A = X.get("acc")
+    check("v1.7 accuracy figures embedded (__REVIEW_X.acc)", bool(A))
+    if not A:
+        return {}
+    T0, TM = "2025-03", "2026-03"
+    C = A["constants"]
+    check("Accuracy constants: t0 31 March 2025, main date 31 March 2026, RAG green <= 10% / amber <= 25% / red > 25% labelled provisional, equal within 0.05 pp",
+          C["t0"] == T0 and C["t_main"] == TM and C["rag"]["green"] == 10 and C["rag"]["amber"] == 25 and "provisional" in C["rag"]["label"] and C["equal_tol_pp"] == 0.05,
+          f"EV dates {C['ev_dates']}, HP dates {C['hp_dates']}")
+    ser = ("dfes", "ht", "htb")
+    rag = lambda p: "green" if abs(p) <= 10 else "amber" if abs(p) <= 25 else "red"
+    eff = lambda a, b: "unavailable" if a is None or b is None else ("closer" if abs(a) - abs(b) < -0.05 else "further" if abs(a) - abs(b) > 0.05 else "equal")
+    near = lambda a, b: a is not None and b is not None and abs(a - b) <= 1e-6 * max(1.0, abs(b))
+
+    def expected(act, base, fc):
+        out = {}
+        for s in ser:
+            f = fc.get(s)
+            out[s] = None if act is None or f is None or f == 0 else {"forecast": f, "variance": act - f, "pct": (act - f) / f * 100, "rag": rag((act - f) / f * 100)}
+        have = [s for s in ser if out[s]]
+        low = min((abs(out[s]["pct"]) for s in have), default=None)
+        tied = [s for s in have if abs(out[s]["pct"]) - low <= 0.05]
+        best = tied[0] if tied else None
+        p = lambda s: out[s]["pct"] if out[s] else None
+        return {"actual": act, "series": out, "forecasts": fc, "closest": best, "closest_tied": tied, "laep_effect": eff(p("ht"), p("htb")), "tresp_effect": eff(p("dfes"), p("ht"))}
+
+    def same(got, want):
+        if got is None or (want["actual"] is not None and not near(got.get("actual"), want["actual"])):
+            return False
+        for s in ser:
+            g, w = (got.get("series") or {}).get(s), want["series"][s]
+            if (g is None) != (w is None) or (w and not (near(g["forecast"], w["forecast"]) and near(g["pct"], w["pct"]) and g["rag"] == w["rag"])):
+                return False
+        return got.get("closest") == want["closest"] and list(got.get("closest_tied") or []) == want["closest_tied"] \
+            and got.get("laep_effect") == want["laep_effect"] and got.get("tresp_effect") == want["tresp_effect"]
+
+    geo = {"dno": "DNO", "la": "LAD22CD", "laep": "LAEP"}
+    # ---- EV: C1 (buses / HGVs excluded) and DFES / NESO monthly forecasts, straight from the embedded CSVs
+    ev_types = {"Total": ["BEV", "PHEV"], "BEV": ["BEV"], "PHEV": ["PHEV"]}
+    ev_dates = C["ev_dates"]
+    nob = lambda v: v is None or pd.isna(v) or float(v) == 0.0       # v1.8.1 (F1): a missing OR zero DFES 31 March 2025 value is no baseline
+    want_ev, bad, n, nb_ev, offs = {}, [], 0, [], {}
+    for lvl, gc in geo.items():
+        a = pd.read_csv(io.BytesIO(files[f"{INT}/ev_actuals_{lvl}.csv"]), dtype={gc: str, "period": str})
+        a["v"] = pd.to_numeric(a["install_count" if lvl == "dno" else "value"])
+        f = pd.read_csv(io.BytesIO(files[f"{INT}/monthly_forecast_{lvl}.csv"]), dtype={gc: str, "period": str}, low_memory=False)
+        f = f[f.period.isin([T0] + ev_dates)].copy()
+        f["s"] = f.forecast_source.map({"DFES": "dfes"}).fillna(f.forecast_scenario.map({"HolisticTransition": "ht", "HolisticTransitionBasic": "htb"}))
+        f.loc[f.forecast_source == "DFES", "s"] = "dfes"
+        f["v"] = pd.to_numeric(f.value)
+        groups = [(g, a[a[gc] == g], f[f[gc] == g]) for g in sorted(a[gc].unique())]
+        if lvl == "dno":
+            groups.append(("UKPN Total", a, f))
+        for g, ag, fg in groups:
+            for ty, types in ev_types.items():
+                aa = ag[ag.EV_Type.isin(types)].groupby("period").v.sum().to_dict()
+                ff = fg[fg.EV_Type.isin(types)].groupby(["s", "period"]).v.sum().to_dict()
+                d0, a0 = ff.get(("dfes", T0)), aa.get(T0)
+                got = (((A["ev"].get(lvl) or {}).get(str(g)) or {}).get(ty)) or {}
+                if nob(d0):                                      # no (or zero) DFES 31 March 2025: no comparison, never zero
+                    nb_ev.append((lvl, g, ty, "missing" if d0 is None else "zero"))
+                    if got.get("status") != "no_dfes_baseline" or got.get("at") or got.get("baseline") != ("missing" if d0 is None else "zero") \
+                            or got.get("c1_minus_dfes0") is not None:
+                        bad.append((lvl, g, ty, "baseline"))
+                    continue
+                c1d = None if a0 is None else a0 - d0            # C1 - DFES at 31 March 2025 (reported only; v1.8.1 F2 sign)
+                if not (c1d is None and got.get("c1_minus_dfes0") is None) and not near(got.get("c1_minus_dfes0"), c1d):
+                    bad.append((lvl, g, ty, "c1_minus_dfes0"))
+                offs.setdefault(lvl, {}).setdefault(str(g), {})[ty] = c1d
+                for T in ev_dates:
+                    if T not in aa:
+                        continue
+                    n += 1
+                    fc = {"dfes": ff.get(("dfes", T)), "ht": d0 + ff[("ht", T)] - ff[("ht", T0)] if ("ht", T0) in ff else None,
+                          "htb": d0 + ff[("htb", T)] - ff[("htb", T0)] if ("htb", T0) in ff else None}
+                    w = expected(aa[T], d0, fc)                  # v1.8 option B: the published C1 value, no offset
+                    want_ev.setdefault(lvl, {}).setdefault(str(g), {}).setdefault(ty, {})[T] = w
+                    if not same((got.get("at") or {}).get(T), w) or not near(got.get("dfes0"), d0):
+                        bad.append((lvl, g, ty, T))
+    check("EV accuracy = independent recalculation for every Network / LA / LAEP geography, EV Type and date (v1.8 option B): actual = the "
+          "published C1 value (excl. buses / HGVs; no offset), HT / HTB = DFES(31 Mar 2025) + own growth, DFES as published; C1 - DFES "
+          "at 31 March 2025 reported; % variance, RAG, closest, LAEP and tRESP effects; no DFES 31 March 2025 value, or a value of zero "
+          "(v1.8.1 F1) -> no comparison",
+          not bad and n > 0, f"{n:,} geography x type x date entries; no DFES baseline: {len(nb_ev)} "
+          f"(zero: {sorted(f'{l}:{g}:{t}' for l, g, t, w in nb_ev if w == 'zero')}; missing: {sum(1 for x in nb_ev if x[3] == 'missing')})"
+          + (f"; mismatches {bad[:4]}" if bad else ""))
+    uk_off = offs.get("dno", {}).get("UKPN Total", {}).get("Total")
+    sg_ = lambda v: f"{'+' if round(v) > 0 else chr(0x2212) if round(v) < 0 else ''}{abs(round(v)):,}"
+    cav_ = lambda v, where: ("EV variance includes the C1 \u2212 DFES difference at 31 March 2025 ("
+                             + (f"{where} {sg_(v)}" if v is not None else f"{where}: not available")
+                             + "); where positive, forecasts look closer to actuals than a pure growth comparison; where negative, further.")
+    want_cav = cav_(uk_off, "UKPN Total")
+    lp_cav_bad = [r["laep"] for r in A["overview"]["ev"]["rows"]
+                  if (r.get("ev_caveat") or None) != (None if "Total" not in offs.get("laep", {}).get(r["laep"], {}) else cav_(offs["laep"][r["laep"]]["Total"], r["laep"]))
+                  or not ((r.get("c1_minus_dfes0") is None and offs.get("laep", {}).get(r["laep"], {}).get("Total") is None)
+                          or near(r.get("c1_minus_dfes0"), offs.get("laep", {}).get(r["laep"], {}).get("Total")))]
+    check("EV notes (v1.8.1 F2 / F3): approved wording embedded (first-quarter change includes the C1 \u2212 DFES difference, signed); LAEP-overview "
+          "variance caveat carries the recomputed UKPN Total C1 \u2212 DFES value and every EV LAEP row its own value and caveat",
+          C.get("ev_actual_basis") == "published" and C.get("ev_note", "").startswith("EV actuals are the published DfT/C1 stock (excl. buses/HGVs).")
+          and "{c1_minus_dfes} at this geography" in C.get("ev_note", "") and "C1 \u2212 DFES" in C.get("ev_growth_note", "")
+          and C.get("ev_variance_caveat") == want_cav and near(C.get("ukpn_ev_c1_minus_dfes0"), uk_off) and not lp_cav_bad
+          and "DFES\u2013C1" not in json.dumps(C, ensure_ascii=False),
+          (f"UKPN Total C1 \u2212 DFES {sg_(uk_off)}; network " + ", ".join(f"{g} {sg_(offs['dno'][g]['Total'])}" for g in ("EPN", "LPN", "SPN")
+                                                                         if offs.get("dno", {}).get(g, {}).get("Total") is not None)
+           if uk_off is not None else "no UKPN value") + (f"; LAEP rows wrong: {lp_cav_bad[:4]}" if lp_cav_bad else ""))
+    # ---- Heat Pump: actual = DFES 31 March 2025 opening of the actuals + FY 2025/26 installations; UKPN Total DFES = workbook network level
+    hp_types = {"Total": ["Lct_BB005", "Lct_BB006"], "Domestic": ["Lct_BB005"], "Hybrid": ["Lct_BB006"]}
+    want_hp, bad, n, nb = {}, [], 0, []
+    for lvl, gc in geo.items():
+        a = pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_{lvl}.csv"]), dtype={gc: str, "period": str})
+        f = pd.read_csv(io.BytesIO(files[f"{INT}/hp_monthly_forecast_{lvl}.csv"]), dtype={gc: str, "period": str}, low_memory=False)
+        f = f[f.period.isin([T0, TM])].copy()
+        f["s"] = "dfes"
+        f.loc[f.forecast_scenario == "HolisticTransition", "s"] = f.loc[f.forecast_scenario == "HolisticTransition", "forecast_source"].map({"DFES": "dfes", "NESO": "ht"})
+        f.loc[f.forecast_scenario == "HolisticTransitionBasic", "s"] = "htb"
+        f["v"] = pd.to_numeric(f.value)
+        groups = [(g, a[a[gc] == g], f[f[gc] == g]) for g in sorted(set(a[gc].unique()) | set(f[gc].unique()))]
+        if lvl == "dno":
+            groups.append(("UKPN Total", a, f))
+        for g, ag, fg in groups:
+            fy = ag[(ag.period >= "2025-04") & (ag.period <= TM)]
+            op = fy.dfes_opening_stock.dropna()
+            for ty, bbs in hp_types.items():
+                ff = fg[fg.building_block_id.isin(bbs)].groupby(["s", "period"]).v.sum().to_dict()
+                if g == "UKPN Total":
+                    for p, y in ((T0, 2024), (TM, 2025)):
+                        ff[("dfes", p)] = sum(net[b][y] for b in bbs)
+                d0 = ff.get(("dfes", T0)) if fg[fg.building_block_id.isin(bbs) & (fg.s == "dfes")].shape[0] or g == "UKPN Total" else None
+                got = (((A["hp"].get(lvl) or {}).get(str(g)) or {}).get(ty)) or {}
+                opening = (net["Lct_BB005"][2024] + net["Lct_BB006"][2024]) if g == "UKPN Total" else (float(op.iloc[0]) if len(op) else None)
+                why = "missing" if d0 is None else "zero" if float(d0) == 0.0 else None
+                if why is None and ty == "Total" and nob(opening):          # v1.8.1 (F1): zero / missing DFES opening in the actuals
+                    why = "missing" if opening is None else "zero"
+                if why:                                                    # v1.8.1 (F1): missing OR zero DFES 31 March 2025 -> no baseline
+                    nb.append((lvl, g, ty, why))
+                    if got.get("status") != "no_dfes_baseline" or got.get("at") or got.get("baseline") != why:
+                        bad.append((lvl, g, ty, "baseline"))
+                    continue
+                fc = {"dfes": ff.get(("dfes", TM)), "ht": d0 + ff[("ht", TM)] - ff[("ht", T0)] if ("ht", T0) in ff else None,
+                      "htb": d0 + ff[("htb", TM)] - ff[("htb", T0)] if ("htb", T0) in ff else None}
+                if ty != "Total":
+                    n += 1
+                    g_ = (got.get("at") or {}).get(TM) or {}
+                    if got.get("status") != "not_split" or not all(near((g_.get("forecasts") or {}).get(s), fc[s]) for s in ser):
+                        bad.append((lvl, g, ty))
+                    continue
+                act = None if opening is None or fy.period.nunique() != 12 else opening + float(fy.actual_install_count.sum())
+                w = expected(act, d0, fc)
+                want_hp.setdefault(lvl, {}).setdefault(str(g), {})[ty] = {TM: w}
+                n += 1
+                if not same((got.get("at") or {}).get(TM), w):
+                    bad.append((lvl, g, ty))
+    check("Heat Pump accuracy = independent recalculation for every Network / LA / LAEP geography and HP Type: actual = DFES 31 March 2025 stock + FY 2025/26 "
+          "installations (UKPN Total: workbook network level), HT / HTB = DFES(31 Mar 2025) + own growth; Domestic / Hybrid forecasts only (installations not split); "
+          "a missing or zero DFES 31 March 2025 value (or zero opening) = no DFES baseline (v1.8.1 F1)",
+          not bad and n > 0, f"{n:,} entries; no DFES baseline (missing): {sorted({(l, g) for l, g, _, w in nb if w == 'missing'})}; "
+          f"(zero): {sorted(f'{l}:{g}:{t}' for l, g, t, w in nb if w == 'zero')}" + (f"; mismatches {bad[:4]}" if bad else ""))
+    # ---- LAEP list, coverage wording, Hounslow exclusion, informed / control groups (lookup read here)
+    lk = pd.read_csv(os.path.join(repo, "lookups", "LA-LAEP lookup.csv"), dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    lk = lk[lk.LAEP != ""]
+    low = lk[lk.Type != "Counties"]
+    inf = low.groupby("LAEP")["Informed DFES"].first()
+    cty = sorted(lk[lk.Type == "Counties"].NAME)
+    cov = A["coverage"]
+    want_cov = (f"{len(low)} local authorities (districts, unitaries and London boroughs) in {low.LAEP.nunique()} LAEPs; "
+                f"{', '.join(cty[:-1])} and {cty[-1]} County Councils also participate as upper-tier councils.")
+    check("A5 coverage wording from the LA-LAEP lookup (lower-tier LAs counted once; county councils listed as upper-tier participants)",
+          cov["text"] == want_cov and cov["las"] == len(low) and cov["laeps"] == low.LAEP.nunique(), cov["text"])
+    out = {"network": {}, "laep": {}, "summary": {}}
+    for tech, want in (("ev", want_ev), ("hp", want_hp)):
+        O = A["overview"][tech]
+        rows = {r["laep"]: r for r in O["rows"]}
+        # area-split test, recomputed: k = sum over LAs of actual additions / forecast additions (rebased, base = DFES 31 March 2025); every
+        # LA with a DFES baseline (v1.8.1: non-zero DFES 31 March 2025 value), an actual and a forecast value is in the pool (a zero forecast
+        # has no % but its additions count); LAs with a missing or zero DFES 31 March 2025 value are not in `want` and so not in the pool
+        la = want.get("la", {})
+        base = {g: (((A[tech]["la"].get(g) or {}).get("Total") or {}).get("dfes0")) for g in la}
+        k = {}
+        for s in ser:
+            num = den = 0.0
+            for g, ts in la.items():
+                w = (ts.get("Total") or {}).get(TM)
+                if w and w["actual"] is not None and w["forecasts"].get(s) is not None:
+                    num += w["actual"] - base[g]
+                    den += w["forecasts"][s] - base[g]
+            k[s] = num / den if den else None
+        bad, cnt = [], {"all": [], "informed": [], "control": []}
+        tae = {"raw": {s: 0.0 for s in ser}, "split": {s: 0.0 for s in ser}}
+        for name in sorted(inf.index):
+            w = ((want.get("laep", {}).get(name) or {}).get("Total") or {}).get(TM)
+            r = rows.get(name)
+            if r is None or w is None:
+                bad.append((name, "missing"))
+                continue
+            d0 = ((A[tech]["laep"].get(name) or {}).get("Total") or {}).get("dfes0")
+            ws = expected(w["actual"], d0, {s: (None if w["forecasts"].get(s) is None or k[s] is None else d0 + k[s] * (w["forecasts"][s] - d0)) for s in ser})
+            raw_ok = same({"actual": r["actual"], "series": r["series"], "closest": r["closest"], "closest_tied": r.get("closest_tied"),
+                           "laep_effect": r["laep_effect"], "tresp_effect": r["tresp_effect"]}, w)
+            split_ok = same(dict(r["split"] or {}, actual=r["actual"]), ws)
+            if not (raw_ok and split_ok):
+                bad.append((name, "rebased values" if not raw_ok else "area-split values"))
+            exc = name == "Hounslow LAEP"
+            if r["excluded"] != exc or r["informed"] != inf[name] or r["control"] != (inf[name] != "Yes"):
+                bad.append((name, "flags"))
+            out["laep"].setdefault(tech, []).append({"laep": name, "informed": inf[name], "excluded": exc, "actual": w["actual"],
+                                                     **{s: (w["series"][s] or {}).get("pct") for s in ser}, **{f"{s}_split": (ws["series"][s] or {}).get("pct") for s in ser},
+                                                     "closest": w["closest"], "laep_effect": w["laep_effect"], "tresp_effect": w["tresp_effect"],
+                                                     "laep_effect_split": ws["laep_effect"], "tresp_effect_split": ws["tresp_effect"]})
+            if not exc:
+                for gname in ("all", "informed" if inf[name] == "Yes" else "control"):
+                    cnt[gname].append((w["laep_effect"], ws["laep_effect"], w["tresp_effect"], ws["tresp_effect"]))
+                for s in ser:
+                    tae["raw"][s] += abs(w["series"][s]["variance"])
+                    tae["split"][s] += abs(ws["series"][s]["variance"])
+        cc = lambda v, i, e: sum(1 for x in v if x[i] == e)
+        summ = {g: {"n": len(v), "ht_closer_raw": cc(v, 0, "closer"), "ht_closer_split": cc(v, 1, "closer"),
+                    **{f"{k}_{e}_{b}": cc(v, i, e) for (k, b), i in ((("laep", "raw"), 0), (("laep", "split"), 1), (("tresp", "raw"), 2), (("tresp", "split"), 3))
+                       for e in ("closer", "equal", "further", "unavailable")}} for g, v in cnt.items()}
+        fmap = {("laep", "closer"): "ht_closer", ("laep", "equal"): "equal", ("laep", "further"): "ht_further", ("laep", "unavailable"): "unavailable",
+                ("tresp", "closer"): "dfes_closer", ("tresp", "equal"): "dfes_equal", ("tresp", "further"): "dfes_further", ("tresp", "unavailable"): "dfes_unavailable"}
+        ok_sum = all(O["summary"][g]["n"] == summ[g]["n"] and all(O["summary"][g][b].get(f) == summ[g][f"{k}_{e}_{b}"] for (k, e), f in fmap.items() for b in ("raw", "split"))
+                     for g in cnt)
+        ok_tae = all(near(O["total_abs_error"][b][s], tae[b][s]) for b in tae for s in ser)
+        check(f"{tech.upper()} LAEP overview = independent recalculation: {len(rows)} LAEPs ({'EV actual published, ' if tech == 'ev' else ''}HT / HTB rebased, and "
+              f"area-split values, closest, effects, flags); Hounslow excluded from counts ({EXCLUDED_REASON}); summary closer / equal / further counts "
+              f"(LAEP and tRESP effects) by informed / control group; total absolute error per series",
+              not bad and ok_sum and ok_tae and len(rows) == inf.size and O["summary"]["all"]["n"] == inf.size - 1 and "Hounslow LAEP" not in O["included"]
+              and O["excluded"].get("Hounslow LAEP", "").startswith(EXCLUDED_REASON),
+              "; ".join(f"{g}: LAEP effect closer/equal/further {s['laep_closer_raw']}/{s['laep_equal_raw']}/{s['laep_further_raw']} of {s['n']} "
+                        f"(area-split {s['laep_closer_split']}/{s['laep_equal_split']}/{s['laep_further_split']}); tRESP {s['tresp_closer_raw']}/{s['tresp_equal_raw']}/{s['tresp_further_raw']}"
+                        for g, s in summ.items())
+              + f"; k {', '.join(f'{s} {v:.3f}' for s, v in k.items() if v is not None)}" + (f"; mismatches {bad[:4]}" if bad else ""))
+        out["summary"][tech] = {"groups": summ, "total_abs_error": tae, "k": k}
+        out["network"][tech] = {g: {T: {"actual": w_["actual"], **{s: (w_["series"][s] or {}).get("forecast") for s in ser},
+                                        **{f"{s}_pct": (w_["series"][s] or {}).get("pct") for s in ser},
+                                        **{f"{s}_variance": (w_["series"][s] or {}).get("variance") for s in ser},
+                                        "closest": w_["closest"], "laep_effect": w_["laep_effect"], "tresp_effect": w_["tresp_effect"]}
+                                    for T, w_ in want["dno"][g]["Total"].items()} for g in ("UKPN Total", "EPN", "LPN", "SPN")}
+    u = out["network"]["ev"]["UKPN Total"][TM]
+    check("Spot check UKPN Total EV 31 March 2026 (published C1 actual; HT / HTB rebased): actual vs DFES 2026 / HT / HTB",
+          all(u.get(f"{s}_pct") is not None for s in ser),
+          f"actual {u['actual']:,.0f}; DFES {u['dfes']:,.0f} ({u['dfes_pct']:+.1f}%), HT {u['ht']:,.0f} ({u['ht_pct']:+.1f}%), HTB {u['htb']:,.0f} ({u['htb_pct']:+.1f}%); "
+          f"closest {u['closest']}, LAEP effect {u['laep_effect']}, tRESP effect {u['tresp_effect']}")
+    out["ev_c1_minus_dfes0"] = {g: offs.get("dno", {}).get(g, {}).get("Total") for g in ("UKPN Total", "EPN", "LPN", "SPN")}
+    return out
+
+
+EXCLUDED_REASON = "forecast and actual geographies differ for this LAEP"
 
 
 if __name__ == "__main__":

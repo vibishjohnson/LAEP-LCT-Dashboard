@@ -67,6 +67,27 @@ user signs off this exact candidate (approval token below), which records the ap
 - 9. ECR connected solar >= 1 MW is a separate utility-scale series; nothing >= 1 MW and no ECR MPAN enters small-scale flows
 - 10. PROVISIONAL months shown with reasons (periods.csv): latest MCS month, LCT reporting lag, LCT match edge and the December 2025 MCS extract whose MPANs are unusable (a corrected extract can replace it through the uploader)
 
+## Changes approved by the user on 2026-12-08 (after this record's candidate; candidate outputs 20b.4, matching mcs-lct-match/2)
+
+Approved by user 2026-12-08 ("1) 7.6kW, 2) yes, 3) yes, 4) yes"; D2 scope and D3 ordering clarified by the user the same day). The
+headline values and approval text below belong to the older candidate MCSC-2024-04-2026-03-1cdf909bb4 and do not include these changes.
+
+- 11. D2 Heat Pump repeat notifications: LCT Register Heat Pump rows with the same MPAN, installation date and rating (Generation_Rating
+  in kW) count once, never zero. Only rows that would otherwise be counted (Connected, UKPN, valid date, not MCS_IMPORT) are
+  de-duplicated: the first such row in register order is kept and the others are removed before matching and counting
+  (lct_hp_repeat_notifications.csv; QA lct_hp_repeat_notifications_counted_once). A non-counted row (e.g. Expired) never suppresses a
+  Connected row. Solar PV is unchanged.
+- 12. D3 MCS_IMPORT rows (Databricks source = MCS_IMPORT; PascalCase Initiate_Request = "MCS_Import") are excluded from LCT additions in
+  every policy (A, B, C) for Heat Pump and Solar PV (lct_mcs_import_excluded.csv; QA lct_mcs_import_excluded_from_policies). They are
+  removed before the matching used for the policies, so they cannot take an MCS partner from another register row; a separate diagnostic
+  matching pass with them included reports their MCS match rate as an informational QA item (lct_mcs_import_rows_matched_reported;
+  match_pairs_mcs_import_diagnostic.csv); it is no longer a gate.
+- 13. D4 FY 2025/26 heat pump figures are labelled PROVISIONAL in review builds: "FY 2025/26 heat pump additions may change as later MCS
+  months confirm LCT Register records as MCS duplicates."
+- D1 (EV charger candidate, data_manager/chargers.py, evcc-method/2): a Connected charger with a blank Property_Type is domestic when its
+  rating (Import_Rating, kW) is <= 7.6 kW or unknown, otherwise non-domestic; Domestic / Non Domestic / other values (e.g. "Unknown") are
+  unchanged. QA warns when more than 10% of counted UKPN Connected chargers have a blank Property_Type.
+
 ## Headline values in this candidate (April 2025 - March 2026, UKPN)
 
 - Heat Pump Policy B: 17,090 installations; MCS 13,025; LCT not confirmed 4,065 (of which uncertain 751).

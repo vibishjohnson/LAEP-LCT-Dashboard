@@ -10,6 +10,11 @@ Policies (all produced side by side; the choice is a user decision):
   C_MCS_PLUS_LCT_DISTINCT    MCS + LCT records with no MCS partner at all (POSSIBLE treated as duplicates)
 LCT records count only with status in matching.RULES["lct_counted_status"]; solar >= 1 MW never counts here (ECR).
 For a matched pair MCS is the preferred record; the LCT Key is retained in match_pairs.csv.
+Approved by user 2026-12-08: D2 heat pump repeat notifications (same MPAN, installation date and rating) count once, never zero -
+de-duplicated only among rows that would otherwise be counted, removed before matching and counting (matching.repeat_notifications);
+D3 MCS_IMPORT register rows never count as LCT additions in any policy (matching.RULES["mcs_import_counted"] = False) and are
+removed before the policy matching (diagnostic pass for their match rate); D4 FY 2025/26 heat pump figures are labelled
+PROVISIONAL in review builds.
 
 Modelled stock = local DFES opening (2025-03, LSOA-level, scenario HolisticTransition) + cumulative installations
 from 2025-04, built per LSOA and aggregated, only where the LSOA opening is AVAILABLE. It is labelled modelled,
@@ -50,6 +55,13 @@ RECOMMENDED = {
     "postcode_supplement": "ONS PCD_OA21 May 2025 exact postcodes, only where the current lookup has no entry",
     "utility_scale_solar": "ECR connected sites >= 1 MW, separate series; LCT >= 1 MW never small-scale",
     "periods": "PROVISIONAL months flagged with reasons (periods.csv), incl. December 2025 unusable MCS MPANs",
+    "heat_pump_repeat_notifications": "D2 (approved 2026-12-08): LCT Heat Pump rows with the same MPAN, installation date and rating "
+                                      "counted once, never zero: de-duplicated only among rows that would otherwise be counted "
+                                      "(Connected, UKPN, valid date, not MCS_IMPORT), first such row in register order kept, removed before matching",
+    "mcs_import_rows": "D3 (approved 2026-12-08): LCT MCS_IMPORT rows excluded from LCT additions in every policy (Heat Pump and "
+                       "Solar PV) and removed before the policy matching; their MCS match rate (separate diagnostic pass) is informational",
+    "heat_pump_fy_2025_26": "D4 (approved 2026-12-08): PROVISIONAL - FY 2025/26 heat pump additions may change as later MCS months "
+                            "confirm LCT Register records as MCS duplicates",
 }
 
 
@@ -59,16 +71,21 @@ def installations(mcs_c, lct_c, months, rules=M.RULES):
     l = lct_c[(lct_c.scope_status == "UKPN") & (lct_c.date_status == "VALID") & lct_c.period.isin(months)].copy()
     l["utility_scale"] = l.capacity_status == "UTILITY_SCALE"
     l["counted_status"] = l.status.isin(rules["lct_counted_status"])
+    # D3 (approved 2026-12-08): MCS_IMPORT register rows are copies of MCS certificates, never counted as LCT additions
+    l["mcs_import"] = l["mcs_import"].astype(bool) if "mcs_import" in l else False
     m["utility_scale"] = False
+    m["mcs_import"] = False
     m["counted_status"] = True
     m["A_MCS_ONLY"] = m["B_MCS_PLUS_LCT_UNCONFIRMED"] = m["C_MCS_PLUS_LCT_DISTINCT"] = True
     small = l.counted_status & ~l.utility_scale
+    if not rules.get("mcs_import_counted", True):
+        small = small & ~l.mcs_import
     l["A_MCS_ONLY"] = False
     l["B_MCS_PLUS_LCT_UNCONFIRMED"] = small & (l.match_class != "CONFIRMED")
     l["C_MCS_PLUS_LCT_DISTINCT"] = small & (l.match_class == "DISTINCT")
     cols = ["source", "record_id", "technology", "technology_raw", "status", "domestic", "date", "period", "postcode", "lsoa21cd",
             "dno", "lad22cd", "laep", "mpan_status", "kw", "capacity_status", "match_class", "partner", "utility_scale", "counted_status",
-            *POLICIES]
+            "mcs_import", *POLICIES]
     m["kw"] = pd.to_numeric(m.kw, errors="coerce")
     l["kw"] = pd.to_numeric(l.kw, errors="coerce")
     return pd.concat([m.reindex(columns=cols), l.reindex(columns=cols)], ignore_index=True)

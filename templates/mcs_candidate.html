@@ -29,7 +29,7 @@
     {% if man.lct_register.mcs_import %}{% set mi = man.lct_register.mcs_import %}
     <p class="muted">LCT Register MCS_IMPORT rows (UKPN, months owned by a registered MCS source): {{ '{:,}'.format(mi.rows_in_mcs_covered_months) }};
         confirmed as MCS {{ '{:,}'.format(mi.confirmed) }} ({{ '%.1f'|format(100 * (mi.match_rate_confirmed or 0)) }}%), possible {{ '{:,}'.format(mi.possible) }},
-        distinct {{ '{:,}'.format(mi.distinct) }}; not confirmed {{ '%.1f'|format(100 * mi.unmatched_share) }}% (limit {{ '%.0f'|format(100 * mi.threshold_max_unmatched_share) }}%{% if mi.aggregate_is_gate is defined and not mi.aggregate_is_gate %}, reported only for the PascalCase export{% endif %}; lct_mcs_import_matching.csv)</p>
+        distinct {{ '{:,}'.format(mi.distinct) }}; not confirmed {{ '%.1f'|format(100 * mi.unmatched_share) }}% (reference {{ '%.0f'|format(100 * mi.threshold_max_unmatched_share) }}%{% if mi.aggregate_is_gate is defined and not mi.aggregate_is_gate %}, informational only: MCS_IMPORT rows are not counted as LCT additions (approved 2026-12-08){% endif %}; lct_mcs_import_matching.csv)</p>
     {% if mi.month_warn_unmatched_share is defined %}<p class="muted">Per month (warning only, limit {{ '%.0f'|format(100 * mi.month_warn_unmatched_share) }}%{% if mi.month_min_rows is defined %}, months with at least {{ mi.month_min_rows }} rows{% endif %}):
         {% for x in mi.months_above_month_threshold %}{{ x.period }} {{ '%.1f'|format(100 * x.unmatched_share) }}% of {{ '{:,}'.format(x.rows) }}{% if x.explained_by %} ({{ x.explained_by }}){% else %} <strong>WARNING</strong>{% endif %}{% if not loop.last %}; {% endif %}{% else %}no month above the limit{% endfor %}</p>{% endif %}{% endif %}
 {% endif %}

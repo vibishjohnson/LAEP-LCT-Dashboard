@@ -105,10 +105,11 @@ def test_tampered_or_failed_charger_candidate_is_refused(tmp_path):
     (cd / "manifest.json").write_text(json.dumps(cm))
     # review builds exclude buses and HGVs (2026-12-03): a valid EV body-type split of the C1 release in force is also required
     from data_manager import review_ev_exclusion as EX
-    from tests.test_review_ev_exclusion import C1_SHA, make_split
+    from tests.test_review_ev_exclusion import C1_SHA, CURRENT_VEH, make_split
     sid, _ = make_split(tmp_path / "c1ws")
     import unittest.mock as um
-    with um.patch.object(EX, "current_c1_lsoa", lambda: {"release_id": "R-TEST", "path": "x", "sha256": C1_SHA}):
+    with um.patch.object(EX, "current_c1_lsoa", lambda: {"release_id": "R-TEST", "path": "x", "sha256": C1_SHA}), \
+            um.patch.object(EX, "current_veh0142", lambda registry_root=None: CURRENT_VEH, create=True):
         with pytest.raises(RS.SelectionError, match="choose an EV body-type split"):
             RS.validate_selection("MCSC-T", "EVCC-T", st, require_current=False, c1_workspace=str(tmp_path / "c1ws"))
         assert RS.validate_selection("MCSC-T", "EVCC-T", st, require_current=False, ev_split=sid, c1_workspace=str(tmp_path / "c1ws"))["mcs"]["id"] == "MCSC-T"
@@ -307,6 +308,40 @@ def test_source_table_lists_every_source_with_fallback_warning_and_mismatch(tmp_
     assert s3["hash_cache"]["misses"] >= 1 and {r["key"]: r for r in s3["sources"]}["lct_register"]["sha256"] != lct["sha256"]
 
 
+def test_data_status_uses_the_lct_register_profile_of_the_current_adapter(tmp_path, monkeypatch):
+    """2026-12-07: a registration profiled by an older adapter (vintage blank: 'Z' stamps were not parsed) is recomputed in the
+    background into the workspace cache; /data-status then shows the vintage without a re-upload. sources.json is not rewritten."""
+    from data_manager import chargers as CH
+    from data_manager import lct_register as LR
+    from data_manager.mcs import geography
+    from data_manager.mcs.geography import Geography
+    from tests.mcs_fixtures import lct_file_full
+    from tests.test_chargers import _null_rows
+    lk = tmp_path / "lk"
+    lk.mkdir()
+    (lk / "pc.csv").write_text("postcode,LSOA21CD\nAB1 1AA,L1\nZZ1 1ZZ,L9\n", encoding="utf-8")
+    (lk / "dno.csv").write_text("LSOA21CD,LAD22CD,LAD22NM,Majority Licence area\nL1,E1,Alpha,EPN\nL9,N1,North,NPG\n", encoding="utf-8")
+    (lk / "laep.csv").write_text("ID_CODE,NAME,LAEP\nE1,Alpha,LAEP-X\n", encoding="utf-8")
+    geo = Geography({"postcode_lsoa": str(lk / "pc.csv"), "lsoa_dno": str(lk / "dno.csv"), "la_laep": str(lk / "laep.csv")})
+    monkeypatch.setattr(geography, "load", lambda *a, **k: geo)
+    _, args, ws = _status(tmp_path, cache_path=False)
+    CH.register_source(str(ws), lct_file_full(tmp_path / "db.csv", _null_rows(), "DATABRICKS"), "lct_register", "DFES 2027 lct register.csv", "reviewer")
+    regp = ws / "chargers" / "sources.json"
+    reg = json.loads(regp.read_text(encoding="utf-8"))
+    rec = reg["current"]["lct_register"]
+    rec["profile"] = {**rec["profile"], "adapter": "lct-register-adapter/1", "vintage": ""}
+    rec["summary"]["vintage"] = ""
+    regp.write_text(json.dumps(reg), encoding="utf-8")
+    before = regp.read_bytes()
+    lct = {r["key"]: r for r in RS.status(**args)["sources"]}["lct_register"]
+    assert lct["vintage"] is None and any("being recomputed" in n for n in lct["notes"])
+    assert LR.wait_for_refresh(60)
+    lct = {r["key"]: r for r in RS.status(**args)["sources"]}["lct_register"]
+    assert lct["vintage"] == "2026-11-23" and lct["latest"] == "2026-11" and any("recomputed with " + LR.ADAPTER_VERSION in n for n in lct["notes"])
+    assert any("no usable installation date" in n for n in lct["notes"])
+    assert regp.read_bytes() == before and os.path.exists(LR.profile_cache_path(str(ws), rec["sha256"]))
+
+
 def test_stale_candidates_are_attributed_to_their_source(tmp_path):
     _, args, ws = _status(tmp_path, cache_path=False)
     d = ws / "chargers" / "candidates" / "EVCC-T"
@@ -374,7 +409,8 @@ def _sealed_mcs(ws, cid, created, fingerprint, qa=(28, 28), warnings=()):
     (d / "manifest.json").write_text(json.dumps(man))
 
 
-def _sealed_charger(ws, cid, lct_sha, zap_sha, registration_warning=None):
+def _sealed_charger(ws, cid, lct_sha, zap_sha, registration_warning=None, method="current", created="2026-12-02T10:00:00Z"):
+    from data_manager import chargers as CH
     from data_manager.mcs.store import sha256_file
     d = ws / "chargers" / "candidates" / cid
     d.mkdir(parents=True)
@@ -382,10 +418,12 @@ def _sealed_charger(ws, cid, lct_sha, zap_sha, registration_warning=None):
     lct = {"sha256": lct_sha, "vintage": "2026-01-05"}
     if registration_warning:
         lct["registration"] = {"state": "FALLBACK", "warning": registration_warning}
-    (d / "manifest.json").write_text(json.dumps({
-        "candidate_id": cid, "created_at": "2026-12-02T10:00:00Z", "months": ["2026-03"], "qa": {"passed": 5, "total": 5},
-        "seal_sha256": "s", "files_sha256": {"b.csv": sha256_file(str(d / "b.csv"))}, "geography_lookups": _FakeGeo.sha,
-        "lct_register": lct, "zapmap": {"sha256": zap_sha, "latest_added": "2026-01-31", "snapshot_period": "2026-01-01"}}))
+    man = {"candidate_id": cid, "created_at": created, "months": ["2026-03"], "qa": {"passed": 5, "total": 5},
+           "seal_sha256": "s", "files_sha256": {"b.csv": sha256_file(str(d / "b.csv"))}, "geography_lookups": _FakeGeo.sha,
+           "lct_register": lct, "zapmap": {"sha256": zap_sha, "latest_added": "2026-01-31", "snapshot_period": "2026-01-01"}}
+    if method:                                  # method=None: a candidate sealed before manifests recorded it (evcc-method/1)
+        man["method"] = CH.METHOD_VERSION if method == "current" else method
+    (d / "manifest.json").write_text(json.dumps(man))
 
 
 def _cli_workspace(tmp_path):
@@ -409,10 +447,11 @@ def cli(tmp_path, monkeypatch):
     from data_manager import review_build as RB
     from data_manager import review_ev_exclusion as EX
     from data_manager.mcs import candidate as CAND
-    from tests.test_review_ev_exclusion import C1_SHA, make_split
+    from tests.test_review_ev_exclusion import C1_SHA, CURRENT_VEH, make_split
     ws = _cli_workspace(tmp_path)
     monkeypatch.setattr(CAND, "current_inputs", lambda store, **kw: ({}, "now", None))
     monkeypatch.setattr(EX, "current_c1_lsoa", lambda: {"release_id": "R-TEST", "path": "x", "sha256": C1_SHA})
+    monkeypatch.setattr(EX, "current_veh0142", lambda registry_root=None: CURRENT_VEH, raising=False)
     make_split(tmp_path / "c1ws")
     built = []
     monkeypatch.setattr(RB, "build", lambda out, m, c, w, v=None, **kw: built.append((m, c, w)) or
@@ -454,6 +493,64 @@ def test_review_build_cli_defaults_to_newest_current_candidates(cli, capsys):
     assert cli.built == [("MCSC-OLDER-CURRENT", "EVCC-T", str(cli.ws))]
     cli.run("--mcs-candidate", "MCSC-OLDER-CURRENT")              # an explicit id with the other defaulted
     assert cli.built[-1][:2] == ("MCSC-OLDER-CURRENT", "EVCC-T")
+
+
+def test_charger_candidate_built_with_an_older_method_version_is_refused_and_shown_stale(cli, capsys, tmp_path):
+    """Approved 2026-12-08: a charger candidate built with an older charger method (no 'method' in the manifest = evcc-method/1,
+    e.g. EVCC-2025-04-2026-11-d988beaad4) is stale even when its LCT Register / ZapMap files are current: newest_current skips
+    it, validate_selection refuses it and /data-status shows it stale with the reason."""
+    from data_manager import chargers as CH
+    from data_manager.mcs.store import Store, sha256_file
+    src = tmp_path / "src"
+    shas = (sha256_file(str(src / "lct.csv")), sha256_file(str(src / "zap.csv")))
+    _sealed_charger(cli.ws, "EVCC-OLD-METHOD", *shas, method=None, created="2026-12-03T00:00:00Z")     # newer than EVCC-T
+    _sealed_charger(cli.ws, "EVCC-OTHER-METHOD", *shas, method="evcc-method/1", created="2026-12-04T00:00:00Z")
+    _sealed_mcs(cli.ws, "MCSC-NOW", "2026-12-02T14:00:00Z", "now")
+    store = Store(root=str(cli.ws), geo=_FakeGeo(), repo_root=str(tmp_path))
+    assert RS.newest_current(store, str(tmp_path))[1] == "EVCC-T"
+    assert RS.charger_method_stale({"method": CH.METHOD_VERSION}) is None
+    assert "built with an older method version (evcc-method/1; current " + CH.METHOD_VERSION + ")" in RS.charger_method_stale({})
+    for cid in ("EVCC-OLD-METHOD", "EVCC-OTHER-METHOD"):
+        with pytest.raises(SystemExit) as e:
+            cli.run("--mcs-candidate", "MCSC-NOW", "--charger-candidate", cid)
+        err = capsys.readouterr().err
+        assert e.value.code == 2 and "built with an older method version" in err, err
+    cli.run()                                                    # defaults skip the old-method candidates
+    assert cli.built == [("MCSC-NOW", "EVCC-T", str(cli.ws))]
+    # the status page: the old-method candidate is stale with its reason, the current one is current
+    repo, ws = _repo(tmp_path / "page")
+    zap = sha256_file(str(repo / "lct" / "zapmap.csv")); lct = sha256_file(str(repo / "lct" / "LCT Register.csv"))
+    _sealed_charger(ws, "EVCC-OLD", lct, zap, method=None, created="2026-12-03T00:00:00Z")
+    _sealed_charger(ws, "EVCC-NEW", lct, zap, created="2026-12-01T00:00:00Z")
+    from data_manager.smmt_candidate_builder import SMmtCandidateBuilder
+    s = RS.status(repo=str(repo), store=Store(root=str(ws), geo=_FakeGeo(), repo_root=str(repo)), today=dt.date(2026, 12, 8),
+                  cache_path=False, smmt_builder=SMmtCandidateBuilder(str(repo), db_path=str(tmp_path / "none.db")),
+                  c1_registry_root=str(tmp_path / "c1reg"), dft_registry_root=str(tmp_path / "dftreg"))
+    cc = {c["id"]: c for c in s["candidates"]["chargers"]}
+    assert not cc["EVCC-OLD"]["current"] and "built with an older method version" in cc["EVCC-OLD"]["stale_reason"]
+    assert cc["EVCC-NEW"]["current"] and cc["EVCC-NEW"]["stale_reason"] is None
+    assert any(w.startswith("newest charger candidate EVCC-OLD is stale: built with an older method version") for w in s["warnings"])
+    from flask import Flask
+    from data_manager import review_web
+    import re
+    app = Flask(__name__, template_folder=os.path.join(REPO, "templates"))
+    review_web.init_app(app, store=Store(root=str(ws), geo=_FakeGeo(), repo_root=str(repo)))
+    app.extensions["lct_smmt"] = types.SimpleNamespace(builder=SMmtCandidateBuilder(str(repo), db_path=str(tmp_path / "none.db")))
+    app.config["LCT_HASH_CACHE"] = str(tmp_path / "page_cache.json")
+    html = app.test_client().get("/data-status").get_data(as_text=True)
+    row = re.search(r"<tr><td>EVCC-OLD</td>.*?</tr>", html, re.S).group(0)
+    assert ">stale<" in row and "built with an older method version" in row
+
+
+def test_mcs_candidates_are_covered_by_outputs_version_in_the_fingerprint(tmp_path, monkeypatch):
+    """MCS candidates need no separate method check: OUTPUTS_VERSION (and the matching method) are in method_spec, so the input
+    fingerprint the gate compares changes with them."""
+    from data_manager.mcs import candidate as CAND
+    spec = CAND.method_spec()
+    assert spec["outputs"] == CAND.OUTPUTS_VERSION and spec["matching"] and "mcs_import_in_policy_matching" in spec["rules"]
+    before = CAND.method_sha256()
+    monkeypatch.setattr(CAND, "OUTPUTS_VERSION", "20b.3")
+    assert CAND.method_sha256() != before
 
 
 def test_candidate_warnings_are_shown_next_to_qa(tmp_path, monkeypatch):

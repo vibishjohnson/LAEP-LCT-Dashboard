@@ -14,6 +14,17 @@ Every candidate pair is classified from several pieces of evidence, never from t
 Assignment is one-to-one (each MCS and each LCT record is used once): pairs are taken strongest first
 (CONFIRMED before POSSIBLE, then the smallest date gap). The preferred record of a pair is MCS; the LCT Key is
 kept as provenance. Policies decide what is counted; this module only classifies.
+
+Approved by user 2026-12-08 (mcs-lct-match/2):
+  D2  Heat pump repeat notifications: LCT Register Heat Pump rows with the same MPAN, installation date and rating
+      (Generation_Rating converted to kW; rating_key) are one notification: counted once, never zero. repeat_notifications()
+      de-duplicates only among rows that would otherwise be counted (Connected, UKPN, valid date, not MCS_IMPORT) and flags every
+      repeat after the first such row in register order; the candidate removes them before matching and counting. Non-counted
+      rows never suppress a counted row. Solar PV is not de-duplicated.
+  D3  MCS_IMPORT rows (Databricks source == MCS_IMPORT; PascalCase Initiate_Request == "MCS_Import") are flagged mcs_import
+      and never counted as LCT additions in any policy (methodology.installations). They are removed BEFORE the matching used
+      for the policies (so they cannot take an MCS partner from another register row); a separate diagnostic matching pass
+      with them included gives the informational MCS_IMPORT match-rate metric (candidate.build).
 """
 import collections
 import datetime as dt
@@ -24,7 +35,7 @@ import pandas as pd
 from .. import lct_register as LR
 from . import contract as K
 
-METHOD_VERSION = "mcs-lct-match/1"
+METHOD_VERSION = "mcs-lct-match/2"
 RULES = {
     # Evidence (Phase 19C, Apr 2024 - Mar 2026): for same-technology pairs sharing MPAN and postcode the date gap
     # density falls from ~870/day (first week) to ~25/day at 3-6 months and ~6/day beyond 6 months; 183 days keeps
@@ -39,6 +50,11 @@ RULES = {
     "lct_counted_status": ("Connected",),
     "solar_utility_kw": 1000.0,   # >= 1 MW belongs with ECR utility-scale generation, never in small-scale flows
     "hp_max_plausible_kw": 100.0, # larger "kW" ratings in the register are not credible domestic heat pumps
+    # D2 / D3, approved by user 2026-12-08 (D2 scope and D3 ordering clarified by user 2026-12-08, outputs 20b.4)
+    "repeat_notification_technologies": ("Heat Pump",),   # same MPAN + installation date + rating: first in register order kept
+    "repeat_notification_scope": "counted rows only (Connected, UKPN, valid date, not MCS_IMPORT): count once, never zero",
+    "mcs_import_counted": False,                          # MCS_IMPORT register rows never count as LCT additions (any policy)
+    "mcs_import_in_policy_matching": False,               # removed before the policy matching; diagnostic pass for the metric
 }
 LCT_COLUMNS = ["Key", "MPAN", "MPAN_Postcode", "Type", "Category", "Generation_Rating", "Unit", "Installation_Date",
                "Commissioning_Date", "DNO", "Status", "Property_Type", "DW_ModifiedDate"]
@@ -61,6 +77,8 @@ def load_lct(path, geo, today=None, rules=RULES):
     if missing:
         raise LCTError(LR.missing_message(fmt, missing) if fmt != LR.PASCAL else f"LCT Register is missing required columns {missing}")
     use = [c for c in LCT_COLUMNS + ["Register_Source"] if c in hdr]
+    if fmt == LR.PASCAL and "Initiate_Request" in hdr:   # D3: MCS_IMPORT rows of the PascalCase export
+        use.append("Initiate_Request")
     parts, rows, mods, units = [], 0, set(), collections.Counter()
     for ch in LR.read(path, use, fmt=fmt):
         rows += len(ch)
@@ -78,10 +96,12 @@ def load_lct(path, geo, today=None, rules=RULES):
     cut = min(vintage or "9999-12-31", today)
     d = lct.Installation_Date.map(lambda x: K.parse_date(x)[0] or "")
     loc = [geo.locate(p) for p in lct.MPAN_Postcode]
-    kw, cst = [], []
+    kw, cst, rkey = [], [], []
     for raw, unit, t in zip(lct.Generation_Rating, lct.Unit, lct.technology):
         v, s = K.parse_capacity(raw)
         f = UNITS_KW.get(str(unit).strip().lower())
+        # D2 rating key: the rating in kW before any plausibility rule; the raw text and unit where it cannot be converted
+        rkey.append(f"{round(v * f, 6)}" if v is not None and f is not None else f"RAW:{str(raw).strip()}|{str(unit).strip().lower()}")
         if v is None:
             kw.append(None); cst.append(s); continue
         if f is None:
@@ -104,9 +124,18 @@ def load_lct(path, geo, today=None, rules=RULES):
         "postcode": [l[1] or "" for l in loc], "scope_status": [l[0] for l in loc], "lsoa21cd": [l[2] for l in loc],
         "dno": [l[3] for l in loc], "lad22cd": [l[4] for l in loc], "laep": [l[5] for l in loc], "native_dno": lct.DNO.values,
         "mpan": [K.mpan_status(m)[0] or "" for m in lct.MPAN], "mpan_status": [K.mpan_status(m)[1] for m in lct.MPAN],
-        "kw": kw, "capacity_status": cst})
+        "kw": kw, "capacity_status": cst, "rating_key": rkey})
     if "Register_Source" in lct:   # Databricks extract only: SAP_CRM / LEGACY / MCS_IMPORT (for the MCS_IMPORT QA metric)
         out["register_source"] = lct.Register_Source.str.strip().str.upper().values
+        out["mcs_import"] = (out.register_source == LR.MCS_IMPORT).values
+    elif "Initiate_Request" in lct:   # PascalCase export
+        out["mcs_import"] = (lct.Initiate_Request.str.strip() == "MCS_Import").values
+    else:
+        out["mcs_import"] = False
+    # rows without a usable installation date are never dated (no date is invented): excluded from monthly counts, reported
+    ukpn = out.scope_status == "UKPN"
+    nodate, after = ukpn & (out.date_status == "INVALID"), ukpn & (out.date_status == "AFTER_VINTAGE")
+    nd = out[nodate].assign(src=out.register_source if "register_source" in out else "(no source column)")
     info = {"path": path, "exists": True, "format": fmt, "rows": rows, "hp_solar_rows": len(out), "latest_modified": vintage, "vintage_cutoff": cut,
             "units": dict(units), "status": out.status.value_counts().to_dict(),
             "scope": out.scope_status.value_counts().to_dict(),
@@ -114,8 +143,33 @@ def load_lct(path, geo, today=None, rules=RULES):
             "located_ukpn_but_native_dno_other": int(((~out.native_dno.isin(["EPN", "LPN", "SPN"])) & (out.scope_status == "UKPN")).sum()),
             "capacity_status": out.groupby(["technology", "capacity_status"]).size().rename("n").reset_index().to_dict("records"),
             "date_status": out.date_status.value_counts().to_dict(),
+            "installation_date_missing_ukpn": [{"source": s, "technology": t, "status": st, "rows": int(n)}
+                                               for (s, t, st), n in nd.groupby(["src", "technology", "status"]).size().items()],
+            "installation_date_missing_ukpn_connected": {t: int(n) for t, n in nd[nd.status == "Connected"].technology.value_counts().items()},
+            "installation_date_after_vintage_ukpn": int(after.sum()),
+            "installation_date_after_vintage_max": out.date[after].max() if after.any() else "",
             "note": "read-only; scope from the same postcode lookup as MCS (native DNO compared, not used)"}
     return info, out
+
+
+def repeat_notifications(lct, rules=RULES, months=None):
+    """D2 (approved 2026-12-08; "count once, never zero" clarified 2026-12-08): True for LCT rows of
+    rules["repeat_notification_technologies"] that repeat an earlier row in register order with the same technology, MPAN,
+    installation date and rating (rating_key). Only rows that would otherwise be counted take part - status in
+    rules["lct_counted_status"], UKPN scope, valid date, not MCS_IMPORT (D3), usable MPAN and, when months is given, a candidate
+    month - so a non-counted row (e.g. Expired) never suppresses a Connected row, and non-counted rows are never flagged."""
+    out = pd.Series(False, index=lct.index)
+    if not len(lct):
+        return out
+    mi = lct["mcs_import"].astype(bool) if "mcs_import" in lct else pd.Series(False, index=lct.index)
+    elig = (lct.technology.isin(rules["repeat_notification_technologies"]) & (lct.mpan != "") & ~mi
+            & lct.status.isin(rules["lct_counted_status"]) & (lct.scope_status == "UKPN") & (lct.date_status == "VALID"))
+    if months is not None:
+        elig &= lct.period.isin(months)
+    keyed = lct[elig]
+    dup = keyed.duplicated(["technology", "mpan", "date", "rating_key"], keep="first")
+    out.loc[dup[dup].index] = True
+    return out
 
 
 def mcs_frame(recs):

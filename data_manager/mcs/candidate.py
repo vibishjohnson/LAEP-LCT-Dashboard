@@ -36,11 +36,20 @@ from . import methodology as Y
 from .store import Store, now, replace_with_retry, sha256_file
 
 SCHEMA = "lct-mcs-candidate/2"
-OUTPUTS_VERSION = "20b.2"     # bump when output files change for the same inputs and method, so ids never collide
+OUTPUTS_VERSION = "20b.4"     # bump when output files change for the same inputs and method, so ids never collide
+# 20b.4 (2026-12-08, approved by user): D2 counts a repeat once, never zero - de-duplication only among rows that would otherwise
+# be counted (Connected, UKPN, valid date, candidate month, not MCS_IMPORT); D3 ordering - MCS_IMPORT rows removed before the
+# policy matching, their match classes from a separate diagnostic pass (match_pairs_mcs_import_diagnostic.csv). Every MCSC id
+# changes (MCSC-2024-04-2026-10-70fde13c5a is stale).
+# 20b.3 (2026-12-08, approved by user): D2 heat pump repeat notifications removed before matching (lct_hp_repeat_notifications.csv);
+# D3 MCS_IMPORT rows excluded from LCT additions in every policy (lct_mcs_import_excluded.csv; QA lct_mcs_import_excluded_from_policies;
+# lct_mcs_import_rows_matched is informational for both formats: lct_mcs_import_rows_matched_reported). Every MCSC id changes
+# (MCSC-2024-04-2026-10-bd32b8ecbf is stale).
 # 20b.2 (2026-12-02): lct_mcs_import_matching.csv gains per-month columns; qa.csv gains lct_mcs_import_rows_matched_by_month and,
 # for the PascalCase export, lct_mcs_import_rows_matched_reported. Every MCSC id changes (MCSC-2024-04-2026-03-1cdf909bb4 is stale).
-# QA limit for LCT Register MCS_IMPORT rows (Databricks extract only) left unconfirmed as MCS duplicates in months owned by
-# a registered MCS source (lct_mcs_import_rows_matched). Basis: see MCS_IMPORT_THRESHOLD_BASIS.
+# Reference share for LCT Register MCS_IMPORT rows left unconfirmed as MCS duplicates in months owned by a registered MCS source
+# (lct_mcs_import_rows_matched_reported). Since D3 (2026-12-08) MCS_IMPORT rows are never counted, so the share is informational
+# (a matching-quality signal) and no longer a gate. Basis: see MCS_IMPORT_THRESHOLD_BASIS.
 MCS_IMPORT_MAX_UNMATCHED_SHARE = 0.05
 MCS_IMPORT_THRESHOLD_BASIS = (
     "Real Databricks extract lct_register_latest.csv (vintage 2026-09-01) against the 24 registered MCS months 2024-04..2026-03: "
@@ -88,6 +97,16 @@ DECISIONS = [   # proposed for methodology sign-off (Phase 19D); none is a publi
     "9. ECR connected solar >= 1 MW is a separate utility-scale series; nothing >= 1 MW and no ECR MPAN enters small-scale flows",
     "10. PROVISIONAL months shown with reasons (periods.csv): latest MCS month, LCT reporting lag, LCT match edge and the "
     "December 2025 MCS extract whose MPANs are unusable (a corrected extract can replace it through the uploader)",
+    "11. D2 (approved by user 2026-12-08): LCT Register Heat Pump repeat notifications - same MPAN, installation date and rating "
+    "(kW) - count once, never zero: only rows that would otherwise be counted (Connected, UKPN, valid date, not MCS_IMPORT) are "
+    "de-duplicated; the first such row in register order is kept and the others are removed before matching and counting "
+    "(lct_hp_repeat_notifications.csv). A non-counted row (e.g. Expired) never suppresses a Connected row. Heat Pump only; Solar PV unchanged",
+    "12. D3 (approved by user 2026-12-08): LCT Register MCS_IMPORT rows (Databricks source MCS_IMPORT; PascalCase Initiate_Request "
+    "MCS_Import) are excluded from LCT additions in every policy for Heat Pump and Solar PV (lct_mcs_import_excluded.csv) and are "
+    "removed before the policy matching, so they cannot take an MCS partner from another register row; a separate diagnostic "
+    "matching pass reports their MCS match rate (informational, no longer a gate; match_pairs_mcs_import_diagnostic.csv)",
+    "13. D4 (approved by user 2026-12-08): FY 2025/26 heat pump figures are labelled PROVISIONAL in review builds: FY 2025/26 heat "
+    "pump additions may change as later MCS months confirm LCT Register records as MCS duplicates",
 ]
 
 
@@ -105,7 +124,9 @@ PRESENTATION = {
         "caveats": ["Includes LCT Register installations not confirmed as MCS duplicates; uncertain matches are counted "
                     "and quantified separately",
                     "Some LSOAs have no DFES opening: the local opening and modelled stock are PARTIAL there, never estimated",
-                    "Actuals include commercial heat pumps; the DFES opening is domestic only"],
+                    "Actuals include commercial heat pumps; the DFES opening is domestic only",
+                    "PROVISIONAL: FY 2025/26 heat pump additions may change as later MCS months confirm LCT Register records as MCS "
+                    "duplicates (approved by user 2026-12-08)"],
     },
     "Solar PV": {
         "chart_title_monthly": "Domestic rooftop solar PV: monthly installations and capacity added",
@@ -233,6 +254,23 @@ def lct_registration(store, lct_path=None):
     rec = r["registration"] or {}
     return {"state": "REGISTERED" if r["registered"] else "FALLBACK", "path": r["path"], "warning": r["warning"],
             **{k: rec.get(k) for k in ("sha256", "original_filename", "registered_by", "registered_at", "reason")}}
+
+
+def lct_date_warnings(lct_info):
+    """Manifest warnings (reported, not QA failures; counting unchanged) for UKPN Heat Pump / Solar PV register rows that
+    have no usable installation date (never dated: excluded from monthly counts) or are dated after the register vintage."""
+    out = []
+    conn = lct_info.get("installation_date_missing_ukpn_connected") or {}
+    if sum(conn.values()):
+        out.append(f"LCT Register: {sum(conn.values()):,} UKPN Connected Heat Pump / Solar PV rows have no usable installation date ("
+                   + ", ".join(f"{t} {n:,}" for t, n in sorted(conn.items())) + "): they are not dated (no date is invented) and are "
+                   "excluded from monthly counts")
+    after = lct_info.get("installation_date_after_vintage_ukpn") or 0
+    if after:
+        out.append(f"LCT Register: {after:,} UKPN Heat Pump / Solar PV rows are dated after the register vintage "
+                   f"{lct_info.get('vintage_cutoff')} (latest {lct_info.get('installation_date_after_vintage_max')}): "
+                   f"AFTER_VINTAGE, not counted")
+    return out
 
 
 def _lct_adapter_inputs(path):
@@ -411,8 +449,41 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
                                     "capacity_status"])
         check("lct_register_available", False, f"LCT Register not found at {lct_path}: combined policies equal MCS only")
     progress("classifying MCS / LCT matches (evidence-based, one-to-one)")
+    # ---- D2 (approved 2026-12-08): heat pump repeat notifications counted once, never zero (removed before matching and
+    # counting). Only rows that would otherwise be counted take part (Connected, UKPN, valid date, candidate month, not MCS_IMPORT).
+    rep = M.repeat_notifications(lct, months=months)
+    rm = lct[rep]
+    rm_counted = rm[(rm.scope_status == "UKPN") & (rm.date_status == "VALID") & rm.period.isin(months)
+                    & rm.status.isin(M.RULES["lct_counted_status"])] if len(rm) else rm
+    put("lct_hp_repeat_notifications.csv", rm.assign(kw0=pd.to_numeric(rm.kw, errors="coerce").fillna(0.0)).groupby(
+        ["period", "technology", "dno", "scope_status", "status"], dropna=False).agg(removed=("record_id", "size"), kw_known=("kw0", "sum")).reset_index()
+        if len(rm) else pd.DataFrame(columns=["period", "technology", "dno", "scope_status", "status", "removed", "kw_known"]))
+    lct = lct[~rep]
+    lct_info["hp_repeat_notifications"] = {
+        "rule": "Heat Pump rows with the same MPAN, installation date and rating (kW) count once, never zero: de-duplicated only "
+                "among rows that would otherwise be counted (Connected, UKPN, valid date, candidate month, not MCS_IMPORT); first "
+                "such row in register order kept (approved by user 2026-12-08)", "removed": int(len(rm)),
+        "removed_by_status": {str(k): int(v) for k, v in rm.status.value_counts().items()} if len(rm) else {},
+        "removed_by_source": ({str(k): int(v) for k, v in rm.register_source.value_counts().items()} if "register_source" in rm and len(rm) else {}),
+        "removed_ukpn_connected_in_months": int(len(rm_counted)),
+        "removed_ukpn_connected_by_period_dno": ({f"{p}|{d}": int(n) for (p, d), n in rm_counted.groupby(["period", "dno"]).size().items()}
+                                                if len(rm_counted) else {})}
+    left = int(M.repeat_notifications(lct, months=months).sum())
+    check("lct_hp_repeat_notifications_counted_once", left == 0,
+          f"{len(rm):,} LCT Heat Pump repeat notifications removed before matching ({len(rm_counted):,} UKPN Connected in the candidate "
+          f"months; non-counted rows never suppress a counted row); {left} repeats left")
     mcs_f = M.mcs_frame(r.assign(installation_type=r.get("installation_type", "")))
-    mcs_c, lct_c, acc, allp = M.classify(mcs_f, lct)
+    # ---- D3 ordering (approved 2026-12-08): MCS_IMPORT rows are removed BEFORE the matching used for the policies, so they never
+    # take an MCS partner from another register row. A separate diagnostic pass with them included gives their match classes
+    # (the informational MCS_IMPORT match-rate metric); those rows join lct_c with match_pass "diagnostic_mcs_import" and count
+    # in no policy.
+    lct_mi = lct["mcs_import"].astype(bool) if "mcs_import" in lct else pd.Series(False, index=lct.index)
+    mcs_c, lct_c, acc, allp = M.classify(mcs_f, lct[~lct_mi])
+    lct_c = lct_c.assign(match_pass="policy")
+    if lct_mi.any():
+        _, lct_d, acc_d, _ = M.classify(mcs_f, lct)
+        lct_c = pd.concat([lct_c, lct_d[lct_mi.values].assign(match_pass="diagnostic_mcs_import")], ignore_index=True)
+        put("match_pairs_mcs_import_diagnostic.csv", acc_d[acc_d.lct_id.isin(set(lct.record_id[lct_mi]))].reset_index(drop=True))
     put("match_pairs.csv", acc)
     put("match_window_evidence.csv", M.window_evidence(mcs_f, lct))
     check("one_to_one_assignment", acc.mcs_id.is_unique and acc.lct_id.is_unique,
@@ -436,10 +507,9 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
     put("lct_register_monthly.csv", lm)
 
     # ---- MCS_IMPORT register rows: copies of MCS certificates, identified by Register_Source == MCS_IMPORT (Databricks extract)
-    # or Initiate_Request == "MCS_Import" (PascalCase export). They go through the same matching as every register row
-    # (Policy B unchanged); the share left unconfirmed in months owned by a registered MCS source would be added on top of MCS
-    # under Policy B, so it is measured and bounded (aggregate: failing check for the Databricks extract, reported only for the
-    # PascalCase export; per month: warning only).
+    # or Initiate_Request == "MCS_Import" (PascalCase export). They go through the same matching as every register row, but since
+    # D3 (approved 2026-12-08) they are never counted as LCT additions in any policy; the share left unconfirmed in months owned by
+    # a registered MCS source is therefore an informational matching-quality metric for both formats (never a gate; per month: warning only).
     mi, mi_field, mi_warnings = None, None, []
     if "register_source" in lct_c:
         mi, mi_field = l_in[l_in.register_source == LR.MCS_IMPORT], "register_source"
@@ -481,9 +551,9 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
                        "unmatched_share": float(r_.month_unmatched_share), "explained_by": why.get(r_.month_flag)}
                       for r_ in flagged.itertuples()]
         unexplained = [x for x in month_rows if not x["explained_by"]]
-        # The 5% limit was derived from the Databricks extract and is a gate there. For the PascalCase export the same metric
-        # is reported only (never fails; approved 2026-12-02): the real export is at 5.1%.
-        gate = mi_field == "register_source"
+        # Informational for both formats since D3 (approved 2026-12-08): MCS_IMPORT rows are excluded from every policy, so an
+        # unconfirmed MCS_IMPORT row no longer adds an MCS certificate copy on top of MCS. (Before: gate for the Databricks extract.)
+        gate = False
         lct_info["mcs_import"] = {"source_field": MCS_IMPORT_SOURCE_FIELDS[mi_field], "aggregate_is_gate": gate,
                                   "rows_ukpn_in_candidate_months": int(g.mcs_import_rows.sum()), "rows_in_mcs_covered_months": n,
                                   "confirmed": conf, "possible": poss, "distinct": int(cv.distinct.sum()), "unmatched_not_confirmed": n - conf,
@@ -496,16 +566,10 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
                                   "months_above_month_threshold": month_rows}
         agg = (f"LCT Register MCS_IMPORT rows (UKPN, valid dates) in months owned by a registered MCS source: {n:,}; CONFIRMED as MCS "
                f"{conf:,}, POSSIBLE {poss:,}, DISTINCT {n - conf - poss:,}; not confirmed {n - conf:,} = {share:.1%} "
-               f"(limit {MCS_IMPORT_MAX_UNMATCHED_SHARE:.0%}: above it, Policy B would add MCS certificate copies on top of MCS)")
-        if gate:
-            check("lct_mcs_import_rows_matched", share <= MCS_IMPORT_MAX_UNMATCHED_SHARE, agg)
-        else:
-            over = share > MCS_IMPORT_MAX_UNMATCHED_SHARE
-            check("lct_mcs_import_rows_matched_reported", True,   # reported only: never fails the candidate
-                  f"{'WARNING' if over else 'OK'}: {agg}. PascalCase export (Initiate_Request == MCS_Import): reported, not a gate")
-            if over:
-                mi_warnings.append(f"LCT Register MCS_IMPORT rows (PascalCase Initiate_Request): {share:.1%} not confirmed as MCS, above "
-                                   f"the {MCS_IMPORT_MAX_UNMATCHED_SHARE:.0%} limit used for the Databricks extract (reported, not a gate)")
+               f"(reference {MCS_IMPORT_MAX_UNMATCHED_SHARE:.0%}{', exceeded' if share > MCS_IMPORT_MAX_UNMATCHED_SHARE else ''})")
+        check("lct_mcs_import_rows_matched_reported", True,   # informational: never fails the candidate
+              f"INFO: {agg}. {MCS_IMPORT_SOURCE_FIELDS[mi_field]}. Informational only: MCS_IMPORT rows are excluded from LCT additions "
+              f"in every policy (D3, approved 2026-12-08), so unconfirmed rows add nothing to Policy B; the rate is a matching-quality signal")
         fmt_m = lambda xs: ", ".join(f"{x['period']} {x['unmatched_share']:.1%} of {x['rows']:,}" for x in xs)
         mpan_noted = [x for x in month_rows if (x["explained_by"] or "").startswith("PROVISIONAL")]
         small_noted = [x for x in month_rows if (x["explained_by"] or "").startswith("BELOW_MIN_ROWS")]
@@ -532,13 +596,34 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
         check(name, ok, detail)
     check("utility_scale_excluded_from_small_scale", not inst[inst.utility_scale.astype(bool) & inst[list(Y.POLICIES)].any(axis=1)].shape[0],
           "no LCT solar record >= 1 MW is counted in any small-scale policy (ECR utility-scale kept separate)")
+    # ---- D3 (approved 2026-12-08): MCS_IMPORT rows excluded from LCT additions in every policy (Heat Pump and Solar PV)
+    lmi = inst[(inst.source == "LCT") & inst.mcs_import.fillna(False).astype(bool)]
+    lmi = lmi.assign(would_b=lmi.counted_status.astype(bool) & ~lmi.utility_scale.astype(bool) & (lmi.match_class != "CONFIRMED"),
+                     would_c=lmi.counted_status.astype(bool) & ~lmi.utility_scale.astype(bool) & (lmi.match_class == "DISTINCT"),
+                     kw0=pd.to_numeric(lmi.kw, errors="coerce").fillna(0.0))
+    gx = lmi.groupby(["period", "technology", "dno", "status", "match_class"]).agg(
+        rows=("record_id", "size"), would_count_policy_b=("would_b", "sum"), would_count_policy_c=("would_c", "sum"),
+        kw_known=("kw0", "sum")).reset_index()
+    gx["kw_known"] = gx.kw_known.round(6)
+    put("lct_mcs_import_excluded.csv", gx)
+    wb = {t: int(v) for t, v in lmi.groupby("technology").would_b.sum().items()}
+    lct_info["mcs_import_excluded"] = {
+        "rule": "MCS_IMPORT register rows never count as LCT additions in any policy (approved by user 2026-12-08)",
+        "rows_ukpn_valid_in_months": int(len(lmi)), "would_count_policy_b": wb,
+        "would_count_policy_c": {t: int(v) for t, v in lmi.groupby("technology").would_c.sum().items()}}
+    counted_mi = int((inst.mcs_import.fillna(False).astype(bool) & inst[list(Y.POLICIES)].any(axis=1)).sum())
+    check("lct_mcs_import_excluded_from_policies", counted_mi == 0,
+          f"{len(lmi):,} UKPN MCS_IMPORT register rows (valid dates, candidate months) are counted in no policy; they would have added "
+          + (", ".join(f"{t} {n:,}" for t, n in sorted(wb.items())) or "none") + " to Policy B" + (f"; {counted_mi} counted" if counted_mi else ""))
     sens = l_in.assign(counted=l_in.status.isin(M.RULES["lct_counted_status"])).groupby(["period", "technology", "status", "match_class", "capacity_status"]).size().reset_index(name="lct_records")
     put("lct_status_sensitivity.csv", sens)
     put("published_comparison.csv", Y.published_comparison(totals["dno"], pd.read_csv(pub_file, low_memory=False) if os.path.exists(pub_file) else pd.DataFrame()))
 
     # ---- matching-window sensitivity, gap-band evidence and same-premises siblings (evidence only; nothing adopted)
     progress("matching-window sensitivity")
-    wtot, wcls = Y.window_sensitivity(mcs_f, lct, months, known={M.RULES["window_days"]: (inst, totals)})
+    # D3 ordering: re-matched without MCS_IMPORT rows (as the policy matching); the candidate's own window without them too
+    inst_p = inst[~inst.mcs_import.fillna(False).astype(bool)]
+    wtot, wcls = Y.window_sensitivity(mcs_f, lct[~lct_mi], months, known={M.RULES["window_days"]: (inst_p, totals)})
     for lvl, df in wtot.items():
         put(f"window_sensitivity_{lvl}.csv", df)
     put("window_sensitivity_classes.csv", wcls)
@@ -751,7 +836,7 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
                 "technologies": list(K.CANDIDATE_TECHNOLOGIES), "months": months, "inputs": inputs, "input_fingerprint": fingerprint,
                 "source_ids_in_this_workspace": {sid: sid_sha[sid] for sid in sorted(sid_sha)},
                 "lct_register": lct_info, "dfes": dfes_info, "ecr": ecr_info, "policies": Y.POLICIES, "matching_rules": M.RULES,
-                "warnings": [w for w in (lct_reg["warning"], *mi_warnings) if w],
+                "warnings": [w for w in (lct_reg["warning"], *mi_warnings, *lct_date_warnings(lct_info)) if w],
                 "geography_checks": geo.checks(), "files_sha256": files,
                 "data_sha256": _sha_json({k: v for k, v in files.items()}),
                 "qa": {"passed": sum(q["passed"] for q in qa), "total": len(qa)},

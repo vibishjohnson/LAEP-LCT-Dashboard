@@ -4,7 +4,8 @@ EV charger candidate (Phase 21): separately labelled private and public charging
 Sources (inspected):
   LCT Register (lct/LCT Register.csv)   Type "EV Charging Point" (Category Demand) and "V2G - EV Charging Point"
         (Generation + Demand); one row per notified charger (device); Import_Rating = charger rating (kW; unit KW/kW);
-        Status Connected / Accepted / Offered / Exclude / Completed; Property_Type Domestic / Non Domestic / Unknown;
+        Status Connected / Accepted / Offered / Exclude / Completed; Property_Type Domestic / Non Domestic / Unknown in the
+        PascalCase export, Domestic / Non Domestic / blank in the Databricks extract (blank for ~87% of its charger rows);
         No_Phases; MPAN and MPAN_Postcode; Installation_Date; DW_ModifiedDate (register vintage).
   ZapMap (lct/zapmap.csv)               one GB-wide snapshot (date_start_period, latest connector added date) of public
         charge points currently listed: one row per connector, with evse, device and location ids, connector power,
@@ -12,12 +13,16 @@ Sources (inspected):
         absent; it is not a history.
 
 Series (never added together: different populations and units):
-  A  PRIVATE_DOMESTIC   LCT Register EV Charging Point, Property_Type Domestic, Status Connected. Unit: notified chargers
+  A  PRIVATE_DOMESTIC   LCT Register EV Charging Point, Status Connected, and either Property_Type Domestic or (approved by
+                        user 2026-12-08, D1; METHOD_VERSION) a BLANK Property_Type with a charger rating <= 7.6 kW or no
+                        usable rating (domestic_route). Unit: notified chargers
                         (devices). Repeat notifications (same MPAN, date and rating) are counted once; a later notification
                         at the same MPAN is a separate charger (flagged REPEAT_PREMISES). kW = sum of known charger ratings
-                        (not premises capacity). No legacy 7.6 kW cut-off: higher-rated (3-phase 11 / 22 kW) domestic
-                        chargers are kept and split out as rating bands.
-  C1 PRIVATE_NONDOMESTIC_OR_UNKNOWN   as A but Property_Type Non Domestic or Unknown (workplace / fleet / unclassified)
+                        (not premises capacity). Property_Type Domestic keeps every rating: higher-rated (3-phase 11 / 22 kW)
+                        domestic chargers are kept and split out as rating bands.
+  C1 PRIVATE_NONDOMESTIC_OR_UNKNOWN   as A but Property_Type Non Domestic or any other non-blank value (e.g. PascalCase
+                        "Unknown": unchanged), or a blank Property_Type with a rating above 7.6 kW (workplace / fleet / unclassified)
+  Rating (D1) = Import_Rating with Unit kW (any case) and > 0, as for kW; anything else is an unknown rating.
   C2 V2G                LCT Register V2G - EV Charging Point, Connected (bidirectional)
   B  PUBLIC (ZapMap)    UKPN-located public charge points at the snapshot: locations, devices, EVSEs and connectors by
                         power band, and devices / connectors by first-listing month (labelled "first listed", not installed).
@@ -43,6 +48,17 @@ LEVELS = {"dno": ["dno"], "la": ["lad22cd"], "laep": ["laep"], "lsoa": ["lsoa21c
 RATING_BANDS = ((0, 7.6, "<=7.6 kW (typical single-phase home)"), (7.6, 22.5, "7.6-22 kW (higher-power / 3-phase)"),
                 (22.5, 1e9, ">22 kW"))
 UNITS_KW = {"kw": 1.0}
+# Method version of the charger candidate (part of the fingerprint, so ids change with it).
+# evcc-method/2 (approved by user 2026-12-08, D1): blank Property_Type -> domestic when the charger rating is <= 7.6 kW or unknown.
+METHOD_VERSION = "evcc-method/2"
+BLANK_PROPERTY_DOMESTIC_MAX_KW = 7.6
+BLANK_PROPERTY_WARN_SHARE = 0.10   # warn when more of the counted UKPN Connected chargers than this have a blank Property_Type
+DOMESTIC_ROUTES = {"PROPERTY_TYPE_DOMESTIC": "Property_Type Domestic",
+                   "BLANK_RATING_LE_7_6KW": "blank Property_Type, rating <= 7.6 kW -> domestic",
+                   "BLANK_RATING_UNKNOWN": "blank Property_Type, rating unknown -> domestic",
+                   "BLANK_RATING_ABOVE_7_6KW": "blank Property_Type, rating > 7.6 kW -> non-domestic",
+                   "PROPERTY_TYPE_NON_DOMESTIC": "Property_Type Non Domestic",
+                   "PROPERTY_TYPE_OTHER": "other non-blank Property_Type (e.g. Unknown) -> non-domestic / unknown (unchanged)"}
 
 
 class ChargerError(ValueError):
@@ -111,17 +127,26 @@ def lct_chargers(path, geo):
     first = out[(out.mpan != "") & ~out.duplicate_notification].sort_values(["mpan", "date", "record_id"])
     out["repeat_premises"] = False
     out.loc[first[first.duplicated(["kind", "mpan"], keep="first")].index, "repeat_premises"] = True
-    series = []
-    for k, st_, pt in zip(out.kind, out.status, out.property_type):
+    series, route = [], []
+    for k, st_, pt, kw_ in zip(out.kind, out.status, out.property_type, out.kw):
         if st_ != "Connected":
-            series.append("")
+            series.append(""); route.append("")
         elif k == "V2G":
-            series.append("V2G")
+            series.append("V2G"); route.append("")
         elif pt == "Domestic":
-            series.append("PRIVATE_DOMESTIC")
+            series.append("PRIVATE_DOMESTIC"); route.append("PROPERTY_TYPE_DOMESTIC")
+        elif pt == "":     # D1 (approved 2026-12-08): blank Property_Type classified by the charger rating
+            if kw_ is None or pd.isna(kw_):
+                series.append("PRIVATE_DOMESTIC"); route.append("BLANK_RATING_UNKNOWN")
+            elif kw_ <= BLANK_PROPERTY_DOMESTIC_MAX_KW:
+                series.append("PRIVATE_DOMESTIC"); route.append("BLANK_RATING_LE_7_6KW")
+            else:
+                series.append("PRIVATE_NONDOMESTIC_OR_UNKNOWN"); route.append("BLANK_RATING_ABOVE_7_6KW")
         else:
             series.append("PRIVATE_NONDOMESTIC_OR_UNKNOWN")
+            route.append("PROPERTY_TYPE_NON_DOMESTIC" if pt == "Non Domestic" else "PROPERTY_TYPE_OTHER")
     out["series"] = series
+    out["domestic_route"] = route
     info = {"path": path, "sha256": _sha(path), "format": fmt, "raw_rows": raw, "charger_rows": len(out), "vintage": vintage,
             "type": e.Type.value_counts().to_dict(), "status": out.status.value_counts().to_dict(),
             "property_type": out.property_type.value_counts().to_dict(), "scope": out.scope_status.value_counts().to_dict(),
@@ -129,7 +154,55 @@ def lct_chargers(path, geo):
             "native_dno_ukpn_but_located_outside": int((out.native_dno.isin(["EPN", "LPN", "SPN"]) & (out.scope_status != "UKPN")).sum()),
             "duplicate_notifications": int(out.duplicate_notification.sum()), "repeat_premises": int(out.repeat_premises.sum()),
             "rating_unknown": int(out.kw.isna().sum()), "date_status": out.date_status.value_counts().to_dict()}
+    # rows without a usable installation date are never dated (no date is invented): excluded from monthly counts, reported
+    ukpn = out.scope_status == "UKPN"
+    after = ukpn & (out.date_status == "AFTER_VINTAGE")
+    info["date_missing_ukpn_connected"] = int((ukpn & (out.date_status == "INVALID") & (out.status == "Connected")).sum())
+    info["date_after_vintage_ukpn"] = int(after.sum())
+    info["date_after_vintage_max"] = out.date[after].max() if after.any() else ""
     return info, out
+
+
+def lct_date_warnings(li):
+    """Charger-candidate manifest warnings (reported; counting unchanged) for UKPN charger rows without a usable installation
+    date or dated after the register vintage."""
+    out = []
+    if li.get("date_missing_ukpn_connected"):
+        out.append(f"LCT Register: {li['date_missing_ukpn_connected']:,} UKPN Connected EV charger rows have no usable installation date: "
+                   f"they are not dated (no date is invented) and are excluded from monthly counts")
+    if li.get("date_after_vintage_ukpn"):
+        out.append(f"LCT Register: {li['date_after_vintage_ukpn']:,} UKPN EV charger rows are dated after the register vintage "
+                   f"{li.get('vintage')} (latest {li.get('date_after_vintage_max')}): AFTER_VINTAGE, not counted")
+    return out
+
+
+def domestic_classification(c, months):
+    """D1 (approved 2026-12-08) evidence: counted UKPN Connected chargers (V2G excluded; repeat notifications removed; valid date
+    in the candidate months) by classification route, the blank Property_Type share and the domestic share with and without the
+    blank-property rule. Returns (summary dict incl. '_routes' frame, warning text or None)."""
+    x = c[(c.kind == "CHARGER") & (c.series != "") & ~c.duplicate_notification & (c.scope_status == "UKPN") & (c.date_status == "VALID")
+          & c.period.isin(months)]
+    n = len(x)
+    by = {k: int(v) for k, v in x.domestic_route.value_counts().sort_index().items()}
+    blank = int(x.domestic_route.str.startswith("BLANK_").sum())
+    dom_new = int((x.series == "PRIVATE_DOMESTIC").sum())
+    dom_old = int((x.domestic_route == "PROPERTY_TYPE_DOMESTIC").sum())
+    share = round(blank / n, 4) if n else 0.0
+    routes = x.assign(kw0=x.kw.fillna(0.0)).groupby(["series", "domestic_route", "period", "dno"]).agg(
+        chargers=("record_id", "size"), kw_rating_sum=("kw0", "sum")).reset_index()
+    routes["kw_rating_sum"] = routes.kw_rating_sum.round(3)
+    detail = (f"{blank:,} of {n:,} counted UKPN Connected chargers ({share:.1%}) have a blank Property_Type (warning above "
+              f"{BLANK_PROPERTY_WARN_SHARE:.0%}); classified by rating (<= {BLANK_PROPERTY_DOMESTIC_MAX_KW} kW or unknown -> domestic). "
+              f"Domestic share {dom_old / n if n else 0:.1%} (Property_Type Domestic only) -> {dom_new / n if n else 0:.1%} with the blank-property rule; "
+              "routes: " + ", ".join(f"{k} {v:,}" for k, v in by.items()))
+    summary = {"rule": f"blank Property_Type -> domestic if rating <= {BLANK_PROPERTY_DOMESTIC_MAX_KW} kW or unknown, else non-domestic "
+                       "(approved by user 2026-12-08)", "routes": DOMESTIC_ROUTES, "connected_chargers": n, "counted_by_route": by,
+               "blank_property_type": blank, "blank_share": share, "warn_share": BLANK_PROPERTY_WARN_SHARE,
+               "domestic_property_type_only": dom_old, "domestic": dom_new,
+               "domestic_share_property_type_only": round(dom_old / n, 4) if n else 0.0, "domestic_share": round(dom_new / n, 4) if n else 0.0,
+               "detail": detail, "_routes": routes}
+    warn = f"LCT Register: {detail}" if share > BLANK_PROPERTY_WARN_SHARE else None
+    return summary, warn
 
 
 # ------------------------------------------------------------------ ZapMap public charge points
@@ -203,8 +276,9 @@ def build(lct_path, zapmap_path, geo, workspace, first="2025-04", progress=print
     last_full = str(pd.Period(li["vintage"][:7], "M") - 1) if li["vintage"] else first
     months = [str(p) for p in pd.period_range(first, max(last_full, first), freq="M")]
     fp_in = {"schema": SCHEMA, "lct": li["sha256"], "zapmap": zi["sha256"], "geo": geo.sha, "first": first,
-             "rules": {"bands": RATING_BANDS, "dup": "kind+mpan+date+kw", "status": "Connected", "months": "whole months before the register vintage"}}
-    if li.get("format") != LR.PASCAL:     # PascalCase inputs keep their existing ids; adapted inputs record the adapter version
+             "rules": {"bands": RATING_BANDS, "dup": "kind+mpan+date+kw", "status": "Connected", "months": "whole months before the register vintage"},
+             "method": METHOD_VERSION, "blank_property_domestic_max_kw": BLANK_PROPERTY_DOMESTIC_MAX_KW}
+    if li.get("format") != LR.PASCAL:     # adapted inputs also record the adapter version (every id changed with METHOD_VERSION 2)
         fp_in["lct_adapter"] = LR.ADAPTER_VERSION
     fp = _sha_json(fp_in)
     cid = f"EVCC-{months[0]}-{months[-1]}-{fp[:10]}"
@@ -254,6 +328,9 @@ def build(lct_path, zapmap_path, geo, workspace, first="2025-04", progress=print
     check("no_double_counted_notifications", not c[c.duplicate_notification & (c.series != "")].record_id.isin(
         set(c[~c.duplicate_notification].record_id)).any(), f"{li['duplicate_notifications']:,} repeat notifications (same MPAN, date, rating) counted once")
     check("private_and_public_never_summed", True, "private series are notified chargers (devices); public are ZapMap locations / devices / connectors; no total adds them")
+    dc, dc_warn = domestic_classification(c, months)
+    put("private_domestic_routes.csv", dc.pop("_routes"))
+    check("property_type_blank_share", True, ("WARNING: " if dc_warn else "OK: ") + dc["detail"])   # warning level: never fails
     vint = li["vintage"]
     periods = []
     for m in months:
@@ -269,12 +346,15 @@ def build(lct_path, zapmap_path, geo, workspace, first="2025-04", progress=print
     put("periods.csv", pd.DataFrame(periods))
     put("qa.csv", pd.DataFrame(qa))
     man = {"schema": SCHEMA, "candidate_id": cid, "created_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-           "months": months, "lct_register": li, "zapmap": zi, "geography_lookups": geo.sha, "input_fingerprint": fp,
-           "series": {"PRIVATE_DOMESTIC": "LCT Register EV Charging Point, Domestic property, Connected; unit: notified chargers",
-                      "PRIVATE_NONDOMESTIC_OR_UNKNOWN": "as above, Non Domestic or Unknown property",
+           "months": months, "method": METHOD_VERSION, "lct_register": li, "zapmap": zi, "geography_lookups": geo.sha, "input_fingerprint": fp,
+           "series": {"PRIVATE_DOMESTIC": "LCT Register EV Charging Point, Connected, Property_Type Domestic or blank with rating <= 7.6 kW "
+                                          "or unknown (approved 2026-12-08); unit: notified chargers",
+                      "PRIVATE_NONDOMESTIC_OR_UNKNOWN": "as above, Property_Type Non Domestic / other non-blank (e.g. Unknown), or blank with rating > 7.6 kW",
                       "V2G": "LCT Register V2G - EV Charging Point, Connected",
                       "PUBLIC": "ZapMap snapshot, UKPN-located: locations, devices, EVSEs, connectors (separate units)"},
+           "domestic_classification": dc,
            "files_sha256": files, "data_sha256": _sha_json(files), "qa": {"passed": sum(q["passed"] for q in qa), "total": len(qa)},
+           "warnings": lct_date_warnings(li) + ([dc_warn] if dc_warn else []),
            "status": "DRAFT review candidate (not publishable)"}
     man["seal_sha256"] = _sha_json({k: v for k, v in man.items() if k != "created_at"})
     with open(os.path.join(tmp, "manifest.json"), "w", encoding="utf-8") as f:

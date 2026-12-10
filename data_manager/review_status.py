@@ -327,10 +327,12 @@ def status(repo=REPO, store=None, today=None, cache_path=None, smmt_builder=None
     for m in CH.candidates(ws)[:8]:
         d = os.path.join(ws, "chargers", "candidates", m["candidate_id"])
         bad = [n for n, h in m["files_sha256"].items() if not os.path.exists(os.path.join(d, n)) or cache.sha256(os.path.join(d, n)) != h]
+        old_method = charger_method_stale(m)
         cc.append({"id": m["candidate_id"], "created": m["created_at"], "months": f"{m['months'][0]} to {m['months'][-1]}",
                    "qa": f"{m['qa']['passed']}/{m['qa']['total']}", "qa_ok": m["qa"]["passed"] == m["qa"]["total"], "intact": not bad,
                    "current": m["lct_register"]["sha256"] == cur_sha["lct_register"] and m["zapmap"]["sha256"] == cur_sha["zapmap"]
-                              and m["geography_lookups"] == geo_sha,
+                              and m["geography_lookups"] == geo_sha and not old_method,
+                   "stale_reason": old_method,
                    "lct_vintage": m["lct_register"].get("vintage"), "zapmap": m["zapmap"].get("latest_added"),
                    "lct_sha256": m["lct_register"]["sha256"], "zapmap_sha256": m["zapmap"]["sha256"],
                    "zapmap_snapshot": m["zapmap"].get("snapshot_period"), "warnings": _candidate_warnings(m)})
@@ -360,8 +362,8 @@ def status(repo=REPO, store=None, today=None, cache_path=None, smmt_builder=None
     if mc and not mc[0]["current"]:
         s["warnings"].append(f"newest MCS candidate {mc[0]['id']} does not match the current sources or method version: build a new MCS candidate")
     if cc and not cc[0]["current"]:
-        s["warnings"].append(f"newest charger candidate {cc[0]['id']} does not match the current LCT Register / ZapMap files or lookups: "
-                             f"build a new charger candidate")
+        s["warnings"].append(f"newest charger candidate {cc[0]['id']} " + (cc[0]["stale_reason"] if cc[0]["stale_reason"] else
+                             "does not match the current LCT Register / ZapMap files or lookups") + ": build a new charger candidate")
     if not cut.get("ev_nowcast"):
         s["warnings"].append("the SMMT nowcast is stale or missing (its baseline is not the latest C1 actual)")
     s["sources"] = _source_table(repo, store, today, cache, cut, meta, sm, act, mcs_last, mc, mc_inputs, inputs_now, cc, reg, cur, cur_sha,
@@ -401,16 +403,24 @@ def _source_table(repo, store, today, cache, cut, meta, sm, act, mcs_last, mc, m
                      "stale_candidates": stale, "notes": [n for n in notes if n]})
 
     # LCT Register (one registration for both candidates; fallback file otherwise)
+    from . import lct_register as LR
     rec = reg["current"].get("lct_register")
     lct_sha = cur_sha["lct_register"]
-    lct_v = ((rec.get("profile") or {}).get("vintage") or (rec.get("summary") or {}).get("vintage")) if rec else None
-    note = "vintage from the registration profile" if lct_v else None
+    # profile of the current adapter version (a profile stored by an older adapter is recomputed in the background)
+    try:
+        prof = LR.current_profile(rec, store.root, repo) if rec else None
+    except Exception as e:      # noqa: BLE001 - shown on the page
+        prof = {"state": "FAILED", "profile": None, "note": f"LCT Register profile not refreshed: {type(e).__name__}: {e}"}
+    p = (prof or {}).get("profile") or {}
+    lct_v = (p.get("vintage") or ((rec.get("summary") or {}).get("vintage") if (prof or {}).get("state") == "CURRENT" else None)
+             or None) if rec else None
+    note = ("vintage from the registration profile" if (prof or {}).get("state") == "CURRENT" else
+            f"vintage from the registration profile {LR.ADAPTER_VERSION}") if lct_v else None
     if not lct_v:
         for c in mc + cc:
             if c.get("lct_sha256") == lct_sha and c.get("lct_vintage"):
                 lct_v, note = c["lct_vintage"], f"vintage from candidate {c['id']} (built from this file)"
                 break
-    from . import lct_register as LR
     row("lct_register", "LCT Register export", "MCS candidate (Heat Pump / Solar PV) and charger candidate",
         [("LCT REGISTER", "/lct-register")], cur["lct_register"],
         f"REGISTERED ({rec.get('original_filename')}, {rec.get('registered_at')})" if rec else "FALLBACK (not registered)",
@@ -418,6 +428,7 @@ def _source_table(repo, store, today, cache, cut, meta, sm, act, mcs_last, mc, m
         [c["id"] for c in mc + cc if c.get("lct_sha256") != lct_sha],
         warning=None if rec else LR.fallback_warning(cur["lct_register"]),
         notes=[note or "vintage unknown: no candidate was built from this file (register it to profile it)",
+               (prof or {}).get("note"), *(p.get("warnings") or []),
                None if os.path.exists(cur["lct_register"]) else "FILE MISSING"])
 
     # MCS monthly files
@@ -562,6 +573,17 @@ def _charger_source_paths(store, repo=REPO):
             for k, default in (("lct_register", os.path.join(repo, "lct", "LCT Register.csv")), ("zapmap", os.path.join(repo, "lct", "zapmap.csv")))}
 
 
+def charger_method_stale(manifest):
+    """None when the charger candidate was built with the current charger method (chargers.METHOD_VERSION), else the reason
+    ("built with an older method version ..."). Candidates sealed before the manifest recorded a method were built with
+    evcc-method/1. Approved by user 2026-12-08: such candidates are stale and refused by the review-build gate."""
+    from . import chargers as CH
+    got = manifest.get("method") or "evcc-method/1"
+    if got == CH.METHOD_VERSION:
+        return None
+    return f"is stale: built with an older method version ({got}; current {CH.METHOD_VERSION})"
+
+
 def newest_current(store, repo=REPO):
     """(mcs_id, charger_id): the newest QA-passed candidate of each kind built from the current inputs (the currency rules of
     validate_selection, which still has to accept the pair); None where no such candidate exists. Re-hashes the files."""
@@ -573,7 +595,7 @@ def newest_current(store, repo=REPO):
                 if m.get("input_fingerprint") == fp and m["qa"]["passed"] == m["qa"]["total"]), None)
     cur = {k: sha256_file(p) if os.path.exists(p) else None for k, p in _charger_source_paths(store, repo).items()}
     chg = next((m["candidate_id"] for m in CH.candidates(store.root) if m["qa"]["passed"] == m["qa"]["total"]
-                and all(cur[k] is not None and m[k]["sha256"] == cur[k] for k in cur)), None)
+                and not charger_method_stale(m) and all(cur[k] is not None and m[k]["sha256"] == cur[k] for k in cur)), None)
     return mcs, chg
 
 
@@ -586,41 +608,59 @@ def _current_c1_sha():
         raise SelectionError(f"cannot check the EV body-type split against the C1 release in force: {type(e).__name__}: {e}")
 
 
-def newest_valid_split(c1_workspace=None):
-    """Newest sealed, intact, QA-passed EV body-type split built from the C1 release in force (None if there is none)."""
+def _current_veh0142():
+    """The VEH0142 the split builder would use now (ev_bodytype.resolve_veh0142, re-hashed), or SelectionError."""
     from . import review_ev_exclusion as EX
-    return EX.newest_valid(c1_workspace, _current_c1_sha())
+    try:
+        return EX.current_veh0142()
+    except Exception as e:      # noqa: BLE001 - any failure to resolve VEH0142 refuses the split
+        raise SelectionError(f"cannot check the EV body-type split against the current VEH0142: {type(e).__name__}: {e}")
+
+
+def newest_valid_split(c1_workspace=None):
+    """Newest sealed, intact, QA-passed EV body-type split built from the C1 release in force and the current VEH0142 (None
+    if there is none)."""
+    from . import review_ev_exclusion as EX
+    return EX.newest_valid(c1_workspace, _current_c1_sha(), _current_veh0142())
 
 
 def ev_splits(c1_workspace=None):
-    """EV body-type splits for /data-status (newest first) with intact / QA / current flags. The C1 release is resolved only
-    when splits exist."""
+    """EV body-type splits for /data-status (newest first) with intact / QA / current flags. The C1 release and the current
+    VEH0142 are resolved only when splits exist."""
     from . import ev_bodytype as EB
     from . import review_ev_exclusion as EX
     c1_workspace = c1_workspace or EX.default_c1_workspace()
     listed = EB.list_splits(c1_workspace)
     if not listed:
         return [], None
+    errs = []
     try:
-        cur, err = EX.current_c1_lsoa(), None
+        cur = EX.current_c1_lsoa()
     except Exception as e:      # noqa: BLE001 - shown on the page
-        cur, err = None, f"C1 release in force not resolved: {type(e).__name__}: {e}"
+        cur = None
+        errs.append(f"C1 release in force not resolved: {type(e).__name__}: {e}")
+    try:
+        veh = EX.current_veh0142()
+    except Exception as e:      # noqa: BLE001 - shown on the page
+        veh = None
+        errs.append(f"current VEH0142 not resolved (splits cannot be shown as current): {type(e).__name__}: {e}")
     out = []
     for s in listed[:8]:
         m = s["manifest"]
         sid = m.get("split_id")
         try:
-            EX.validate_split(sid, c1_workspace, cur["sha256"] if cur else None)
+            EX.validate_split(sid, c1_workspace, cur["sha256"] if cur else None, veh)
             valid, why = True, None
         except EX.ExclusionError as e:
             valid, why = False, str(e)
         ukpn = (m.get("counts") or {}).get("ukpn_total_by_period") or {}
+        ok = valid and cur is not None and veh is not None
         out.append({"id": sid, "created": m.get("created_at"), "periods": f"{(m.get('periods') or ['?'])[0]} to {(m.get('periods') or ['?'])[-1]}",
                     "qa": EX.qa_summary(EX.split_dir(c1_workspace, sid), m) if sid else "?", "qa_ok": bool((m.get("qa") or {}).get("all_passed")),
-                    "intact": valid or (why is not None and "stale" in why), "current": valid and cur is not None, "valid": valid and cur is not None,
+                    "intact": valid or (why is not None and "stale" in why), "current": ok, "valid": ok,
                     "release": (m.get("c1_release") or {}).get("release_id") if isinstance(m.get("c1_release"), dict) else None,
                     "seal": (m.get("seal_sha256") or "")[:16], "problem": why, "latest_total": ukpn.get(max(ukpn)) if ukpn else None})
-    return out, err
+    return out, ("; ".join(errs) or None)
 
 
 def validate_selection(mcs_id, charger_id, store, repo=REPO, require_current=True, ev_split=None, c1_workspace=None):
@@ -656,13 +696,16 @@ def validate_selection(mcs_id, charger_id, store, repo=REPO, require_current=Tru
     if cm["qa"]["passed"] != cm["qa"]["total"]:
         problems.append(f"charger candidate {charger_id} failed QA")
     if require_current:
+        old_method = charger_method_stale(cm)
+        if old_method:
+            problems.append(f"charger candidate {charger_id} {old_method}; build a new charger candidate")
         for k, p in _charger_source_paths(store, repo).items():
             if not os.path.exists(p) or sha256_file(p) != cm[k]["sha256"]:
                 problems.append(f"charger candidate {charger_id} is stale: the current {k} file differs from the one it was built from")
     split = None
     try:
         split = EX.validate_split(ev_split, c1_workspace)               # missing / unsealed / tampered / failed QA
-        EX.check_current(split, _current_c1_sha())                       # stale: not the C1 LSOA output of the release in force
+        EX.check_current(split, _current_c1_sha(), _current_veh0142())  # stale: not the C1 release in force / not the current VEH0142
     except (EX.ExclusionError, SelectionError) as e:
         split = None
         problems.append(str(e))

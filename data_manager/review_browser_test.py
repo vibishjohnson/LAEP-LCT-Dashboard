@@ -138,31 +138,44 @@ def ev_exclusion_checks(out_dir, st):
         xs = [x[:7] for x in t["x"]]
         return t["y"][xs.index(p)] if p in xs else None
 
-    # Network 31 March 2025 starting point: the live DFES opening stock as published (user decision 2026-12-03; not reduced)
-    fc = pd.read_csv(os.path.join(integ, "monthly_forecast_dno.csv"), dtype={"period": str})
-    fc = fc[(fc.forecast_source == "DFES") & (fc.period == "2025-03")]
+    # Network 31 March 2025 starting point: the live DFES opening stock as published (user decision 2026-12-03; not reduced). v1.8 (option B,
+    # approved 2026-12-10): every EV actual line starts at the DFES 31 March 2025 value of its own geography and fuel (LA / LAEP too); every later
+    # point is the published value (live - Buses - HGV), with no offset; the SMMT nowcast is published too
+    fcs = {}
+    for level, (geo, *_rest) in lv.items():
+        f_ = pd.read_csv(os.path.join(integ, f"monthly_forecast_{ {'Network': 'dno', 'LA': 'la', 'LAEP': 'laep'}[level]}.csv"), dtype={"period": str, geo: str}, low_memory=False)
+        fcs[level] = f_[(f_.forecast_source == "DFES") & (f_.period == "2025-03")]
+    fc = fcs["Network"]
 
-    def anchor(area, fuel):
-        x = fc if area == "UKPN Total" else fc[fc.DNO == area]
+    def anchor(area, fuel, level="Network"):
+        geo = lv[level][0]
+        x = fcs[level] if (level == "Network" and area == "UKPN Total") else fcs[level][fcs[level][geo] == area]
         return float((x if fuel == "Total" else x[x.EV_Type == fuel]).value.sum())
 
+    near = lambda x, y: x is not None and abs(x - y) <= 1e-6 * max(1, abs(y))
     cases = [c for c in st.get("cases", []) if not c.get("missing") and c.get("tech") == "EV Vehicles" and c.get("level") in lv
-             and not any(k in c.get("label", "") for k in ("nowcast off", "sensitivity off"))]
+             and not any(k in c.get("label", "") for k in ("nowcast off", "sensitivity off", "as published"))]
     bad, n_pts = [], 0
     for c in cases:
         area = c["area"] if c["level"] == "Network" else (c["la"] if c["level"] == "LA" else c["laep"])
-        A, N, _ = want(c["level"], area, c.get("subtype") or "Total")
+        fuel = c.get("subtype") or "Total"
+        A, N, _ = want(c["level"], area, fuel)
+        d0 = anchor(area, fuel, c["level"])
         t = trace(c, "Estimated EV stock")
         for p, v in A.items():
-            if c["level"] == "Network" and p == "2025-03":
-                v = anchor(area, c.get("subtype") or "Total")   # Network: the DFES opening stock as published, exactly
+            if p == "2025-03" and d0 == 0:                   # v1.8.1 (F1): zero / missing DFES 31 March 2025 -> no point there (never zero)
+                n_pts += 1
+                if t is None or at(t, p) is not None:
+                    bad.append(f"{c['label']} {p}: page {None if t is None else at(t, p)} vs expected no point (no DFES baseline)")
+                continue
+            v = d0 if p == "2025-03" else v                   # option B: 2025-03 = the DFES value exactly; later = published
             n_pts += 1
-            if t is None or at(t, p) != v:
+            if t is None or not near(at(t, p), v):
                 bad.append(f"{c['label']} {p}: page {None if t is None else at(t, p)} vs expected {v}")
         nt = trace(c, "SMMT provisional nowcast")
         for p, v in N.items():
             n_pts += 1
-            if nt is None or at(nt, p) != v:
+            if nt is None or not near(at(nt, p), v):
                 bad.append(f"{c['label']} nowcast {p}: page {None if nt is None else at(nt, p)} vs expected {v}")
     A, N, L = want("Network", "UKPN Total", "Total")
     last = meta.get("latest_actual_period")
@@ -172,25 +185,119 @@ def ev_exclusion_checks(out_dir, st):
     a0 = anchor("UKPN Total", "Total")
     cu = trace(uk, "Estimated cumulative net stock additions", "evCumulativeChart") if uk else None
     qb = trace(uk, "Estimated quarterly net stock change", "monthlyChart") if uk else None
-    exp_cum, exp_q1 = A.get(last, 0) - a0, A.get("2025-06", 0) - a0
-    near = lambda x, y: x is not None and abs(x - y) <= 1e-6 * max(1, abs(y))
+    exp_cum, exp_q1 = A.get(last, 0) - a0, A.get("2025-06", 0) - a0       # both include the C1 - DFES difference at 31 March 2025
+    c1d = A.get("2025-03", 0) - a0
+    zero_cases = sorted({f"{c['level']} {c['la'] if c['level'] == 'LA' else c['laep'] if c['level'] == 'LAEP' else c['area']} {c.get('subtype') or 'Total'}"
+                         for c in cases if anchor(c["area"] if c["level"] == "Network" else (c["la"] if c["level"] == "LA" else c["laep"]), c.get("subtype") or "Total", c["level"]) == 0})
     return [
-        {"check": "[runner] EV stock and SMMT nowcast points plotted at every Network / LA / LAEP case and EV Type = live - Buses - HGV of the split; "
-                  "Network 31 March 2025 starting point = live DFES opening stock as published (exact); LA / LAEP 2025-03 = adjusted C1 actual "
-                  "(recomputed from the split CSVs and the live files)", "passed": bool(cases) and not bad, "points": n_pts, "cases": len(cases), "mismatches": bad[:10]},
-        {"check": f"[runner] UKPN Total EV stock 2026-03 = {L.get('2026-03', 0):,} - {L.get('2026-03', 0) - A.get('2026-03', 0):,} buses/HGVs "
-                  f"= {A.get('2026-03', 0):,}; {last} = {A.get(last, 0):,} (Latest Actual Stock KPI)",
-         "passed": t is not None and at(t, "2026-03") == A.get("2026-03") and at(t, last) == A.get(last) and f"{A.get(last, 0):,}" in kp,
-         "page_2026_03": None if t is None else at(t, "2026-03"), "page_latest": None if t is None else at(t, last), "kpis": kp[:200]},
+        {"check": "[runner] EV stock and SMMT nowcast points plotted at every Network / LA / LAEP case and EV Type: 31 March 2025 = the DFES value "
+                  "of the geography as published (v1.8.1: no point where that DFES value is zero or missing); later points and the nowcast = the "
+                  "published values (live - Buses - HGV of the split), no offset (recomputed from the split CSVs and the live files)",
+         "passed": bool(cases) and not bad, "points": n_pts, "cases": len(cases), "no_dfes_baseline_cases": zero_cases, "mismatches": bad[:10]},
+        {"check": f"[runner] UKPN Total EV stock 2026-03: C1 {L.get('2026-03', 0):,} - {L.get('2026-03', 0) - A.get('2026-03', 0):,} buses/HGVs "
+                  f"= {A.get('2026-03', 0):,} plotted as published; {last}: {A.get(last, 0):,} (shown on the actual card)",
+         "passed": t is not None and near(at(t, "2026-03"), A.get("2026-03", 0)) and near(at(t, last), A.get(last, 0)) and f"{A.get(last, 0):,}" in kp,
+         "page_2026_03": None if t is None else at(t, "2026-03"), "page_latest": None if t is None else at(t, last), "kpis": kp[:300]},
         {"check": f"[runner] UKPN Total 31 March 2025 starting point = DFES opening stock as published {a0:,.0f} (exact); first-quarter change to 2025-06 "
-                  f"= {exp_q1:,.0f}; cumulative net additions to {last} = {exp_cum:,.0f}",
+                  f"= {exp_q1:,.0f} (C1 growth {A.get('2025-06', 0) - A.get('2025-03', 0):,.0f} plus the C1 - DFES difference {c1d:+,.0f}); cumulative net additions to {last} = {exp_cum:,.0f}",
          "passed": t is not None and at(t, "2025-03") == a0 and qb is not None and near(at(qb, "2025-06"), exp_q1) and cu is not None and near(at(cu, last), exp_cum),
          "page_anchor": None if t is None else at(t, "2025-03"), "page_q1": None if qb is None else at(qb, "2025-06"), "page_cumulative": None if cu is None else at(cu, last)},
     ]
 
 
+def accuracy_checks(out_dir, st):
+    """Runner checks: the accuracy cards and the LAEP overview the page RENDERED = the figures review_data_qa recomputed independently
+    (data_qa_results.json, 'accuracy')."""
+    dq = json.load(open(os.path.join(out_dir, "data_qa_results.json"), encoding="utf-8")) if os.path.exists(os.path.join(out_dir, "data_qa_results.json")) else {}
+    q = dq.get("accuracy") or {}
+    if not q:
+        return [{"check": "[runner] accuracy cards vs data QA: data_qa_results.json with 'accuracy' present", "passed": False}]
+    near = lambda x, y: x is not None and y is not None and abs(float(x) - float(y)) <= 1e-6 * max(1, abs(float(y)))
+    bad, n = [], 0
+    for c in st.get("cases", []):
+        if c.get("missing") or c.get("level") != "Network" or c.get("subtype") != "Total" or c.get("sensOn") is False:
+            continue
+        tech = {"EV Vehicles": "ev", "Heat Pump": "hp"}.get(c.get("tech"))
+        if not tech:
+            continue
+        w = ((q.get("network") or {}).get(tech) or {}).get(c["area"], {}).get("2026-03")
+        acc = (c.get("cards") or {}).get("acc") or {}
+        n += 1
+        if not w or not near((acc.get("actual") or {}).get("value"), w["actual"]):
+            bad.append(f"{c['label']} actual")
+            continue
+        for s in ("dfes", "ht", "htb"):
+            if not near((acc.get(s) or {}).get("pct"), w[f"{s}_pct"]) or not near((acc.get(s) or {}).get("forecast"), w[s]):
+                bad.append(f"{c['label']} {s}")
+        eff = (c.get("cards") or {}).get("effects") or {}
+        if eff.get("laep") != w["laep_effect"] or eff.get("tresp") != w["tresp_effect"] or (acc.get("closest") or {}).get("value") != w["closest"]:
+            bad.append(f"{c['label']} closest / effects")
+    ov_bad = []
+    for tech in ("ev", "hp"):
+        rows = ((st.get("overview") or {}).get(tech) or {}).get("laep") or []
+        want = {r["laep"]: r for r in (q.get("laep") or {}).get(tech, [])}
+        if len(rows) != len(want) or not rows:
+            ov_bad.append(f"{tech}: {len(rows)} rows rendered vs {len(want)} recomputed")
+            continue
+        for r in rows:
+            w = want.get(r["laep"])
+            exp = [w[s] for s in ("dfes", "ht", "htb") if w and w[s] is not None] + [w[f"{s}_split"] for s in ("dfes", "ht", "htb") if w and w[f"{s}_split"] is not None]
+            if not w or len(r["pct"]) != len(exp) or not all(near(a, b) for a, b in zip(r["pct"], exp)) or r["excluded"] != w["excluded"] \
+                    or r["effects"][:4] != [w["laep_effect"], w["tresp_effect"], w["laep_effect_split"], w["tresp_effect_split"]]:
+                ov_bad.append(f"{tech} {r['laep']}")
+    summ = {t: {g: v for g, v in (q.get("summary") or {}).get(t, {}).get("groups", {}).items()} for t in ("ev", "hp")}
+    # v1.8 (P3): closer / equal / further counts of both effects (rebased and area-split) as rendered (data-* attributes) = data QA's counts
+    cnt_ok = lambda w, s: all(str(w.get(f"{k}_{e}_{b}")) == str((s.get("counts") or {}).get(f"{k}{b.capitalize()}{e.capitalize()}"))
+                              for k in ("laep", "tresp") for b in ("raw", "split") for e in ("closer", "equal", "further", "unavailable"))
+    sbad = [f"{t} {s.get('group')}" for t in ("ev", "hp") for s in ((st.get("overview") or {}).get(t) or {}).get("summary") or []
+            if summ[t].get(s["group"], {}).get("ht_closer_raw") != s["htCloserRaw"] or summ[t].get(s["group"], {}).get("ht_closer_split") != s["htCloserSplit"]
+            or not cnt_ok(summ[t].get(s["group"], {}), s)]
+    return [{"check": "[runner] accuracy cards at UKPN Total / EPN / LPN / SPN (EV actual published, HT / HTB rebased; Heat Pump) = data QA's independent recalculation (actual, forecasts, "
+                      "% variance, closest, LAEP and tRESP effects)", "passed": n >= 8 and not bad, "cases": n, "mismatches": bad[:10]},
+            {"check": "[runner] LAEP overview tables rendered (EV and Heat Pump) = data QA's independent recalculation (% variance with HT / HTB rebased and "
+                      "area-split, effects, Hounslow exclusion, closer / equal / further counts of both effects by group)", "passed": not ov_bad and not sbad, "mismatches": (ov_bad + sbad)[:10]}]
+
+
+# A2 legend / axis layout check: viewports (CSS px) and device scale factors; 125% zoom on a 1366 x 768 screen = 1093 x 614 CSS px at 1.25
+LAYOUT_VIEWPORTS = [("1366x768", 1366, 768, 1.0), ("1920x1080", 1920, 1080, 1.0), ("1366x768_zoom125", 1093, 614, 1.25)]
+LAYOUT_VIEWS = [("EV Vehicles|Network|UKPN Total", "ev_ukpn"), ("Heat Pump|Network|UKPN Total", "hp_ukpn"), ("Solar PV|Network|UKPN Total", "solar_ukpn"),
+                ("EV Chargers|Network|UKPN Total", "chargers_ukpn"), ("EV Vehicles|LAEP|West London LAEP", "ev_west_london_laep"),
+                ("Heat Pump|LA|E07000202", "hp_ipswich_la")]
+
+
+def layout_checks(ws, url, outd):
+    """Navigate each view at each viewport, run the page's reviewLayoutCheck() (Plotly's rendered DOM boxes: legend vs plot area, x / y
+    tick labels and axis titles) and save screenshots of the stock chart and the quarterly / monthly chart (scrolled into view)."""
+    res = []
+    for vname, w, h, dsf in LAYOUT_VIEWPORTS:
+        ws.send("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=dsf, mobile=False)
+        for spec, name in LAYOUT_VIEWS:
+            ws.send("Page.navigate", url="about:blank")
+            time.sleep(0.5)
+            ws.send("Page.navigate", url=url + "#shot=" + spec.replace(" ", "%20"))
+            time.sleep(1)
+            ok, _ = wait_for(ws, "document.title === 'SHOT READY'", 300)
+            time.sleep(2.5)
+            chk = evaluate(ws, "JSON.stringify(reviewLayoutCheck())")
+            chk = json.loads(chk) if chk else []
+            files = []
+            for cid in ("stockChart", "monthlyChart"):
+                evaluate(ws, f"(document.getElementById('{cid}') || document.body).closest('.chart-container').scrollIntoView({{block: 'start'}}); window.scrollBy(0, -10); true")
+                time.sleep(0.8)
+                fn = f"layout_{vname}_{name}_{cid}.png"
+                shot(ws, os.path.join(outd, fn))
+                files.append(fn)
+            res.append({"viewport": vname, "css": [w, h], "device_scale_factor": dsf, "view": spec, "ready": bool(ok), "charts": chk,
+                        "ok": bool(ok) and bool(chk) and all(c["ok"] and not c.get("inPlotTitle") for c in chk), "screenshots": files})
+    return res
+
+
 def main():
     """Runs only as a script (pytest collects *_test.py files: importing this module must not launch a browser)."""
+    try:                       # v1.8.1: check names carry the typographic minus; never fail on a cp1252 console
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
     EDGE = sys.argv[sys.argv.index("--browser") + 1] if "--browser" in sys.argv else r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
     HERE = tempfile.mkdtemp(prefix="review-browser-")
     HTML = os.path.join(os.path.abspath(sys.argv[1]), "dashboard_review.html")
@@ -224,6 +331,7 @@ def main():
         results["selftest"] = json.loads(evaluate(ws, "document.getElementById('reviewSelfTestResult') ? document.getElementById('reviewSelfTestResult').textContent : 'null'") or "null")
         if results["selftest"]:
             results["selftest"].setdefault("checks", []).extend(ev_exclusion_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
+            results["selftest"]["checks"].extend(accuracy_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
         json.dump(results, open(os.path.join(OUTD, "browser_test_results.json"), "w"), indent=1, default=str)
         shots = [("Heat Pump|Network|UKPN Total", "01_heat_pump_ukpn"), ("Solar PV|Network|EPN", "02_solar_epn"), ("EV Chargers|Network|LPN", "03_ev_chargers_lpn"),
                  ("EV Vehicles|Network|SPN", "04_ev_spn"), ("Solar PV|LA|E07000202", "05_solar_ipswich"), ("Heat Pump|LAEP|Essex LAEP", "06_hp_essex_laep"),
@@ -245,6 +353,26 @@ def main():
             err = shot(ws, os.path.join(OUTD, name + ".png"))
             kp = evaluate(ws, "Array.from(document.querySelectorAll('#kpis .kpi-card')).map(c => c.innerText.replace(/\\s+/g,' ').trim())")
             results["screenshots"].append({"view": spec, "file": name + ".png", "ready": bool(ok), "kpis": kp, "error": err})
+        # v1.7 LAEP accuracy overview tab (EV and Heat Pump)
+        for t in ("ev", "hp"):
+            ws.send("Page.navigate", url="about:blank")
+            time.sleep(0.5)
+            ws.send("Page.navigate", url=URL + "#shot=" + "EV Vehicles|Network|UKPN Total".replace(" ", "%20"))
+            time.sleep(1)
+            ok, _ = wait_for(ws, "document.title === 'SHOT READY'", 300)
+            evaluate(ws, f"reviewOvTech = '{t}'; reviewShowTab('overview'); window.scrollTo(0, 0); true")
+            time.sleep(1.5)
+            err = shot(ws, os.path.join(OUTD, f"21_laep_overview_{t}.png"))
+            results["screenshots"].append({"view": f"LAEP accuracy overview ({t.upper()})", "file": f"21_laep_overview_{t}.png", "ready": bool(ok), "kpis": [], "error": err})
+        # v1.7 A2: legend / axis overlap check at 1366 x 768, 1920 x 1080 and 125% zoom (Plotly's rendered DOM boxes) with screenshots
+        results["layout"] = layout_checks(ws, URL, OUTD)
+        bad_l = [f"{r['viewport']} {r['view']}: " + "; ".join(f"{c['id']} {c['overlaps'] or ('in-plot title' if c.get('inPlotTitle') else '')}" for c in r["charts"] if not c["ok"] or c.get("inPlotTitle"))
+                 for r in results["layout"] if not r["ok"]]
+        if results.get("selftest"):
+            results["selftest"]["checks"].append({"check": "[runner] A2: no legend / axis-label / axis-title / plot-area overlap at 1366x768, 1920x1080 and 125% zoom (1366x768 screen), "
+                                                           f"{len(LAYOUT_VIEWS)} views each (EV, Heat Pump, Solar PV, chargers, LAEP, LA); screenshots browser_test/layout_*.png",
+                                                  "passed": bool(results["layout"]) and not bad_l, "views": len(results["layout"]),
+                                                  "charts_checked": sum(len(r["charts"]) for r in results["layout"]), "mismatches": bad_l[:10]})
         ws.send("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=2, mobile=True)
         ws.send("Page.navigate", url="about:blank")
         time.sleep(0.5)

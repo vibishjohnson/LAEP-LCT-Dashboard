@@ -72,9 +72,10 @@ def split_dir(c1_workspace, sid):
     return os.path.join(os.path.abspath(c1_workspace), EB.SUBDIR, sid)
 
 
-def validate_split(sid, c1_workspace=None, current_c1_sha=None):
-    """Refuse a split that is missing, not sealed / intact, QA-failed or (when current_c1_sha is given) built from another C1
-    LSOA output than the release in force. Returns its manifest."""
+def validate_split(sid, c1_workspace=None, current_c1_sha=None, current_veh0142=None):
+    """Refuse a split that is missing, not sealed / intact, QA-failed or (when current_c1_sha / current_veh0142 are given)
+    built from another C1 LSOA output than the release in force, or from another VEH0142 than the one the split builder would
+    resolve now (ev_bodytype.resolve_veh0142). Returns its manifest."""
     from data_manager import ev_bodytype as EB
     c1_workspace = c1_workspace or default_c1_workspace()
     if not sid:
@@ -90,20 +91,43 @@ def validate_split(sid, c1_workspace=None, current_c1_sha=None):
     ok, detail = EB.verify(c1_workspace, sid)
     if not ok:
         raise ExclusionError(f"EV body-type split {sid} changed since sealing: {detail}")
-    if current_c1_sha is not None:
-        check_current(m, current_c1_sha)
+    if current_c1_sha is not None or current_veh0142 is not None:
+        check_current(m, current_c1_sha, current_veh0142)
     return m
 
 
-def check_current(m, current_c1_sha):
-    """Refuse a split manifest not built from the C1 LSOA output of the C1 release in force."""
-    if m["inputs"]["c1_lsoa"]["sha256"] != current_c1_sha:
+def current_veh0142(registry_root=None):
+    """The VEH0142 the split builder would use now: ev_bodytype.resolve_veh0142 (latest intact STAGED version of the DfT store,
+    else ev/VEH0142.csv), the same resolution as build_current. Read-only; re-hashes the files."""
+    from data_manager import ev_bodytype as EB
+    return EB.resolve_veh0142(registry_root)
+
+
+def check_current(m, current_c1_sha, current_veh0142=None):
+    """Refuse a split manifest not built from the C1 LSOA output of the C1 release in force (when current_c1_sha is given) or
+    not built from the VEH0142 the split builder would resolve now (when current_veh0142 is given)."""
+    if current_c1_sha is not None and m["inputs"]["c1_lsoa"]["sha256"] != current_c1_sha:
         raise ExclusionError(f"EV body-type split {m['split_id']} is stale: it was built from a C1 LSOA output (SHA-256 "
                              f"{m['inputs']['c1_lsoa']['sha256'][:12]}) that is not the one of the C1 release in force "
                              f"({current_c1_sha[:12]}); build a new split on /c1-refresh")
+    if current_veh0142 is None:
+        return
+    have = ((m.get("inputs") or {}).get("veh0142") or {}).get("sha256")
+    want = current_veh0142.get("sha256")
+    if have and want and have == want:
+        return
+    used = m.get("veh0142") or {}
+    used_txt = (f"VEH0142 {used.get('source', '?')} SHA-256 {(have or 'not recorded')[:12]}, latest quarter {used.get('latest_quarter') or '?'}")
+    if current_veh0142.get("source") == "STAGED":
+        raise ExclusionError(f"EV body-type split {m['split_id']} is stale – newer VEH0142 staged, rebuild split: it was built from "
+                             f"{used_txt}; the DfT store now has {current_veh0142.get('label')} (version {current_veh0142.get('version_id')}, "
+                             f"{current_veh0142.get('quarter')}, canonical SHA-256 {(want or '?')[:12]}); build a new split on /c1-refresh")
+    raise ExclusionError(f"EV body-type split {m['split_id']} is stale – VEH0142 input changed, rebuild split: it was built from "
+                         f"{used_txt}; the split builder would now use {current_veh0142.get('source')} {current_veh0142.get('path')} "
+                         f"(SHA-256 {(want or '?')[:12]}); build a new split on /c1-refresh")
 
 
-def newest_valid(c1_workspace=None, current_c1_sha=None):
+def newest_valid(c1_workspace=None, current_c1_sha=None, current_veh0142=None):
     """Newest split that passes validate_split (None if there is none)."""
     from data_manager import ev_bodytype as EB
     c1_workspace = c1_workspace or default_c1_workspace()
@@ -112,7 +136,7 @@ def newest_valid(c1_workspace=None, current_c1_sha=None):
         if not s["sealed_ok"]:
             continue
         try:
-            validate_split(sid, c1_workspace, current_c1_sha)
+            validate_split(sid, c1_workspace, current_c1_sha, current_veh0142)
             return sid
         except ExclusionError:
             continue
@@ -256,6 +280,18 @@ def network_values(files, periods=None):
             x = r if fuel == "Total" else r[r.EV_Type == fuel]
             out.setdefault(area, {})[fuel] = {"actual": {p: int(v) for p, v in x[~x.nowcast].groupby("period").v.sum().items()},
                                               "nowcast": {p: int(v) for p, v in x[x.nowcast].groupby("period").v.sum().items()}}
+    return out
+
+
+def page_expected(values, period=None):
+    """F4 (v1.8.1): copy of network_values() for the page metadata (ev_exclusion.expected) with the C1 value at the anchor period moved
+    out of "actual" into "c1_2025_03": the page plots the DFES value there, so that C1 number is not an expected plotted actual."""
+    period = period or ANCHOR_PERIOD
+    out = {}
+    for area, fuels in values.items():
+        for fuel, v in fuels.items():
+            act = dict(v.get("actual") or {})
+            out.setdefault(area, {})[fuel] = {"c1_2025_03": act.pop(period, None), "actual": act, "nowcast": dict(v.get("nowcast") or {})}
     return out
 
 # ------------------------------------------------------------------ Sentinel follow-up (2026-12-03)

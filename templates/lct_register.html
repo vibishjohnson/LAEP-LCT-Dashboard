@@ -31,7 +31,9 @@
 <div class="card"><h2>Current LCT Register</h2>
 {% if not cur.registered %}
 <p class="warn"><b>WARNING:</b> {{ cur.warning }}</p>
-{% else %}{% set r = cur.registration %}{% set p = r.profile or {} %}
+{% else %}{% set r = cur.registration %}{% set p = (prof.profile if prof else r.profile) or {} %}
+{% if prof and prof.note %}<p class="{{ 'warn' if prof.state in ('REFRESHING', 'FAILED') else 'muted' }}"><b>Profile {{ prof.state }}:</b> {{ prof.note }}</p>{% endif %}
+{% if p.warnings %}<p class="warn">{% for w in p.warnings %}<b>WARNING:</b> {{ w }}{% if not loop.last %}<br>{% endif %}{% endfor %}</p>{% endif %}
 <table class="grid">
 <tr><th>File</th><td>{{ r.original_filename }}</td><th>SHA-256</th><td class="muted">{{ r.sha256 }}</td></tr>
 <tr><th>Registered</th><td>{{ r.registered_by }} · {{ r.registered_at }}</td><th>Reason</th><td>{{ r.reason or '—' }}</td></tr>
@@ -53,6 +55,14 @@
 <p class="muted">Type values: {{ p.type }}</p>
 <p class="muted">Status: {{ p.status }} · Source: {{ p.source }} · Blank installation dates by source: {{ p.installation_date_blank_by_source }}
    {% if p.dates_from_commissioning %} · LEGACY rows dated from commissioning_date: {{ '{:,}'.format(p.dates_from_commissioning) }}{% endif %}</p>
+{% if p.installation_date_missing_by_source is defined %}
+<h3>Rows without a usable installation date (not dated, excluded from monthly counts)</h3>
+<p class="muted">All rows by source: {% for k, v in p.installation_date_missing_by_source.items() %}{{ k }} {{ '{:,}'.format(v) }}{% if not loop.last %} · {% endif %}{% else %}none{% endfor %}.
+   Dated after the register vintage: {{ '{:,}'.format(p.installation_date_after_vintage.rows) }} rows ({{ '{:,}'.format(p.installation_date_after_vintage.ukpn) }} in UKPN scope{% if p.installation_date_after_vintage.max %}; latest {{ p.installation_date_after_vintage.max }}{% endif %}).</p>
+{% if p.installation_date_missing_ukpn %}
+<table class="grid"><tr><th>Source</th><th>Technology</th><th>Status</th><th class="num">UKPN rows without a usable installation date</th></tr>
+{% for x in p.installation_date_missing_ukpn %}<tr><td>{{ x.source }}</td><td>{{ x.technology }}</td><td>{{ x.status or '(blank)' }}</td><td class="num">{{ '{:,}'.format(x.rows) }}</td></tr>{% endfor %}</table>
+{% endif %}{% endif %}
 {% else %}<p class="muted">Profile not recorded for this registration (registered before the profile was added): {{ r.summary }}</p>{% endif %}
 {% endif %}
 </div>

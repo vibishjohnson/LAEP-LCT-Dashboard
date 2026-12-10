@@ -9,6 +9,9 @@ One row per certified installation. Columns seen in the real files (names vary s
 Dates are ISO (YYYY-MM-DD, or YYYY-MM-DDT00:00:00 from Excel) or DD/MM/YYYY. Capacity is numeric kW (no unit
 token in the real files); a blank capacity is UNKNOWN, never zero. Some MPANs were mangled into scientific
 notation by a spreadsheet (e.g. 2.70001E+12) and cannot be used for matching.
+ISO timestamps may carry fractional seconds and a trailing 'Z' (UTC), as the Databricks LCT Register export writes
+lct_modified_date ('2026-11-23T09:52:13.189Z'; approved adapter fix 2026-12-07); the date is taken as written (the UTC
+date). Other UTC offsets are not accepted (their calendar date would be ambiguous).
 """
 import re
 
@@ -43,7 +46,7 @@ TECHNOLOGY = {
 CANDIDATE_TECHNOLOGIES = ("Heat Pump", "Solar PV")
 MAX_MCS_KW = 1000.0               # MCS is a small-scale scheme; larger values are flagged, not dropped
 
-ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$")
+ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?$")
 UK_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$")
 POSTCODE_RE = re.compile(r"^[A-Z]{1,2}\d[A-Z\d]?\d[A-Z]{2}$")
 MPAN_RE = re.compile(r"^\d{13}$")

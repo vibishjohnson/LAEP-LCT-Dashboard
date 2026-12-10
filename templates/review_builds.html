@@ -52,7 +52,7 @@
 {% for c in s.candidates.chargers %}<tr><td>{{ c.id }}</td><td class="muted">{{ c.created }}</td><td>{{ c.months }}</td>
     <td><span class="badge {{ 'b-ok' if c.qa_ok else 'b-bad' }}">{{ c.qa }}</span>{% if c.warnings %} <span class="badge b-wait">{{ c.warnings | length }} WARNING{{ 'S' if c.warnings | length > 1 }}</span>
         {% for w in c.warnings %}<br><span class="muted cand-warning">{{ w }}</span>{% endfor %}{% endif %}</td><td><span class="badge {{ 'b-ok' if c.intact else 'b-bad' }}">{{ 'yes' if c.intact else 'NO' }}</span></td>
-    <td><span class="badge {{ 'b-ok' if c.current else 'b-wait' }}">{{ 'current' if c.current else 'stale' }}</span></td><td>{{ c.lct_vintage }}</td><td>{{ c.zapmap }}</td></tr>
+    <td><span class="badge {{ 'b-ok' if c.current else 'b-wait' }}">{{ 'current' if c.current else 'stale' }}</span>{% if c.stale_reason %}<br><span class="muted">{{ c.stale_reason }}</span>{% endif %}</td><td>{{ c.lct_vintage }}</td><td>{{ c.zapmap }}</td></tr>
 {% else %}<tr><td colspan="8" class="muted">No charger candidates — build one on <a href="/ev-chargers">EV CHARGERS</a>.</td></tr>{% endfor %}</table>
 <p class="muted">EV vehicles (C1 actuals and the SMMT nowcast) are always taken from the current live release files; they are refreshed through their
     own guarded release pages, never from here.</p>
