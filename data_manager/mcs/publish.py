@@ -17,11 +17,13 @@ Values published:
   Heat Pump   Policy B (183-day window, Connected LCT only, MCS preferred, POSSIBLE kept) for months the LCT Register
               covers; months after its vintage are MCS-only and PROVISIONAL (month_modes in the manifest). Openings
               are local DFES 2026 (start / end of each regulatory year); UNAVAILABLE geographies are left blank.
-  Solar PV    the dashboard series is DOMESTIC_ROOFTOP_MCS (all unique in-scope MCS, kWp DC). DFES opening columns are
-              left blank (no opening exists for this population); the <=4 kW band FY uptake is written to the benchmark
+  Solar PV    (approved by user 2026-12-10) the dashboard series is SOLAR_TOTAL_LE4 = MCS installations <= 4 kW + LCT Register
+              additions <= 4 kW (MPAN de-duplication; fallback b for MCS records with unusable MPANs, approved by user 2026-12-14), in kW and
+              installations; LCT additions only in months the LCT Register covers (as Heat Pump). DFES opening columns are
+              left blank (no opening exists for this series); the <=4 kW band FY uptake is written to the benchmark
               columns only when the approved presentation patch (dashboard_patch.py) is the live page, so the current
-              page can never show an actual-versus-DFES judgement. Broader / LCT G98 / G99 / UNKNOWN / ECR series, with
-              MCS DC and LCT AC capacity kept apart, are in the solar_pv_series files.
+              page can never show an actual-versus-DFES judgement. The MCS / LCT composition and the ECR series are in the
+              solar_pv_series files.
 
   dashboard.html   when the live page is the current pinned page (dashboard_patch.SOURCE), the approved HP / Solar
                    presentation patch is written in the SAME transaction and the C1 pin log gets the matching re-pin entry
@@ -377,11 +379,12 @@ def translate(d, man, geo, solar_reference):
         frames[("Heat Pump", lvl)] = _with_dfes(x, _dfes_years(hp_years, key, ["domestic_heat_pump", "domestic_hybrid_heat_pump"], statuses)
                                                 if len(hp_years) else {})
         frames[("Heat Pump", lvl)]["opening_status"] = frames[("Heat Pump", lvl)].geography.map(statuses).fillna("")
-    # ---- Solar PV: domestic rooftop (all unique in-scope MCS, kWp DC); DFES <=4 kW band only as a labelled reference
+    # ---- Solar PV (approved by user 2026-12-10): installations <= 4 kW, MCS + LCT additions (kW); DFES <=4 kW band only as a
+    # labelled reference. The candidate counts LCT additions only in months the LCT Register covers (same rule as month_modes).
     pv_years = _read(d, "solar_dfes_lsoa_years.csv")
     for lvl, key in LEVEL_KEY.items():
         st = _read(d, f"solar_series_totals_{lvl}.csv")
-        dom = st[st.solar_series == "DOMESTIC_ROOFTOP_MCS"].rename(columns={"kw_dc_mcs": "kw", "installs_capacity_unknown": "unknown"})
+        dom = st[st.solar_series == "SOLAR_TOTAL_LE4"].assign(unknown=0.0)
         if lvl == "lsoa":
             geos = lsoas
         else:
@@ -391,20 +394,16 @@ def translate(d, man, geo, solar_reference):
         x = _with_dfes(x, _dfes_years(pv_years, key, ["small_rooftop_le_4kw"]) if len(pv_years) else {})
         if not solar_reference:
             x[["bench_m", "bench_cum"]] = None
-        x[["fy_start", "fy_end"]] = None                    # no opening for the MCS domestic-assumed population
+        x[["fy_start", "fy_end"]] = None                    # no opening for this series
         frames[("Solar PV", lvl)] = x
-    # ---- every solar series (kept apart) and ECR utility scale
+    # ---- the Solar PV <= 4 kW series with its MCS / LCT composition, and ECR utility scale
     series = {}
     for lvl in ("dno", "la", "laep"):
         s = _read(d, f"recommended_solar_{lvl}_monthly.csv")
         if len(s):
             s = s[s.period.isin(months)].copy()
             s["month_mode"] = s.period.map(modes)
-            lct = s.solar_series.isin(["BROADER_SMALL_SCALE", "LCT_ADDITIONAL_G98", "LCT_ADDITIONAL_G99", "LCT_ADDITIONAL_UNKNOWN"])
-            blank = lct & (s.month_mode != "COMBINED")
-            num = [c for c in s.columns if c.startswith(("installs", "kw_", "ac_kw", "uncertain", "class_", "fy_cumulative"))] + ["kw_known"]
-            s.loc[blank, [c for c in num if c in s.columns]] = None
-            s.loc[blank, "note"] = "LCT Register does not yet cover this month: MCS-only, provisional"
+            s.loc[s.month_mode != "COMBINED", "note"] = "LCT Register does not yet cover this month: MCS only, provisional"
         series[lvl] = s
     ecr = _read(d, "ecr_solar_utility_monthly.csv")
     if len(ecr):
@@ -435,14 +434,17 @@ def _comparison_rows(x, tech, lvl, header, geo, man, solar_reference, periods):
         "actual_install_count": x.installs, "actual_total_kw": x.kw.round(6), "actual_cumulative_count": x.cum_installs,
         "actual_cumulative_kw": x.cum_kw, "dfes_monthly_benchmark": x.bench_m, "dfes_cumulative_benchmark": x.bench_cum,
         "dfes_scenario": _scenario(tech, solar_reference),
-        "comparison_unit": "Number of installations" if tech == "Heat Pump" else "MCS installed capacity (kWp, DC)",
+        "comparison_unit": "Number of installations" if tech == "Heat Pump" else "Installed capacity (kW), installations of 4 kW or less",
         "capacity_known_count": known, "capacity_unknown_count": x.unknown,
         "capacity_coverage_pct": (100 * known / x.installs.where(x.installs > 0)).round(6),
         "dfes_opening_stock": x.fy_start, "dfes_closing_stock": x.fy_end,
-        "source": "MCS + LCT Register (Policy B)" if tech == "Heat Pump" else "MCS (domestic rooftop, project assumption)"})
+        "source": "MCS + LCT Register (Policy B)" if tech == "Heat Pump" else "MCS + LCT Register additions (<= 4 kW; MPAN de-duplication)"})
     if tech == "Heat Pump":
         rows["source"] = [("MCS + LCT Register (Policy B)" if man["_modes"].get(p) == "COMBINED" else "MCS only (provisional: LCT Register behind)")
                           for p in x.period]
+    else:
+        rows["source"] = [("MCS + LCT Register additions (<= 4 kW; MPAN de-duplication)" if man["_modes"].get(p) == "COMBINED"
+                           else "MCS only, <= 4 kW (provisional: LCT Register behind)") for p in x.period]
     if lvl == "dno":
         rows["DNO"] = x.geography
     elif lvl == "la":

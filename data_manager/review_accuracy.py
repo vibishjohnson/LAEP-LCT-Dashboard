@@ -60,7 +60,8 @@ KEY = {
              "Traders UK registrations allocated by fixed licence-area share; not an actual"),
     "sens": "ED3 sensitivity – sensitivity submitted for ED3 (HP: 45% of DFES annual additions; EV: two-year delay)",
     "actual": ("Actual – EV: DfT VEH0135 via C1 as published, excl. buses/HGVs (the 31 Mar 2025 point is the DFES value; none where DFES "
-               "is missing or zero); HP: MCS + LCT Register (Policy B), provisional; Solar: MCS; Chargers: LCT Register"),
+               "is missing or zero); HP: MCS + LCT Register (Policy B), provisional; Solar: MCS + LCT Register additions, ≤4 kW per "
+               "installation, de-duplicated by MPAN (fallback for unusable MCS MPANs); Chargers: LCT Register"),
 }
 REBASE_NOTE = ("HT and HTB are rebased to the DFES 31 March 2025 value of the area (each shows its own growth since then); DFES and the "
                "ED3 sensitivity are as published.")

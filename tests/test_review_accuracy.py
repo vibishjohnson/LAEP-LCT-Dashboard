@@ -330,15 +330,27 @@ def test_lookup_coverage_wording_a5():
 # ------------------------------------------------------------------ page
 def test_version_and_page_anchors_found_once_in_the_reviewed_presentation_page():
     from data_manager.mcs import dashboard_patch as DP
-    assert RB.REVIEW_VERSION == "Review v1.8.1"
+    assert RB.REVIEW_VERSION == "Review v1.9.1"
     page = DP.patched_dashboard(open(os.path.join(REPO, "dashboard.html"), encoding="utf-8", newline="").read())
     eol = "\r\n" if "\r\n" in page else "\n"
-    for o, _ in RB.PAGE_REPLACEMENTS + RB._hp_page_replacements():
+    for o, _ in RB.PAGE_REPLACEMENTS + RB._hp_page_replacements() + RB._solar_page_replacements():
         assert page.count(o.replace("\n", eol)) == 1, o[:80]
     meta = {"built_at": "t", "vintage_line": "v", "laep_coverage": "62 local authorities & more"}
     out = RB._transform(page, "{}", "{}", meta, os.path.join(REPO, "review_build", "vendor"))
     assert "62 local authorities &amp; more" in out and "__LAEP_COVERAGE__" not in out and 'id="reviewTabs"' in out and 'id="reviewBasis"' in out
     assert "yAxisTitle = 'Count';" in out and "Count (units in legend" not in out
+    # Review v1.9 (approved by user 2026-12-10): Solar PV labels in kW, <= 4 kW, MCS + LCT additions; no kWp / DC / AC / G98 / 4-150 kW wording
+    sol = out[out.index("} else if (currentTech === 'Solar PV') {"):]
+    assert "name: 'Solar PV ≤4 kW installations: capacity added (kW; MCS + LCT Register additions)'," in out
+    assert "label: 'Solar PV Capacity Added'," in out and "label: 'Composition'," in out and "label: 'MCS Capacity Added'," not in out
+    chk = out.replace(RB.SELFTEST_JS.replace("\n", eol), "")       # the self-test's own patterns name the old wording
+    for w in ("kWp", "MWp", "kW AC", "domestic rooftop", "Domestic Rooftop", "different population", "4–150 kW band", "Additional LCT Register G98"):
+        assert w not in chk, w
+        # Review v1.9.1 (approved by user 2026-12-14, fallback b): the Solar PV caveat and selector text name the unusable-MPAN match
+        assert out.count("match to an MCS solar record with an unusable MPAN (one MCS record removes at most one)") == 1
+        assert "excluding postcode, date and capacity matches (one-to-one) to MCS solar records with unusable MPANs" in out
+        assert "existing postcode match is used as well" not in out
+    assert sol
 
 
 def test_data_qa_does_not_import_the_accuracy_module():
@@ -574,12 +586,12 @@ const names = ['Estimated EV stock', 'DFES', 'UKPN — Holistic Transition befor
   'ED3 submitted sensitivity — two-year DFES uptake delay — BEV + PHEV (DFES-based)', 'Installed position: DFES 31 March 2025 stock + domestic heat pump installations since April 2025',
   'DFES — domestic heat pumps incl. hybrids', 'Holistic Transition — hybrid heat pumps', 'Holistic Transition Basic — domestic heat pumps incl. hybrids',
   'HT — Holistic Transition with LAEP, pre-tRESP — BEV', 'HTB — Holistic Transition before LAEP and tRESP — BEV', 'Original DFES 2026 Holistic Transition — BEV',
-  'DFES 2026 HT, rooftop ≤4 kW band (reference; different population)', 'DFES 2026 HT 4–150 kW band, cumulative uptake since 1 April 2025 (reference; different population)',
-  'Additional LCT Register G98 installations (kW AC; separate, not added to MCS kWp)', 'Public charge-point DEVICES first listed on ZapMap (not installation dates)',
+  'DFES 2026 HT, rooftop ≤4 kW band (reference only)', 'Solar PV ≤4 kW installations: capacity added (kW; MCS + LCT Register additions)',
+  'Solar PV ≤4 kW installations: cumulative capacity added since 1 April 2025 (kW; MCS + LCT Register additions)', 'Public charge-point DEVICES first listed on ZapMap (not installation dates)',
   'Charger notifications, non-domestic or unknown property (separate)', 'Domestic charger notifications (LCT Register, Connected; deduplicated)'];
 console.log(JSON.stringify(names.map(n => reviewShort(n)[0])));
 """
     out = json.loads(subprocess.run([NODE, "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout)
     assert out == ["Actual", "DFES 2026", "HT", "HTB", "SMMT nowcast", "ED3 sensitivity", "Actual", "DFES 2026", "HT", "HTB", "HT", "HTB", "DFES 2026",
-                   "DFES 2026 ≤4 kW (ref.)", "DFES 2026 4–150 kW (ref.)", "LCT G98 (kW AC)", "Public devices", "Non-domestic / unknown", "Actual (domestic)"]
+                   "DFES 2026 ≤4 kW (ref.)", "Actual (≤4 kW)", "Actual (≤4 kW)", "Public devices", "Non-domestic / unknown", "Actual (domestic)"]
     assert all(len(n) <= 32 for n in out)

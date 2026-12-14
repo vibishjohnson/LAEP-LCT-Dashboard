@@ -386,8 +386,10 @@ def test_candidate_qa_flags_mixed_geography_and_ecr_sites_in_small_scale(tmp_pat
     m2 = CAND.build(st2, **kw)
     qa2 = pd.read_csv(os.path.join(st2.path("candidates", m2["candidate_id"]), "qa.csv")).set_index("check")
     assert not qa2.passed["sources_use_current_geography"] and s["source_id"] in qa2.detail["sources_use_current_geography"]
-    for c in ("solar_connection_reconciles", "mcs_connection_route_joined", "no_dc_capacity_used_for_threshold",
-              "solar_series_reconciles", "domestic_rooftop_includes_every_mcs_record", "lct_additions_follow_policy_b"):
+    for c in ("solar_connection_reconciles", "mcs_connection_route_joined", "mcs_capacity_not_used_for_threshold",
+              "solar_series_reconciles", "solar_total_is_mcs_plus_lct_additions", "solar_size_filter_le4",
+              "solar_lct_additions_mpan_not_in_mcs", "solar_every_record_counted_or_excluded_once",
+              "solar_mcs_import_and_non_connected_never_counted", "solar_fallback_months_reported"):
         assert qa.passed[c], c
 
 
@@ -454,24 +456,74 @@ def test_g98_g99_thresholds_use_aggregate_ac_capacity_and_phase(tmp_path):
     assert ev.aggregate_ac_kw["S5"] == 6.0
 
 
-def test_every_mcs_record_is_domestic_rooftop_whatever_its_connection_class(tmp_path):
+def test_solar_le4_series_counts_mcs_and_lct_additions_by_size_and_mpan():
+    """Approved by user 2026-12-10 (S2-S4): per-record <= 4 kW filter for both sources; LCT duplicates by MPAN in any month, any size;
+    fallback b (approved by user 2026-12-14): Policy B POSSIBLE match to an MCS record with an unusable MPAN (a CONFIRMED match class
+    alone no longer removes anything); MCS_IMPORT and non-Connected rows never counted."""
     from data_manager.mcs import connection as C
-    base = {"technology": "Solar PV", "period": "2025-05", "dno": "EPN", "lad22cd": "E1", "laep": "X", "lsoa21cd": "L1",
-            "A_MCS_ONLY": False, "C_MCS_PLUS_LCT_DISTINCT": False, "kw": 4.0, "partner": "", "ac_kw_known": None}
-    rows = [("MCS", "m1", "DISTINCT", "UNKNOWN", True), ("MCS", "m2", "CONFIRMED", "G99", True), ("MCS", "m3", "DISTINCT", "G98", True),
-            ("MCS", "m4", "DISTINCT", "UNKNOWN", True),                        # m4: exact duplicate row of m1 in the same file
-            ("LCT", "k1", "DISTINCT", "G98", True), ("LCT", "k2", "POSSIBLE", "G98", True), ("LCT", "k3", "DISTINCT", "G99", True),
-            ("LCT", "k4", "DISTINCT", "UNKNOWN", True), ("LCT", "k5", "CONFIRMED", "G98", False)]   # k5 represented in MCS
-    sol = pd.DataFrame([{**base, "source": s, "record_id": r, "match_class": m, "connection_class": c, "B_MCS_PLUS_LCT_UNCONFIRMED": b}
-                        for s, r, m, c, b in rows])
-    s = C.assign_series(sol, {"m4"}).set_index("record_id")
-    assert s.solar_series.to_dict() == {"m1": "DOMESTIC_ROOFTOP_MCS", "m2": "DOMESTIC_ROOFTOP_MCS", "m3": "DOMESTIC_ROOFTOP_MCS",
-                                        "m4": "MCS_EXACT_DUPLICATE", "k1": "LCT_ADDITIONAL_G98", "k2": "LCT_ADDITIONAL_G98",
-                                        "k3": "LCT_ADDITIONAL_G99", "k4": "LCT_ADDITIONAL_UNKNOWN", "k5": ""}
-    assert s.uncertain_match["k2"] and not s.uncertain_match["k1"]
-    t = C.series_totals(s.reset_index(), {"dno": ["dno"]})["dno"].set_index("solar_series")
-    assert t.installs["DOMESTIC_ROOFTOP_MCS"] == 3 and t.class_unknown["DOMESTIC_ROOFTOP_MCS"] == 1   # UNKNOWN never excludes
-    assert t.installs["BROADER_SMALL_SCALE"] == 5 and t.uncertain_matches["BROADER_SMALL_SCALE"] == 1
+    base = {"technology": "Solar PV", "dno": "EPN", "lad22cd": "E1", "laep": "X", "lsoa21cd": "L1", "date": "", "status": "Connected",
+            "counted_status": True, "mcs_import": False, "partner": "", "postcode": ""}
+    rows = [("MCS", "m1", "2025-05", 4.0, "DISTINCT"), ("MCS", "m2", "2025-05", 4.01, "DISTINCT"), ("MCS", "m3", "2025-05", None, "DISTINCT"),
+            ("MCS", "m4", "2025-05", 0.0, "DISTINCT"), ("MCS", "m5", "2025-05", 3.0, "DISTINCT"),     # m5: exact duplicate row
+            ("LCT", "k1", "2025-05", 4.0, "DISTINCT"), ("LCT", "k2", "2025-05", 4.01, "DISTINCT"), ("LCT", "k3", "2025-05", None, "DISTINCT"),
+            ("LCT", "k4", "2025-05", 3.0, "DISTINCT"),                 # MPAN of an MCS record two years earlier and 10 kW: duplicate
+            ("LCT", "k5", "2025-12", 3.0, "CONFIRMED"),                # fallback month, POSSIBLE-type match to mU (postcode PU): duplicate
+            ("LCT", "k6", "2025-11", 3.0, "CONFIRMED"),                # no unusable-MPAN MCS record at its postcode: counted
+            ("LCT", "k7", "2025-12", 3.0, "POSSIBLE"),                 # Policy B partner mU, but mU already removes k5 (closer date): counted
+            ("LCT", "k8", "2025-05", 3.0, "DISTINCT"), ("LCT", "k9", "2025-05", 3.0, "DISTINCT"), ("LCT", "k10", "2026-02", 3.0, "DISTINCT")]
+    inst = pd.DataFrame([{**base, "source": s, "record_id": r, "period": p, "kw": kw, "match_class": mc} for s, r, p, kw, mc in rows])
+    inst["date"] = inst.period + "-15"
+    inst.loc[inst.record_id.isin(["k5", "k7"]), "postcode"] = "PU"
+    inst.loc[inst.record_id == "k5", "date"] = "2025-12-11"
+    inst.loc[inst.record_id == "k7", "partner"] = "mU"
+    inst.loc[inst.record_id == "k8", "mcs_import"] = True
+    inst.loc[inst.record_id == "k9", ["status", "counted_status"]] = ["Offered", False]
+    mu = pd.DataFrame([{"record_id": "mU", "date": "2025-12-10", "period": "2025-12", "postcode": "PU", "kw": 3.0, "mpan": "",
+                        "mpan_status": "CORRUPTED_SCIENTIFIC"}])
+    mpan = {"k1": "1000000000001", "k2": "1000000000002", "k4": "1999999999999", "k5": "1000000000005", "k6": "1000000000006",
+            "k7": "1000000000007", "k8": "1000000000008", "k10": "1000000000010"}
+    covered = [f"2025-{m:02d}" for m in range(4, 13)] + ["2026-01"]                            # 2026-02 not covered by the LCT vintage
+    s = C.solar_le4_records(inst, mpan, {"1999999999999"}, ["2025-12"], covered, {"m5"}, mu).set_index("record_id")
+    assert s.solar_series.to_dict() == {"m1": "SOLAR_MCS_LE4", "m2": "", "m3": "", "m4": "", "m5": "", "k1": "SOLAR_LCT_ADDITIONS_LE4", "k2": "",
+                                        "k3": "", "k4": "", "k5": "", "k6": "SOLAR_LCT_ADDITIONS_LE4", "k7": "SOLAR_LCT_ADDITIONS_LE4",
+                                        "k8": "", "k9": "", "k10": ""}
+    assert s.exclusion_reason.to_dict() == {"m1": "", "m2": "MCS_ABOVE_4KW", "m3": "MCS_CAPACITY_UNKNOWN", "m4": "MCS_CAPACITY_UNKNOWN",
+                                            "m5": "MCS_EXACT_DUPLICATE", "k1": "", "k2": "LCT_ABOVE_4KW", "k3": "LCT_CAPACITY_UNKNOWN",
+                                            "k4": "LCT_MCS_MPAN_DUPLICATE", "k5": "LCT_FALLBACK_POLICY_B_DUPLICATE", "k6": "", "k7": "",
+                                            "k8": "LCT_MCS_IMPORT", "k9": "LCT_STATUS_NOT_COUNTED", "k10": "LCT_MONTH_NOT_COVERED"}
+    assert s.possible_match_unusable_mcs_mpan["k7"] and not s.possible_match_unusable_mcs_mpan["k6"]
+    assert bool(((s.solar_series != "") ^ (s.exclusion_reason != "")).all())
+    t = C.le4_totals(s.reset_index(), {"dno": ["dno"]})["dno"].set_index(["solar_series", "period"])
+    assert t.installs[("SOLAR_TOTAL_LE4", "2025-05")] == 2 and t.kw[("SOLAR_TOTAL_LE4", "2025-05")] == 8.0          # m1 + k1
+    assert (t.installs_mcs[("SOLAR_TOTAL_LE4", "2025-05")], t.installs_lct[("SOLAR_TOTAL_LE4", "2025-05")]) == (1, 1)
+    assert t.installs[("SOLAR_TOTAL_LE4", "2025-12")] == 1 and t.lct_in_fallback_months[("SOLAR_TOTAL_LE4", "2025-12")] == 1
+
+
+def test_size_status_boundary_and_units():
+    from data_manager.mcs import connection as C
+    assert C.size_status([4.0, 4.01, None, 0.0, 3.9999999, 4.0000001, -1, "x"]).tolist() == [
+        "LE4", "ABOVE_4KW", "CAPACITY_UNKNOWN", "CAPACITY_UNKNOWN", "LE4", "LE4", "CAPACITY_UNKNOWN", "CAPACITY_UNKNOWN"]
+    assert C.LE4_KW == 4.0 and C.SOLAR_METHOD_VERSION == "solar-le4-mpan/2"
+    words = " ".join(map(str, [CAND.PRESENTATION["Solar PV"], CAND.DECISIONS, C.SERIES, C.SERIES_ASSUMPTION, Y.RECOMMENDED["solar_series"]]))
+    assert "kWp" not in words and " DC" not in words and "4-150" not in words.replace("4-150 kW band is removed", "")      # S1 / S5 relabel
+
+
+def test_le4_rule_unit_conversion_w_mw_kwp_unknown(tmp_path, geo):
+    """Sentinel F6: LCT Generation_Rating + Unit converted to kW (matching.load_lct) and then classified by size_status (<= 4 kW)."""
+    from data_manager.mcs import connection as C
+    _, lct = lct_frame(tmp_path, geo, [
+        R("W1", "Solar PV", "2025-04-10", "4000", "W", "1000000000001", "AB1 1AA"),        # 4.0 kW: in
+        R("W2", "Solar PV", "2025-04-10", "4001", "W", "1000000000002", "AB1 1AA"),        # 4.001 kW: out
+        R("M1", "Solar PV", "2025-04-10", "0.004", "MW", "1000000000003", "AB1 1AA"),      # 4.0 kW: in
+        R("M2", "Solar PV", "2025-04-10", "0.0041", "MW", "1000000000004", "AB1 1AA"),     # 4.1 kW: out
+        R("P1", "Solar PV", "2025-04-10", "4", "kWp", "1000000000005", "AB1 1AA"),         # kWp treated as kW: in
+        R("P2", "Solar PV", "2025-04-10", "4.5", "kWp", "1000000000006", "AB1 1AA"),       # out
+        R("U1", "Solar PV", "2025-04-10", "3", "kVA", "1000000000007", "AB1 1AA")])        # unknown unit: unknown (never <= 4 kW)
+    s = lct.set_index("record_id")
+    assert s.kw[["W1", "W2", "M1", "M2", "P1", "P2"]].round(6).tolist() == [4.0, 4.001, 4.0, 4.1, 4.0, 4.5]
+    assert pd.isna(s.kw["U1"]) and s.capacity_status["U1"] == "UNKNOWN_UNIT"
+    got = dict(zip(s.index, C.size_status(s.kw).tolist()))
+    assert got == {"W1": "LE4", "W2": "ABOVE_4KW", "M1": "LE4", "M2": "ABOVE_4KW", "P1": "LE4", "P2": "ABOVE_4KW", "U1": "CAPACITY_UNKNOWN"}
 
 
 def test_mcs_records_are_never_classified_from_dc_kwp(tmp_path):

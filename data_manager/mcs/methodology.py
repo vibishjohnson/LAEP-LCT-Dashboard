@@ -15,6 +15,8 @@ de-duplicated only among rows that would otherwise be counted, removed before ma
 D3 MCS_IMPORT register rows never count as LCT additions in any policy (matching.RULES["mcs_import_counted"] = False) and are
 removed before the policy matching (diagnostic pass for their match rate); D4 FY 2025/26 heat pump figures are labelled
 PROVISIONAL in review builds.
+Approved by user 2026-12-10: the dashboard Solar PV series no longer uses these policies - it is MCS <= 4 kW + LCT additions
+<= 4 kW with MPAN de-duplication (connection.py, decision 7); the Solar PV policy totals here remain as diagnostics.
 
 Modelled stock = local DFES opening (2025-03, LSOA-level, scenario HolisticTransition) + cumulative installations
 from 2025-04, built per LSOA and aggregated, only where the LSOA opening is AVAILABLE. It is labelled modelled,
@@ -47,11 +49,14 @@ RECOMMENDED = {
     "lct_counted_status": list(M.RULES["lct_counted_status"]),
     "heat_pump_actuals": "all heat pumps (domestic + commercial); domestic / hybrid selectors forecast-only",
     "heat_pump_opening": "DFES 2026 LSOA openings aggregated locally; blank-parameter LSOAs UNAVAILABLE (never imputed)",
-    "solar_series": "Domestic Rooftop PV = all in-scope MCS solar (project assumption, connection class never filters); "
-                    "broader small-scale = domestic + LCT Connected G98 not in MCS (Policy B); LCT G99 / UNKNOWN separate",
-    "solar_dfes": "DFES 2026 HolisticTransition <=4 kW rooftop band as the domestic proxy (4-150 kW shown for the mismatch); kW, MW = kW / 1000",
-    "solar_connection": "G98 = single-phase <= 3.68 kW / three-phase <= 11.04 kW aggregate registered AC (LCT notifications), "
-                        "G99 above; UNKNOWN otherwise (MCS notify declaration is a sensitivity only); never from DC kWp",
+    "solar_series": "Solar PV (approved by user 2026-12-10) = MCS installations <= 4 kW + LCT Register Connected installations <= 4 kW "
+                    "whose valid MPAN has no MCS solar record in any registered month and that are not a Policy B POSSIBLE match "
+                    "(postcode, <= 183 days, capacity) to an MCS solar record with an unusable MPAN, one-to-one (fallback b, approved by "
+                    "user 2026-12-14); kW; above 4 kW / unknown capacity excluded and counted",
+    "solar_dfes": "DFES 2026 HolisticTransition <=4 kW rooftop band only, as a reference (no accuracy percentage); kW, MW = kW / 1000",
+    "solar_connection": "Diagnostic only (not used for the Solar PV series since 2026-12-10): G98 = single-phase <= 3.68 kW / "
+                        "three-phase <= 11.04 kW aggregate LCT notification rating, G99 above; UNKNOWN otherwise (MCS notify declaration "
+                        "is a sensitivity only); never from the MCS capacity",
     "postcode_supplement": "ONS PCD_OA21 May 2025 exact postcodes, only where the current lookup has no entry",
     "utility_scale_solar": "ECR connected sites >= 1 MW, separate series; LCT >= 1 MW never small-scale",
     "periods": "PROVISIONAL months flagged with reasons (periods.csv), incl. December 2025 unusable MCS MPANs",

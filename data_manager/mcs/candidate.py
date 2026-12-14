@@ -15,6 +15,10 @@ Candidate (deterministic for the same inputs and method; id = MCSC-<first>-<last
   published_comparison.csv           published dashboard values vs every policy, month by month
   {hp,solar}_opening_{lsoa,la,laep,dno}.csv, *_opening_vs_published_la.csv, *_dfes_scenarios.csv   local DFES openings
   hp_modelled_stock.csv, solar_modelled_capacity.csv   opening + cumulative flows (modelled, per policy)
+  solar_le4_records.csv, solar_le4_exclusions.csv, solar_le4_fallback_pairs.csv, solar_series_totals_{lsoa,la,laep,dno}.csv,
+  recommended_solar_{dno,la,laep}_monthly.csv, solar_series_dfes_comparison.csv   Solar PV <= 4 kW series (MCS + LCT additions, MPAN
+  de-duplication; approved by user 2026-12-10; fallback b for unusable MCS MPANs approved by user 2026-12-14)
+  solar_connection_*.csv, solar_g98_dfes_comparison.csv   G98 / G99 classification (diagnostic only)
   ecr_solar_utility_monthly.csv, lct_solar_utility_scale.csv   utility-scale solar kept apart
   flagged_records.csv, scope_and_exclusions.csv, unmatched_postcodes_in_ukpn_districts.csv, qa.csv, manifest.json
 """
@@ -36,7 +40,19 @@ from . import methodology as Y
 from .store import Store, now, replace_with_retry, sha256_file
 
 SCHEMA = "lct-mcs-candidate/2"
-OUTPUTS_VERSION = "20b.4"     # bump when output files change for the same inputs and method, so ids never collide
+OUTPUTS_VERSION = "20b.6"     # bump when output files change for the same inputs and method, so ids never collide
+# 20b.6 (2026-12-14, approved by user: option "b"): Solar PV fallback b (connection.FALLBACK_RULE, SOLAR_METHOD_VERSION solar-le4-mpan/2) -
+# an LCT solar record not removed by MPAN is a duplicate when it has a Policy B POSSIBLE match (same postcode, <= 183 days, no capacity
+# conflict) to an MCS solar record with an unusable MPAN, whatever its own month; one-to-one (closest date, closest capacity, LCT Key).
+# Replaces the 2026-12-10 "Policy B CONFIRMED in fallback months" fallback (it could not fire: CONFIRMED needs the MPAN). New
+# solar_le4_fallback_pairs.csv; solar_le4_records.csv gains postcode and fallback_* columns; qa.csv gains solar_fallback_b_one_to_one;
+# manifest solar_series.summary gains fallback_rule, fy_2026_27 and lct_removed. Heat pumps unchanged. Every MCSC id changes
+# (MCSC-2024-04-2026-10-dd8d8ae045 is stale).
+# 20b.5 (2026-12-10, approved by user: "1) yes 2) a, 3) yes, 4) a"): Solar PV <= 4 kW series (connection.SOLAR_METHOD_VERSION) -
+# MCS <= 4 kW + LCT additions <= 4 kW, MCS-LCT solar de-duplication by MPAN in any registered month (Policy B CONFIRMED as the
+# fallback in months with unusable MCS MPANs), kW units, DFES <= 4 kW band only; new solar_le4_records.csv / solar_le4_exclusions.csv,
+# new content of solar_series_totals_*.csv, solar_series_dfes_comparison.csv and recommended_solar_*_monthly.csv; G98 / G99 kept as
+# diagnostic output only. Heat pumps unchanged. Every MCSC id changes (MCSC-2024-04-2026-10-a96903f2ff is stale).
 # 20b.4 (2026-12-08, approved by user): D2 counts a repeat once, never zero - de-duplication only among rows that would otherwise
 # be counted (Connected, UKPN, valid date, candidate month, not MCS_IMPORT); D3 ordering - MCS_IMPORT rows removed before the
 # policy matching, their match classes from a separate diagnostic pass (match_pairs_mcs_import_diagnostic.csv). Every MCSC id
@@ -73,8 +89,8 @@ MCS_IMPORT_MONTH_THRESHOLD_BASIS = (
 MCS_IMPORT_SOURCE_FIELDS = {"register_source": "Register_Source == MCS_IMPORT (Databricks extract)",
                             "initiate_request": "Initiate_Request == MCS_Import (PascalCase export)"}
 DECISIONS = [   # proposed for methodology sign-off (Phase 19D); none is a publication authorisation
-    "1. Policy B: MCS + Connected LCT installations not CONFIRMED as MCS duplicates (A and C kept for comparison: "
-    "policy_totals_*.csv, published_comparison.csv)",
+    "1. Policy B (Heat Pump; Solar PV since 2026-12-10: decision 7): MCS + Connected LCT installations not CONFIRMED as MCS "
+    "duplicates (A and C kept for comparison: policy_totals_*.csv, published_comparison.csv)",
     "2. Confirmed duplicates: the MCS record is preferred; the LCT Key is retained as provenance (match_pairs.csv)",
     "3. Uncertain (POSSIBLE) matches stay identifiable and quantified: B - C, window_sensitivity_*.csv, premises_siblings.csv",
     "4. LCT Register: 'Connected' only; 'Offered' / 'Accepted' are reported, never counted as actuals (lct_status_sensitivity.csv)",
@@ -82,15 +98,19 @@ DECISIONS = [   # proposed for methodology sign-off (Phase 19D); none is a publi
     "selectors apply to DFES forecasts only",
     "6. Heat Pump opening: DFES 2026 LSOA values aggregated to LA / LAEP / DNO; the 224 blank-parameter LSOAs stay UNAVAILABLE "
     "(LAs PARTIAL / UNAVAILABLE) pending UKPN's DFES team (dfes_opening_requests.csv); never imputed, never a DNO total",
-    "7. Solar PV dashboard series: Domestic Rooftop PV = ALL in-scope MCS solar installations (project-specific assumption; "
-    "exact duplicate rows within a file removed), never filtered by connection class; additional Connected LCT G98 installations "
-    "not represented in MCS (Policy B) form a separately reported broader small-scale series; LCT G99 / UNKNOWN additions and "
-    "ECR >= 1 MW stay separate (solar_series_*.csv, recommended_solar_*). Benchmark proxy: DFES 2026 HolisticTransition <= 4 kW "
-    "rooftop band, regulatory year 2024 = stock at 2025-03-31 (the combined-rooftop benchmark is not used for domestic). G98 (approved thresholds: single-phase "
-    "<= 3.68 kW, three-phase <= 11.04 kW aggregate AC) is reported separately from G99 and UNKNOWN (solar_connection_*.csv); "
-    "the MCS connect-and-notify declaration is contradicted by AC evidence in 23% of testable cases, so it is a sensitivity "
-    "(g98_if_notify_accepted), not a designation; DFES has no G98 split, so the rooftop benchmark is not a G98 benchmark "
-    "(solar_g98_dfes_comparison.csv)",
+    "7. Solar PV dashboard series (approved by user 2026-12-10; replaces the Phase 19D domestic-rooftop / LCT G98 series): units kW "
+    "(MCS Total Installed Capacity and LCT Generation_Rating); only installations of 4 kW or less count, per record (MCS capacity "
+    "<= 4.0 kW, LCT Generation_Rating <= 4.0 kW; above 4 kW or unknown capacity excluded and counted by reason, "
+    "solar_le4_exclusions.csv); Solar PV = MCS <= 4 kW + LCT additions <= 4 kW (one series, kW and installations, composition kept: "
+    "solar_series_totals_*.csv, recommended_solar_*); an LCT Connected solar record (UKPN, valid date, not MCS_IMPORT) is a duplicate "
+    "when its valid MPAN has an MCS solar record in any registered month (any date, any size); fallback b (approved by user 2026-12-14): "
+    "an LCT record not removed by MPAN is also a duplicate when it is a Policy B POSSIBLE match (same postcode, dates <= 183 days apart, "
+    "no capacity conflict) to an MCS solar record whose MPAN is unusable (MPAN not valid, or dated in a PROVISIONAL MCS_MPAN_UNUSABLE "
+    "month), whatever the LCT record's own month, one-to-one (closest date, then closest capacity, then LCT Key; "
+    "solar_le4_fallback_pairs.csv); LCT additions only in months the "
+    "LCT Register vintage covers in full. DFES reference: DFES 2026 HolisticTransition <= 4 kW rooftop band only; no accuracy percentage. "
+    "G98 / G99 (approved thresholds: single-phase <= 3.68 kW, three-phase <= 11.04 kW aggregate) is diagnostic output only "
+    "(solar_connection_*.csv, solar_g98_dfes_comparison.csv), not used or presented",
     "8. Postcodes: ADOPTED (Phase 20B) - lookups/postcode_lsoa21_ons_supplement.csv supplements only postcodes absent from the "
     "spatial lookup with exact ONS PCD_OA21 (May 2025) matches; existing assignments never overridden; no district / sector "
     "inference; provenance in lookups/postcode_lsoa21_ons_supplement.provenance.json; sources re-analysed with history kept",
@@ -107,6 +127,9 @@ DECISIONS = [   # proposed for methodology sign-off (Phase 19D); none is a publi
     "matching pass reports their MCS match rate (informational, no longer a gate; match_pairs_mcs_import_diagnostic.csv)",
     "13. D4 (approved by user 2026-12-08): FY 2025/26 heat pump figures are labelled PROVISIONAL in review builds: FY 2025/26 heat "
     "pump additions may change as later MCS months confirm LCT Register records as MCS duplicates",
+    "14. Solar PV units, size filter and de-duplication (approved by user 2026-12-10, review builds only): see decision 7; heat pumps "
+    "keep Policy B unchanged; provisional-month flags kept for Solar PV. Fallback b for MCS solar records with unusable MPANs approved "
+    "by user 2026-12-14 (option b; connection.FALLBACK_RULE)",
 ]
 
 
@@ -128,34 +151,29 @@ PRESENTATION = {
                     "PROVISIONAL: FY 2025/26 heat pump additions may change as later MCS months confirm LCT Register records as MCS "
                     "duplicates (approved by user 2026-12-08)"],
     },
-    "Solar PV": {
-        "chart_title_monthly": "Domestic rooftop solar PV: monthly installations and capacity added",
-        "chart_title_capacity": "Domestic rooftop solar PV (MCS): cumulative capacity added since 1 April (kWp, DC)",
-        "actuals": "Domestic rooftop PV: all MCS-certified solar PV installations in the UK Power Networks area (treated as domestic "
-                   "for this dashboard)",
-        "actuals_trace": "MCS-certified installations (domestic rooftop, kWp DC)",
-        "broader_trace": "Broader small-scale: MCS plus additional LCT Register G98 installations (installation count)",
-        "separate_series": "LCT Register G99 and unclassified installations not certified by MCS are reported separately; "
-                           "ECR solar sites of 1 MW and above are utility-scale and reported separately in MW",
-        "capacity": "MCS capacity is array (DC) kWp; LCT Register capacity is registered AC kW. They are reported separately and "
-                    "never added into one installed-capacity total. Installations without a recorded capacity add no kW",
-        "dfes_reference": "DFES 2026 Holistic Transition rooftop size bands (<= 4 kW and 4-150 kW) are shown as separately labelled "
-                          "reference trajectories; they are not the same population as the MCS series, so no performance "
-                          "percentage is calculated",
-        "dfes_trace_le4": "DFES 2026 HT, rooftop <= 4 kW band (reference; different population)",
-        "dfes_trace_4_150": "DFES 2026 HT, rooftop 4-150 kW band (reference; different population)",
-        "stock": "No installed-capacity position is shown: there is no DFES opening for the MCS domestic-assumed population",
-        "utility_scale": "ECR connected solar sites >= 1 MW, by connection month (MW); not part of rooftop/small-scale flows",
-        "g98": "Connection class (supplementary): G98 = single-phase <= 3.68 kW or three-phase <= 11.04 kW aggregate registered AC "
-               "capacity at the premises (LCT Register notification); G99 above; UNKNOWN where phase or AC capacity is missing. "
-               "The class never decides whether an MCS installation is included",
-        "assumption": C.DOMESTIC_ASSUMPTION,
-        "caveats": ["All MCS solar PV installations are treated as domestic rooftop PV (project assumption); MCS also certifies "
-                    "some commercial and larger systems",
-                    "DFES rooftop size bands are reference trajectories for a different population (about 45% of MCS systems "
-                    "are above 4 kWp); no actual-versus-DFES percentage is shown",
-                    "MCS capacity is array (DC) kWp, LCT capacity is AC kW, and DFES does not state AC or DC: capacities are "
-                    "never combined",
+    "Solar PV": {   # approved by user 2026-12-10 (decision 7): <= 4 kW, MCS + LCT additions, kW
+        "chart_title_monthly": "Solar PV (installations of 4 kW or less): monthly capacity added (kW)",
+        "chart_title_capacity": "Solar PV (installations of 4 kW or less): cumulative capacity added since 1 April 2025 (kW)",
+        "actuals": "Solar PV installations of 4 kW or less in the UK Power Networks area: MCS-certified installations plus LCT "
+                   "Register Connected installations whose meter (MPAN) has no MCS solar record",
+        "actuals_trace": "Solar PV <= 4 kW: MCS + LCT Register additions (kW)",
+        "composition": "Each point shows its MCS and LCT Register parts (installations and kW)",
+        "separate_series": "ECR solar sites of 1 MW and above are utility-scale and reported separately in MW",
+        "capacity": "MCS Total Installed Capacity and LCT Register Generation_Rating are both kW and are added into one total. "
+                    "Installations above 4 kW or without a recorded capacity are excluded (counted by reason)",
+        "dfes_reference": "DFES 2026 Holistic Transition rooftop <= 4 kW band is shown as a reference trajectory only; no "
+                          "performance percentage is calculated",
+        "dfes_trace_le4": "DFES 2026 HT, rooftop <= 4 kW band (reference only)",
+        "stock": "No installed-capacity position is shown: there is no DFES opening for this series",
+        "utility_scale": "ECR connected solar sites >= 1 MW, by connection month (MW); not part of the <= 4 kW series",
+        "g98": "Connection class (G98 / G99) is diagnostic output only (solar_connection_*.csv): not used by the series and not presented",
+        "assumption": C.SERIES_ASSUMPTION,
+        "caveats": ["Only installations of 4 kW or less are counted (MCS capacity and LCT Generation_Rating, kW); larger and "
+                    "unknown-capacity installations are excluded",
+                    "LCT Register installations are counted when their MPAN has no MCS solar record (any month, any size) and they "
+                    "are not a postcode, date and capacity match to an MCS solar record with an unusable MPAN (one-to-one; approved "
+                    "by user 2026-12-14)",
+                    "The DFES <= 4 kW rooftop band is a reference trajectory; no actual-versus-DFES percentage is shown",
                     "Utility-scale (>= 1 MW) solar is excluded and shown separately",
                     "DFES references use DFES 2026; the previously published series used DFES 2025 combined rooftop values"],
     },
@@ -312,7 +330,9 @@ def method_spec():
             "lct_lag_days": Y.LCT_LAG_DAYS, "presentation_sha256": _sha_json(PRESENTATION),
             "decisions_sha256": _sha_json(DECISIONS), "recommended": Y.RECOMMENDED,
             "sensitivity_windows": list(Y.SENSITIVITY_WINDOWS),
-            "solar_series": {"assumption": C.DOMESTIC_ASSUMPTION, "series": C.SERIES},
+            "solar_series": {"method": C.SOLAR_METHOD_VERSION, "assumption": C.SERIES_ASSUMPTION, "series": C.SERIES,
+                             "le4_kw": C.LE4_KW, "mpan_scopes": list(C.UKPN_SCOPES), "exclusion_reasons": C.EXCLUSION_REASONS,
+                             "fallback_rule": C.FALLBACK_RULE},
             "solar_connection": {"method": C.METHOD_VERSION, "thresholds_kw": C.THRESHOLDS_KW, "mcs_routes": C.MCS_ROUTES}}
 
 
@@ -742,17 +762,15 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
     if requests:
         put("dfes_opening_requests.csv", pd.DataFrame(requests))
 
-    # ---- Solar PV G98 / G99 / UNKNOWN (AC capacity and phase; never DC kWp), separate from ECR utility scale
-    progress("Solar PV G98 / G99 classification")
+    # ---- Solar PV G98 / G99 / UNKNOWN (notification capacity and phase; diagnostic only since 2026-12-10), separate from ECR utility scale
+    progress("Solar PV G98 / G99 classification (diagnostic only since 2026-12-10)")
     gen = C.load_lct_generation(lct_path)
     routes = C.mcs_routes(store, active)
     sol = C.classify_solar(inst, routes, gen)
     sol["dfes_band"] = C.size_band(sol)
-    sol = C.assign_series(sol, set(mcs_c.record_id[mcs_c.exact_duplicate.astype(bool)]))
     keep = ["source", "record_id", "period", "lsoa21cd", "dno", "lad22cd", "laep", "kw", "match_class", "partner", *Y.POLICIES,
             "mcs_route", "phase", "own_ac_kw", "aggregate_ac_kw", "aggregate_complete", "ac_class", "ac_basis",
-            "connection_class", "connection_basis", "connection_flags", "g98_if_notify_accepted", "dfes_band",
-            "solar_series", "uncertain_match"]
+            "connection_class", "connection_basis", "connection_flags", "g98_if_notify_accepted", "dfes_band"]
     put("solar_connection_records.csv", sol[keep])
     ctot = C.class_totals(sol, Y.POLICIES, Y.LEVELS)
     for lvl, df in ctot.items():
@@ -769,8 +787,8 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
     check("mcs_connection_route_joined", joined == len(ms), f"{joined:,} of {len(ms):,} counted MCS solar records joined to their "
           f"'Connection To Electricity' value by source row")
     dc = sol[(sol.connection_basis == "AC_THRESHOLD") & (sol.source == "MCS") & (sol.match_class != "CONFIRMED")]
-    check("no_dc_capacity_used_for_threshold", dc.empty, "the G98/G99 thresholds are applied only to LCT notification AC ratings "
-          "(own record or CONFIRMED partner); MCS kWp is never compared with them")
+    check("mcs_capacity_not_used_for_threshold", dc.empty, "diagnostic G98/G99: the thresholds are applied only to LCT notification "
+          "ratings (own record or CONFIRMED partner); MCS Total Installed Capacity is never compared with them")
     val = sol[(sol.source == "MCS") & sol.ac_class.isin(["G98", "G99"])]
     ev_rows = [{"view": "route_vs_ac_evidence", "a": r, "b": c, "records": int(n)}
                for (r, c), n in val.groupby(["mcs_route", "ac_class"]).size().items()]
@@ -784,28 +802,102 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
     put("solar_connection_evidence.csv", pd.DataFrame(ev_rows))
     put("solar_g98_dfes_comparison.csv", C.dfes_comparison(yearly.get("Solar PV", {}), sol, Y.RECOMMENDED["policy"], Y.STOCK_START))
 
-    # ---- dashboard solar series: domestic rooftop (all MCS) + separately reported LCT additions (user-approved assumption)
-    stot = C.series_totals(sol, Y.LEVELS)
+    # ---- dashboard Solar PV series (approved by user 2026-12-10, decision 7): installations of 4 kW or less, MCS + LCT additions
+    # (LCT solar records de-duplicated against MCS by MPAN in any registered month; fallback b, approved by user 2026-12-14: Policy B
+    # POSSIBLE match to an MCS solar record with an unusable MPAN, one-to-one); kW; G98 / G99 above is diagnostic only
+    progress("Solar PV <= 4 kW series (MCS + LCT additions, MPAN de-duplication)")
+    pf = periods.assign(f_=periods["flags"].fillna("").astype(str))
+    fallback = sorted(pf.period[(pf.status == "PROVISIONAL") & pf.f_.str.split(";").map(lambda f: "MCS_MPAN_UNUSABLE" in f)])
+    cut = (lct_info.get("vintage_cutoff") or "") if lct_info.get("exists") else ""
+    covered = [m for m in months if cut and _month_end(m) <= cut]         # same rule as publish.month_modes (heat pumps)
+    mcs_mpans = C.mcs_solar_mpans(recs)
+    lv = lct_c[lct_c.mpan_status == "VALID"] if "mpan_status" in lct_c else lct_c.iloc[0:0]
+    mcs_u = C.mcs_unusable_solar(mcs_c, fallback)          # fallback b (approved by user 2026-12-14): MCS solar records, unusable MPAN
+    sle = C.solar_le4_records(inst, dict(zip(lv.record_id, lv.mpan)), mcs_mpans, fallback, covered,
+                              set(mcs_c.record_id[mcs_c.exact_duplicate.astype(bool)]), mcs_u)
+    put("solar_le4_records.csv", sle[["source", "record_id", "period", "date", "status", "postcode", "lsoa21cd", "dno", "lad22cd", "laep",
+                                      "kw", "size_status", "mpan", "mcs_import", "match_class", "partner", "fallback_month", "lct_dedupe",
+                                      "fallback_partner", "fallback_gap_days", "fallback_kw_diff", "fallback_capacity_evidence",
+                                      "solar_series", "exclusion_reason", "possible_match_unusable_mcs_mpan"]])
+    fbp = C.le4_fallback_pairs(sle, mcs_u)
+    put("solar_le4_fallback_pairs.csv", fbp)
+    put("solar_le4_exclusions.csv", C.le4_exclusions(sle))
+    stot = C.le4_totals(sle, Y.LEVELS)
     for lvl, df in stot.items():
         put(f"solar_series_totals_{lvl}.csv", df)
-    sv = lambda lvl: stot[lvl].groupby(["solar_series", "period"])[["installs", "kw_known"]].sum()
+    sv = lambda lvl: stot[lvl].groupby(["solar_series", "period"])[["installs", "kw"]].sum()
     ok_s = all(sv(l_).index.equals(sv("dno").index) and ((sv(l_) - sv("dno")).abs() < 1e-6).all().all() for l_ in ("lsoa", "la"))
     ls_ = stot["lsoa"][stot["lsoa"].laep != ""].groupby(["solar_series", "period", "laep"]).installs.sum()
     ok_s &= ls_.sort_index().equals(stot["laep"].set_index(["solar_series", "period", "laep"]).installs.sort_index())
-    check("solar_series_reconciles", ok_s, "every solar series: LSOA = LA = DNO (installs, kW) and each LAEP = sum of its LSOAs, every month")
-    pa = totals["dno"][(totals["dno"].technology == "Solar PV")].groupby("policy").installs.sum()
-    st_ = stot["dno"].groupby("solar_series").installs.sum()
-    get = lambda k: int(st_.get(k, 0))
-    ms_ = sol[sol.source == "MCS"]
-    ok_dom = (ms_.solar_series != "").all() and get("DOMESTIC_ROOFTOP_MCS") + int((ms_.solar_series == "MCS_EXACT_DUPLICATE").sum()) == int(pa.get("A_MCS_ONLY", 0))
-    check("domestic_rooftop_includes_every_mcs_record", ok_dom,
-          f"domestic rooftop PV = all {get('DOMESTIC_ROOFTOP_MCS'):,} in-scope MCS solar records, whatever their G98/G99 class "
-          f"({int((ms_.solar_series == 'MCS_EXACT_DUPLICATE').sum()):,} exact duplicate rows within a file excluded); class UNKNOWN never excludes")
-    add = get("LCT_ADDITIONAL_G98") + get("LCT_ADDITIONAL_G99") + get("LCT_ADDITIONAL_UNKNOWN")
-    ok_b = add == int(pa.get("B_MCS_PLUS_LCT_UNCONFIRMED", 0)) - int(pa.get("A_MCS_ONLY", 0)) and         get("BROADER_SMALL_SCALE") == get("DOMESTIC_ROOFTOP_MCS") + get("LCT_ADDITIONAL_G98")
-    check("lct_additions_follow_policy_b", ok_b, f"LCT additions G98 {get('LCT_ADDITIONAL_G98'):,} + G99 {get('LCT_ADDITIONAL_G99'):,} + UNKNOWN "
-          f"{get('LCT_ADDITIONAL_UNKNOWN'):,} = Policy B minus MCS; broader small-scale = domestic + LCT G98")
-    put("solar_series_dfes_comparison.csv", C.series_dfes(yearly.get("Solar PV", {}), stot["dno"], Y.STOCK_START))
+    check("solar_series_reconciles", ok_s, "every Solar PV <= 4 kW series: LSOA = LA = DNO (installs, kW) and each LAEP = sum of its "
+          "LSOAs, every month")
+    part = lambda k: stot["dno"][stot["dno"].solar_series == k].set_index(["period", "dno"])[["installs", "kw"]]
+    t_, m_, l_ = part("SOLAR_TOTAL_LE4"), part("SOLAR_MCS_LE4"), part("SOLAR_LCT_ADDITIONS_LE4")
+    ok_t = (set(m_.index) | set(l_.index)) == set(t_.index) and \
+        ((t_ - m_.reindex(t_.index, fill_value=0) - l_.reindex(t_.index, fill_value=0)).abs() < 1e-6).all().all()
+    check("solar_total_is_mcs_plus_lct_additions", ok_t, f"Solar PV <= 4 kW = MCS <= 4 kW ({int(m_.installs.sum()):,}; "
+          f"{m_.kw.sum():,.1f} kW) + LCT additions <= 4 kW ({int(l_.installs.sum()):,}; {l_.kw.sum():,.1f} kW) for every month and DNO")
+    cnt, rsn = sle[sle.solar_series != ""], sle.exclusion_reason.value_counts()
+    n_ = lambda k: int(rsn.get(k, 0))
+    check("solar_size_filter_le4", bool(((cnt.kw > 0) & (cnt.kw.round(6) <= C.LE4_KW)).all()),
+          f"every counted Solar PV record has 0 < capacity <= {C.LE4_KW:g} kW; excluded above 4 kW: MCS {n_('MCS_ABOVE_4KW'):,}, LCT "
+          f"{n_('LCT_ABOVE_4KW'):,}; unknown capacity: MCS {n_('MCS_CAPACITY_UNKNOWN'):,}, LCT {n_('LCT_CAPACITY_UNKNOWN'):,} (all months)")
+    lc = cnt[cnt.source == "LCT"]
+    shared = lc[(lc.mpan != "") & lc.mpan.isin(mcs_mpans)]
+    check("solar_lct_additions_mpan_not_in_mcs", shared.empty,
+          f"no counted LCT solar addition shares a valid MPAN with any UKPN MCS solar record ({len(mcs_mpans):,} MPANs, every registered "
+          f"month, any size); duplicates removed by MPAN {n_('LCT_MCS_MPAN_DUPLICATE'):,}, by fallback b (POSSIBLE match to an MCS "
+          f"record with an unusable MPAN) {n_('LCT_FALLBACK_POLICY_B_DUPLICATE'):,}" + (f"; {len(shared)} found" if len(shared) else ""))
+    mu_ids = set(mcs_u.record_id)
+    fb_ok = (fbp.lct_id.is_unique and fbp.mcs_id.is_unique and bool(fbp.mcs_id.isin(mu_ids).all())
+             and bool((pd.to_numeric(fbp.date_gap_days) <= M.RULES["window_days"]).all())
+             and len(fbp) == n_("LCT_FALLBACK_POLICY_B_DUPLICATE"))
+    check("solar_fallback_b_one_to_one", fb_ok,
+          f"fallback b (approved by user 2026-12-14): {len(fbp):,} LCT solar records removed, each paired with a different MCS solar record "
+          f"with an unusable MPAN ({len(mu_ids):,} such MCS records), same postcode, <= {M.RULES['window_days']} days, no capacity conflict "
+          f"({int((fbp.capacity_evidence.astype(str) != 'True').sum()):,} with unknown MCS capacity); LCT dated in fallback months "
+          f"{int(fbp.lct_in_fallback_month.astype(bool).sum()):,}, outside {int((~fbp.lct_in_fallback_month.astype(bool)).sum()):,}")
+    pa = int(totals["dno"][(totals["dno"].technology == "Solar PV") & (totals["dno"].policy == "A_MCS_ONLY")].installs.sum())
+    ok_one = bool(((sle.solar_series != "") ^ (sle.exclusion_reason != "")).all()) and int((sle.source == "MCS").sum()) == pa
+    check("solar_every_record_counted_or_excluded_once", ok_one,
+          f"every Solar PV record is counted in one series or excluded with one reason; MCS records = Policy A ({pa:,})")
+    ok_mi = not cnt.mcs_import.fillna(False).astype(bool).any() and bool(lc.status.isin(M.RULES["lct_counted_status"]).all())
+    check("solar_mcs_import_and_non_connected_never_counted", ok_mi,
+          f"no MCS_IMPORT row ({n_('LCT_MCS_IMPORT'):,} excluded) and no LCT row with a status other than Connected "
+          f"({n_('LCT_STATUS_NOT_COUNTED'):,} excluded) is counted")
+    pu = sle[sle.possible_match_unusable_mcs_mpan.astype(bool)]
+    check("solar_fallback_months_reported", True,   # informational
+          f"INFO: fallback months (MCS MPANs unusable): {', '.join(fallback) or 'none'}; counted LCT additions dated in them "
+          f"{int(lc.fallback_month.astype(bool).sum()):,}; counted LCT additions whose Policy B partner is a POSSIBLE postcode match to an "
+          f"MCS record with an unusable MPAN (not taken by fallback b): {len(pu):,} ({int(pu.fallback_month.astype(bool).sum()):,} in fallback months); "
+          f"LCT additions in months not covered by the LCT Register vintage: {n_('LCT_MONTH_NOT_COVERED'):,}")
+
+    def _removed(x):
+        """LCT solar records removed by MPAN and by fallback b: per regulatory year x DNO, and by LCT month (in / outside fallback months)."""
+        x = x[x.lct_dedupe.isin(["MCS_MPAN_DUPLICATE", "FALLBACK_POLICY_B_DUPLICATE"])]
+        le4_ = x.size_status == "LE4"
+        x = x.assign(fy=x.period.map(lambda p: f"{Y.regulatory_year(p)}/{str(Y.regulatory_year(p) + 1)[2:]}"), le4=le4_)
+        by = lambda g: {k: int(v) for k, v in g.items()}
+        return {"by_fy_dno": [{"fy": f, "dno": d_, "rule": r_, "records": int(len(g)), "records_le4": int(g.le4.sum()),
+                               "kw_le4": round(float(g[g.le4].kw.sum()), 3)}
+                              for (f, d_, r_), g in x.groupby(["fy", "dno", "lct_dedupe"])],
+                "by_lct_month": [{"period": p_, "rule": r_, "in_fallback_month": bool(p_ in fallback), "records": int(len(g)),
+                                  "records_le4": int(g.le4.sum())} for (p_, r_), g in x.groupby(["period", "lct_dedupe"])],
+                "fallback_in_vs_outside_fallback_months": by(x[x.lct_dedupe == "FALLBACK_POLICY_B_DUPLICATE"].fallback_month.astype(bool)
+                                                             .map({True: "in", False: "outside"}).value_counts())}
+
+    def _summ(x):
+        c_ = x[x.solar_series != ""]
+        return {"counted": {k: {"installs": int((c_.solar_series == k).sum()), "kw": round(float(c_[c_.solar_series == k].kw.sum()), 3)}
+                            for k in ("SOLAR_MCS_LE4", "SOLAR_LCT_ADDITIONS_LE4")},
+                "excluded": {k: int(v) for k, v in x[x.exclusion_reason != ""].exclusion_reason.value_counts().sort_index().items()},
+                "lct_possible_match_unusable_mcs_mpan": int(x.possible_match_unusable_mcs_mpan.astype(bool).sum())}
+    solar_le4_info = {"method": C.SOLAR_METHOD_VERSION, "fallback_months": fallback, "lct_covered_through": covered[-1] if covered else None,
+                      "mcs_solar_mpans": len(mcs_mpans), "mcs_unusable_mpan_records": len(mcs_u), "fallback_rule": C.FALLBACK_RULE,
+                      "all_months": _summ(sle), "fy_2025_26": _summ(sle[(sle.period >= Y.STOCK_START) & (sle.period <= "2026-03")]),
+                      "fy_2026_27": _summ(sle[(sle.period >= "2026-04") & (sle.period <= "2027-03")]),
+                      "lct_removed": _removed(sle)}
+    put("solar_series_dfes_comparison.csv", C.le4_dfes(yearly.get("Solar PV", {}), stot["dno"], Y.STOCK_START))
 
     # ---- staging preview of the proposed policy in dashboard terms (not published; publication needs sign-off)
     progress("recommended-policy staging preview")
@@ -813,7 +905,7 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
     rec = {lvl: df[df.technology == "Heat Pump"].reset_index(drop=True) for lvl, df in rec.items()}   # solar: recommended_solar_*
     for lvl, df in rec.items():
         put(f"recommended_{lvl}_monthly.csv", df)
-    for lvl, df in C.series_staging(stot, yearly.get("Solar PV", {}), periods, months, Y.STOCK_START).items():
+    for lvl, df in C.le4_staging(stot, yearly.get("Solar PV", {}), periods, months, Y.STOCK_START).items():
         put(f"recommended_solar_{lvl}_monthly.csv", df)
     pb = Y.RECOMMENDED["policy"]
     for lvl, key in (("dno", "dno"), ("la", "lad22cd"), ("laep", "laep")):
@@ -844,8 +936,9 @@ def build(store, lct_path=None, published_dir=None, integration_dir=None, dfes_p
                              "low_volume_months": [c for c in cov.month[cov.status == "LOW_VOLUME_FLAG"]] if len(cov) else []},
                 "method_sha256": method_sha256(),
                 "outstanding_decisions": DECISIONS,
-                "solar_series": {"assumption": C.DOMESTIC_ASSUMPTION, "series": C.SERIES,
-                                 "dfes_proxy": "DFES 2026 HolisticTransition <=4 kW rooftop band (domestic and broader series)"},
+                "solar_series": {"method": C.SOLAR_METHOD_VERSION, "assumption": C.SERIES_ASSUMPTION, "series": C.SERIES,
+                                 "le4_kw": C.LE4_KW, "exclusion_reasons": C.EXCLUSION_REASONS,
+                                 "dfes_proxy": "DFES 2026 HolisticTransition <=4 kW rooftop band (reference only)", "summary": solar_le4_info},
                 "recommended": Y.RECOMMENDED,
                 "presentation": PRESENTATION,
                 "publication": "Disabled: methodology sign-off, release protections and user approval are not yet in place."}

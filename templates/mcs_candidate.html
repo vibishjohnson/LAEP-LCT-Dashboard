@@ -115,28 +115,29 @@
 {% endif %}
 
 {% if solar_series %}{% set lab = (man.presentation or {}).get('Solar PV', {}) %}
-<div class="card"><h2>Solar PV dashboard series — staging preview by DNO <span class="badge b-wait">not published</span></h2>
-<p><strong>{{ lab.chart_title_monthly }}</strong> — {{ lab.actuals }}</p>
-<p class="muted">Assumption: {{ lab.assumption }}</p>{% if lab.caveats %}<ul class="muted">{% for c in lab.caveats %}<li>{{ c }}</li>{% endfor %}</ul>{% endif %}
-<table class="grid"><tr><th>Series</th><th class="num">Installations Apr 2025 – latest</th><th class="num">Known kW</th><th class="num">Uncertain matches</th>
-    <th class="num">G98</th><th class="num">G99</th><th class="num">UNKNOWN</th></tr>
-{% for r in solar_series %}<tr><td>{{ r.solar_series }}</td><td class="num">{{ n(r.installs) }}</td><td class="num">{{ n(r.kw_known) }}</td><td class="num">{{ n(r.uncertain_matches) }}</td>
-    <td class="num">{{ n(r.class_g98) }}</td><td class="num">{{ n(r.class_g99) }}</td><td class="num">{{ n(r.class_unknown) }}</td></tr>{% endfor %}</table>
-{% if solar_dfes %}<h3>DFES 2026 Holistic Transition rooftop bands (regulatory year 2025, kW)</h3>
-<table class="grid"><tr><th>Area</th><th class="num">≤4 kW band, 31 Mar 2025 (reference)</th><th class="num">≤4 kW band FY uptake (reference)</th><th class="num">4–150 kW band, 31 Mar 2025 (reference)</th><th class="num">4–150 kW band FY uptake (reference)</th>
-    <th class="num">Domestic MCS kWp (DC)</th><th class="num">of which systems ≤4 kWp</th><th class="num">Domestic installations above 4 kWp</th></tr>
-{% for r in solar_dfes %}<tr><td>{{ r.geography }}</td><td class="num">{{ n(r.dfes_opening_le4) }}</td><td class="num">{{ n(r.dfes_fy_flow_le4) }}</td><td class="num">{{ n(r.dfes_opening_4_150) }}</td>
-    <td class="num">{{ n(r.dfes_fy_flow_4_150) }}</td><td class="num">{{ n(r.domestic_rooftop_mcs_kw_known) }}</td><td class="num">{{ n(r.domestic_rooftop_mcs_kw_recorded_le_4kw) }}</td>
-    <td class="num">{{ n(r.domestic_share_installs_above_4kw|float * 100, 1) }}%</td></tr>{% endfor %}</table>
-<p class="muted">{{ lab.dfes_reference }}. MCS capacity is DC kWp and LCT capacity is AC kW; they are never added together.
-    {{ lab.stock }}.</p>{% endif %}
-<p class="muted">By month, LA and LAEP: recommended_solar_{dno,la,laep}_monthly.csv; totals: solar_series_totals_*.csv.</p></div>
+<div class="card"><h2>Solar PV dashboard series (installations of 4 kW or less) — staging preview by DNO <span class="badge b-wait">not published</span></h2>
+<p><strong>{{ lab.chart_title_monthly }}</strong> ? {{ lab.actuals }}</p>
+<p class="muted">Method (approved by user 2026-12-10): {{ lab.assumption }}</p>{% if lab.caveats %}<ul class="muted">{% for c in lab.caveats %}<li>{{ c }}</li>{% endfor %}</ul>{% endif %}
+<table class="grid"><tr><th>Series</th><th class="num">Installations Apr 2025 – latest</th><th class="num">kW</th><th class="num">of which MCS (installations)</th>
+    <th class="num">MCS kW</th><th class="num">of which LCT additions (installations)</th><th class="num">LCT kW</th><th class="num">LCT in fallback months</th><th class="num">LCT possible matches</th></tr>
+{% for r in solar_series %}<tr><td>{{ r.solar_series }}</td><td class="num">{{ n(r.installs) }}</td><td class="num">{{ n(r.kw) }}</td><td class="num">{{ n(r.installs_mcs) }}</td>
+    <td class="num">{{ n(r.kw_mcs) }}</td><td class="num">{{ n(r.installs_lct) }}</td><td class="num">{{ n(r.kw_lct) }}</td><td class="num">{{ n(r.lct_in_fallback_months) }}</td>
+    <td class="num">{{ n(r.lct_possible_matches) }}</td></tr>{% endfor %}</table>
+{% if solar_dfes %}<h3>DFES 2026 Holistic Transition rooftop ≤4 kW band (regulatory year 2025, kW; reference only)</h3>
+<table class="grid"><tr><th>Area</th><th class="num">≤4 kW band, 31 Mar 2025</th><th class="num">≤4 kW band FY uptake</th>
+    <th class="num">Solar PV ≤4 kW installations</th><th class="num">Solar PV ≤4 kW kW</th><th class="num">of which MCS kW</th><th class="num">of which LCT kW</th></tr>
+{% for r in solar_dfes %}<tr><td>{{ r.geography }}</td><td class="num">{{ n(r.dfes_opening_le4) }}</td><td class="num">{{ n(r.dfes_fy_flow_le4) }}</td>
+    <td class="num">{{ n(r.solar_le4_installs) }}</td><td class="num">{{ n(r.solar_le4_kw) }}</td><td class="num">{{ n(r.solar_le4_kw_mcs) }}</td>
+    <td class="num">{{ n(r.solar_le4_kw_lct) }}</td></tr>{% endfor %}</table>
+<p class="muted">{{ lab.dfes_reference }}. {{ lab.stock }}.</p>{% endif %}
+<p class="muted">By month, LA and LAEP: recommended_solar_{dno,la,laep}_monthly.csv; totals: solar_series_totals_*.csv; records and exclusion reasons:
+    solar_le4_records.csv, solar_le4_exclusions.csv.</p></div>
 {% endif %}
 
 {% if g98 %}
-<div class="card"><h2>Solar PV by connection class (G98 / G99 / unknown)</h2>
+<div class="card"><h2>Solar PV by connection class (G98 / G99 / unknown) — diagnostic only, not used by the dashboard series</h2>
 <p class="muted">G98 = single-phase ≤ 3.68 kW or three-phase ≤ 11.04 kW aggregate registered AC capacity at the premises (LCT Register notifications);
-    above the threshold G99; otherwise UNKNOWN. MCS array kWp (DC) is never compared with the thresholds. ECR ≥ 1 MW is separate.
+    above the threshold G99; otherwise UNKNOWN. The MCS capacity (kW) is never compared with the thresholds. ECR ≥ 1 MW is separate.
     The last column counts unclassified installations whose MCS certificate declares connect-and-notify (a sensitivity, not G98). Records: solar_connection_records.csv.</p>
 <table class="grid"><tr><th>Policy</th><th>Months</th><th>Class</th><th class="num">Installations</th><th class="num">Known kW (as recorded)</th><th class="num">Known AC kW</th>
     <th class="num">Without AC rating</th><th class="num">Unknown, MCS declares connect-and-notify</th></tr>

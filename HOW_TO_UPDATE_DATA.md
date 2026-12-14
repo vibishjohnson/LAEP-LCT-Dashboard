@@ -60,7 +60,15 @@ reused only when path, size and modification time are unchanged; the review-buil
 4. **Build the candidate** (same page, button **Generate draft candidate from registered sources**,
    `templates/mcs_sources.html:84`). The candidate combines all registered MCS months with the registered LCT Register (section 2)
    and the ECR large file (section 5), using the agreed method: Policy B = MCS plus LCT Register "Connected" records not confirmed as
-   MCS duplicates (183-day match on MPAN, postcode and technology; MCS preferred; uncertain matches kept and counted). Months with
+   MCS duplicates (183-day match on MPAN, postcode and technology; MCS preferred; uncertain matches kept and counted) for **Heat
+   Pump**. **Solar PV** (approved by user 2026-12-10, review builds only; `data_manager/mcs/connection.py`, `solar-le4-mpan/2`): only
+   installations of **4 kW or less** count (MCS Total Installed Capacity and LCT Generation_Rating, both **kW**; above 4 kW or unknown
+   capacity excluded and counted in `solar_le4_exclusions.csv`); Solar PV = MCS ≤ 4 kW + LCT Register additions ≤ 4 kW, where an LCT
+   solar record (Connected, UKPN, valid date, not MCS_IMPORT) is a duplicate when its valid MPAN has an MCS solar record in **any**
+   registered month (any date, any size), or (fallback b, approved by user 2026-12-14) when it is a postcode + date (≤ 183 days) +
+   capacity (no conflict) match to an MCS solar record with an unusable MPAN, one MCS record removing at most one LCT record
+   (`solar_le4_fallback_pairs.csv`). The DFES ≤ 4 kW
+   rooftop band is the only Solar PV reference; G98 / G99 is diagnostic output only. Months with
    reporting lags or unusable MPANs are marked **PROVISIONAL** with the reason. The candidate is sealed (SHA-256) and runs its QA; it
    is a review candidate, not a publication.
 
@@ -95,7 +103,7 @@ candidate QA, **for information only** (no longer a gate):
 **Heat pump repeat notifications** (D2, approved by user 2026-12-08): LCT Register Heat Pump rows with the same MPAN, installation date
 and rating count once, never zero (de-duplicated only among rows that would otherwise be counted - Connected, UKPN, valid date, not
 MCS_IMPORT; first such row in register order kept; removed before matching; `lct_hp_repeat_notifications.csv`). Solar PV is not
-de-duplicated this way. **FY 2025/26 heat pump figures are PROVISIONAL** in review builds (D4): they may change as later MCS months confirm
+de-duplicated this way (Solar PV uses the MPAN rule in section 1, approved 2026-12-10). **FY 2025/26 heat pump figures are PROVISIONAL** in review builds (D4): they may change as later MCS months confirm
 LCT Register records as MCS duplicates.
 
 **"Solar & Battery"** rows (Databricks extract only) are not a recognised technology under the existing classifier: they are
@@ -264,7 +272,7 @@ double-clicking it.
 - Reference build `dm_20261204T101642Z`: data QA 79/79 and browser 42/42 (`review_build/dm_20261204T101642Z/QA_REPORT.md:131`,
   browser table); identical-bytes re-registration keeping candidates current (session record 2026-12-04).
 - The newer Databricks extract roughly doubles LCT Solar PV additions compared with the older export, because records changed status
-  from Offered to Connected.
+  from Offered to Connected (observed under the pre-2026-12-10 Solar PV method).
 - The earlier 409 on `/smmt-preview/<cid>/dashboard.html` is fixed (the route still returns 409 if the candidate is not VALIDATED or
   the preview page cannot be prepared, `data_manager/smmt_web.py:184-189`).
 - Chart end-month behaviour described in section 6 was carried over from the previous version of this guide and not re-checked.

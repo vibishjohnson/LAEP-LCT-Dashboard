@@ -38,7 +38,7 @@
 {% for k, a in plan.preview.totals_after.items() %}{% set b = plan.preview.totals_before.get(k, {}) %}<tr><td>{{ k }}</td><td class="num">{{ b.months }}</td>
     <td class="num">{{ '{:,.0f}'.format(b.installs) if b.installs is defined and b.installs is not none else '' }}</td><td class="num">{{ '{:,.0f}'.format(b.kw) if b.kw is defined and b.kw is not none else '' }}</td>
     <td class="num">{{ a.months }}</td><td class="num">{{ '{:,.0f}'.format(a.installs) }}</td><td class="num">{{ '{:,.0f}'.format(a.kw) }}</td></tr>{% endfor %}</table>
-<p class="muted">Solar PV after = domestic rooftop (all MCS), kWp DC. Solar DFES reference columns filled: {{ plan.preview.solar_reference_filled }}
+<p class="muted">Solar PV after = installations of 4 kW or less, MCS + LCT Register additions (MPAN de-duplication), kW. Solar DFES reference columns filled: {{ plan.preview.solar_reference_filled }}
     (only with the approved dashboard presentation patch).</p>
 <h3>Rows kept byte for byte (EV, EV Charger)</h3>
 <table class="grid"><tr><th>File</th><th class="num">Rows</th><th>SHA-256</th></tr>

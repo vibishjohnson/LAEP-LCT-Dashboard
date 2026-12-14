@@ -14,8 +14,10 @@ Data (all embedded, gzip + base64, served to the page's own fetch() calls by an 
                 period / geography / fuel; the nowcast months subtract the latest actual period's Buses + HGV (held flat);
                 data_manager.review_ev_exclusion. Forecasts (DFES / NESO) and metadata are byte copies.
   Heat Pump     the sealed MCS candidate staged exactly as data_manager.mcs.publish would publish it
-  Solar PV      the same staging (MCS domestic rooftop kWp DC; DFES 2026 <=4 kW band as a labelled reference) plus the
-                separate LCT G98 / G99 / unknown series and the 4-150 kW band from the candidate's solar_pv_series files
+  Solar PV      the same staging (approved by user 2026-12-10, Review v1.9): installations of 4 kW or less, MCS + LCT Register
+                additions (MPAN de-duplication; fallback b for MCS records with unusable MPANs, approved by user 2026-12-14, Review
+                v1.9.1), kW, one series with its MCS / LCT composition from the solar_pv_series files;
+                DFES 2026 <=4 kW band as a labelled reference only
   EV Chargers   the sealed charger candidate (data_manager.chargers): domestic notified chargers in the existing
                 EV Charger rows; public (ZapMap) devices / connectors / locations and non-domestic / V2G as separate traces
 Page: the live dashboard.html with the reviewed HP / Solar presentation patch (data_manager.mcs.dashboard_patch) and
@@ -50,7 +52,11 @@ VENDOR = {"plotly": ("plotly-1.58.5.min.js", "60f2b60a8b0e6f1212061db4cf56e1e456
           "papaparse": ("papaparse-5.4.1.min.js", "b8e870c5d2b29772f10c9fa9a693c8b896aac8540ed6701e3cc6304c683febdb",
                         '<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>')}
 BANNER_TEXT = "INTERNAL UKPN TEST BUILD — NOT LIVE"
-REVIEW_VERSION = "Review v1.8.1"
+REVIEW_VERSION = "Review v1.9.1"   # v1.9 (approved by user 2026-12-10): Solar PV <= 4 kW, MCS + LCT additions, kW, DFES <= 4 kW band only;
+# v1.9.1 (approved by user 2026-12-14, option b): Solar PV fallback b - LCT records that are a postcode / date / capacity (Policy B
+# POSSIBLE) match to an MCS solar record with an unusable MPAN are MCS duplicates, one-to-one (data_manager.mcs.connection.FALLBACK_RULE)
+SOLAR_DEDUP_TEXT = ("whose MPAN has no MCS solar record, and that are not a postcode, date and capacity match (one-to-one) to an MCS solar "
+                    "record with an unusable MPAN (approved by user 2026-12-14)")
 # D4 (approved by user 2026-12-08): FY 2025/26 heat pump figures are labelled PROVISIONAL (page note, KPI, sources table, docs)
 HP_FY_PROVISIONAL = ("PROVISIONAL: FY 2025/26 heat pump additions may change as later MCS months confirm LCT Register records as MCS "
                      "duplicates.")
@@ -266,18 +272,12 @@ def _extras(staged, cdir, mcs_dir):
     for lvl in ("la", "laep", "dno"):   # areas where the DFES 2026 heating model has no Heat Pump series at all (neutral state, no zero line)
         op = pd.read_csv(os.path.join(mcs_dir, f"hp_opening_{lvl}.csv"), dtype={"geography": str})
         ex["hpNoSeries"][lvl] = sorted(str(g) for g in op[op.status == "UNAVAILABLE"].geography)
-    for lvl in ("dno", "la", "laep"):
+    for lvl in ("dno", "la", "laep"):   # Solar PV <= 4 kW composition (MCS / LCT Register additions) per period, for the hover and KPIs
         s = pd.read_csv(os.path.join(staged, f"{INT}/solar_pv_series_{lvl}.csv"), low_memory=False)
         s["geography"] = s.geography.astype(str)
-        piv = []
-        for name, col, newc in (("LCT_ADDITIONAL_G98", "installs", "g98_n"), ("LCT_ADDITIONAL_G98", "kw_ac_lct", "g98_kw_ac"),
-                                ("BROADER_SMALL_SCALE", "installs", "broader_n"), ("LCT_ADDITIONAL_G99", "installs", "g99_n"),
-                                ("LCT_ADDITIONAL_UNKNOWN", "installs", "unk_n"), ("DOMESTIC_ROOFTOP_MCS", "dfes_fy_flow_le4", "le4_flow"),
-                                ("DOMESTIC_ROOFTOP_MCS", "dfes_fy_flow_4_150", "b4150_flow")):
-            x = s[s.solar_series == name][["geography", "period", col]].rename(columns={col: newc})
-            piv.append(x.set_index(["geography", "period"]))
-        w = pd.concat(piv, axis=1).reset_index()
-        cols = ["g98_n", "g98_kw_ac", "broader_n", "g99_n", "unk_n", "le4_flow", "b4150_flow"]
+        w = s[s.solar_series == "SOLAR_TOTAL_LE4"][["geography", "period", "installs_mcs", "kw_mcs", "installs_lct", "kw_lct"]].rename(
+            columns={"installs_mcs": "mcs_n", "kw_mcs": "mcs_kw", "installs_lct": "lct_n", "kw_lct": "lct_kw"})
+        cols = ["mcs_n", "mcs_kw", "lct_n", "lct_kw"]
         ex["solar"][lvl] = _nest(w, "geography", cols)
         if lvl == "dno":
             ex["solar"][lvl]["UKPN Total"] = _nest(w.assign(geography="UKPN Total"), "geography", cols)["UKPN Total"]
@@ -401,17 +401,8 @@ REVIEW_JS = r"""
         function reviewLaterFys(end) { const out = []; if (end) for (let y = REVIEW_BASE_FY + 1; y <= reviewFyStart(end); y++) out.push(y); return out; }
         function reviewExtra(kind, periods, xs) {
             const out = [];
-            if (currentTech === 'Solar PV') {
-                const r = reviewRows('solar'); if (!r) return out;
-                const col = (c) => periods.map(p => r[p] ? r[p][c] : null);
-                if (kind === 'monthly') {
-                    out.push({ x: xs, y: col('g98_kw_ac'), name: 'Additional LCT Register G98 installations (kW AC; separate, not added to MCS kWp)', type: 'scatter', mode: 'lines+markers', line: { color: '#2e7d32', width: 2, dash: 'dot' } });
-                    out.push({ x: xs, y: periods.map(p => r[p] && r[p].b4150_flow != null ? r[p].b4150_flow / 12 : null), name: 'DFES 2026 HT, rooftop 4–150 kW band (reference; different population)', type: 'scatter', mode: 'lines', line: { color: '#8d6e63', width: 1.5, dash: 'dashdot' } });
-                } else {
-                    out.push({ x: xs, y: reviewFyCum(r, periods, 'g98_kw_ac'), name: 'Additional LCT G98, cumulative since 1 April 2025 (kW AC; separate)', type: 'scatter', mode: 'lines+markers', line: { color: '#2e7d32', width: 2, dash: 'dot' } });
-                    out.push({ x: xs, y: reviewFyCum(Object.fromEntries(periods.map(p => [p, { f: r[p] && r[p].b4150_flow != null ? r[p].b4150_flow / 12 : null }])), periods, 'f'), name: 'DFES 2026 HT 4–150 kW band, cumulative uptake since 1 April 2025 (reference; different population)', type: 'scatter', mode: 'lines', line: { color: '#8d6e63', width: 1.5, dash: 'dashdot' } });
-                }
-            }
+            // Solar PV (Review v1.9, approved 2026-12-10): one series (<= 4 kW, MCS + LCT Register additions, kW); its composition is in
+            // the hover of that series (reviewAdjust) and in the KPI cards; no LCT G98 or 4-150 kW lines
             if (currentTech === 'Heat Pump') return reviewHpOverlay(kind, periods, xs);
             if (currentTech === 'EV Chargers') {
                 const r = reviewRows('evc'); if (!r) return out;
@@ -452,7 +443,23 @@ REVIEW_JS = r"""
                 if (r.dfes_opening_stock) r.dfes_opening_stock = c.opening;
             });
         };
-        function reviewAdjust(traces, kind) {
+        function reviewSolarComposition(t, kind, periods) {   // Review v1.9: MCS / LCT Register parts of the Solar PV <= 4 kW series in the hover
+            const r = reviewRows('solar'); if (!r || !t || !periods) return;
+            const f0 = v => Math.round(+v || 0).toLocaleString('en-GB'), f1 = v => (+v || 0).toLocaleString('en-GB', { maximumFractionDigits: 1 });
+            let c = { mcs_n: 0, mcs_kw: 0, lct_n: 0, lct_kw: 0 };
+            const parts = periods.map(p => {
+                const v = r[p] || {};
+                if (kind === 'monthly') c = { mcs_n: +v.mcs_n || 0, mcs_kw: +v.mcs_kw || 0, lct_n: +v.lct_n || 0, lct_kw: +v.lct_kw || 0 };
+                else c = { mcs_n: c.mcs_n + (+v.mcs_n || 0), mcs_kw: c.mcs_kw + (+v.mcs_kw || 0), lct_n: c.lct_n + (+v.lct_n || 0), lct_kw: c.lct_kw + (+v.lct_kw || 0) };
+                return Object.assign({}, c);
+            });
+            t._composition = parts;
+            t.customdata = parts.map(q => [f0(q.mcs_n), f1(q.mcs_kw), f0(q.lct_n), f1(q.lct_kw)]);
+            t.hovertemplate = `<b>Actual (≤4 kW)</b> %{y:,.1f} kW${kind === 'monthly' ? '' : ' (cumulative since 1 April 2025)'}<br>MCS: %{customdata[0]} installations, %{customdata[1]} kW`
+                + `<br>LCT Register additions: %{customdata[2]} installations, %{customdata[3]} kW<br><span style="font-size:10px">${reviewEsc(t.name || '')}</span><extra></extra>`;
+        }
+        function reviewAdjust(traces, kind, periods) {
+            if (currentTech === 'Solar PV') { traces.filter(t => /^Solar PV ≤4 kW/.test(t.name || '')).forEach(t => reviewSolarComposition(t, kind, periods)); return traces; }
             if (currentTech !== 'Heat Pump') return traces;
             traces.forEach(t => { if (t._fc === undefined) t._fc = /DFES|Holistic|UKPN/.test(t.name || ''); });
             const none = reviewHpNoSeries();
@@ -500,22 +507,25 @@ REVIEW_JS = r"""
                 reviewLaterFys(end).forEach(y => kpis.push({ label: `${reviewFyName(y)} to Date`, value: split ? '—' : reviewFySum(rows, 'actual_install_count', y, end).toLocaleString(),
                                                              unit: split ? 'select HP Type: Total' : `domestic heat pump installations, ${reviewFyLabel(y, end)}` }));
             }
-            if (currentTech === 'Solar PV') {
+            if (currentTech === 'Solar PV') {   // Review v1.9 (approved 2026-12-10): installations of 4 kW or less, MCS + LCT Register additions, kW
                 const end = reviewCutoff('Solar PV'), rows = filteredRows.filter(d => !end || d.period <= end).sort((a, b) => a.period.localeCompare(b.period));
                 const fyRows = reviewFyRows(rows, REVIEW_BASE_FY, end), fyLast = fyRows[fyRows.length - 1] || {};
                 const lab = reviewFyLabel(REVIEW_BASE_FY, end);
-                kpis.forEach(k => {
-                    if (k.label === 'FY Installations') { k.value = reviewFySum(rows, 'actual_install_count', REVIEW_BASE_FY, end).toLocaleString(); k.unit = `installations, ${lab}`; }
-                    if (k.label === 'MCS Capacity Added') { k.value = ((+fyLast.actual_cumulative_kw || 0) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}); k.unit = `MWp DC, ${lab}`; }
-                    if (k.label === 'DFES ≤4 kW Band (reference)') { k.value = fyLast.dfes_cumulative_benchmark ? (fyLast.dfes_cumulative_benchmark / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}) : '—'; k.unit = `MW, ${lab}; different population, not compared`; }
-                });
                 const r = reviewRows('solar');
                 const ps = fyRows.map(d => d.period);
                 const sum = (c) => r ? ps.reduce((a, p) => a + ((r[p] && r[p][c]) || 0), 0) : null;
-                kpis.push({ label: 'Additional LCT G98', value: r ? Math.round(sum('g98_n')).toLocaleString() : '—', unit: r ? `installations ${lab} (${Math.round(sum('g98_kw_ac')).toLocaleString()} kW AC)` : 'not available at this level' });
-                kpis.push({ label: 'Broader Small-scale', value: r ? Math.round(sum('broader_n')).toLocaleString() : '—', unit: `MCS + LCT G98 installations, ${lab} (count only; capacities not combined)` });
+                const mw = v => (v / 1000).toLocaleString(undefined, {maximumFractionDigits: 1});
+                kpis.forEach(k => {
+                    if (k.label === 'FY Installations') { k.label = 'Solar PV Installations (≤4 kW)'; k.value = reviewFySum(rows, 'actual_install_count', REVIEW_BASE_FY, end).toLocaleString(); k.unit = `installations, ${lab} (MCS + LCT Register additions)`; }
+                    if (k.label === 'Solar PV Capacity Added') { k.value = ((+fyLast.actual_cumulative_kw || 0) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}); k.unit = `MW, installations of 4 kW or less, ${lab}`; }
+                    if (k.label === 'DFES ≤4 kW Band (reference)') { k.value = fyLast.dfes_cumulative_benchmark ? (fyLast.dfes_cumulative_benchmark / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}) : '—'; k.unit = `MW, ${lab}; reference only, not compared`; }
+                    if (k.label === 'Composition') {
+                        if (r) { k.value = `MCS ${Math.round(sum('mcs_n')).toLocaleString()} · LCT ${Math.round(sum('lct_n')).toLocaleString()}`; k.unit = `installations ≤4 kW, ${lab}: MCS ${mw(sum('mcs_kw'))} MW, LCT Register additions ${mw(sum('lct_kw'))} MW`; }
+                        else { k.value = '—'; k.unit = 'MCS / LCT Register split shown at Network, LA and LAEP levels'; }
+                    }
+                });
                 reviewLaterFys(end).forEach(y => kpis.push({ label: `${reviewFyName(y)} to Date`, value: reviewFySum(rows, 'actual_install_count', y, end).toLocaleString(),
-                    unit: `MCS installations, ${(reviewFySum(rows, 'actual_total_kw', y, end) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} MWp DC, ${reviewFyLabel(y, end)}` }));
+                    unit: `installations ≤4 kW (MCS + LCT Register additions), ${(reviewFySum(rows, 'actual_total_kw', y, end) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} MW, ${reviewFyLabel(y, end)}` }));
             }
             if (currentTech === 'EV Chargers') {
                 const end = reviewCutoff('EV Chargers'), rows = filteredRows.filter(d => !end || d.period <= end).sort((a, b) => a.period.localeCompare(b.period)), lab = reviewFyLabel(REVIEW_BASE_FY, end);
@@ -534,7 +544,7 @@ REVIEW_JS = r"""
         const REVIEW_NOTES = {
             'EV Vehicles': 'Vehicles: licensed plug-in vehicle STOCK (C1 actuals, quarterly). The SMMT nowcast is a provisional monthly estimate of stock built from new registrations, not observed stock. Forecast lines are stock trajectories.',
             'Heat Pump': 'Heat pumps: domestic heat pump installations from MCS plus LCT Register records not confirmed as duplicates (repeat notifications with the same meter, date and rating counted once; LCT records imported from MCS not counted). ' + REVIEW_HP_PROVISIONAL + ' Heat Pump forecasts use DFES 2026 model outputs. Local disaggregations may differ from licence-area totals due to source modelling and geographic coverage.',
-            'Solar PV': 'Solar PV: MCS installations treated as domestic rooftop (project assumption), capacity in kWp DC. Additional LCT Register G98 installations are a separate line in kW AC and are never added to MCS kWp. DFES rooftop bands (<= 4 kW, 4-150 kW) are references for different populations.',
+            'Solar PV': 'Solar PV: installations of 4 kW or less only — MCS-certified installations (Total Installed Capacity, kW) plus LCT Register Connected installations (Generation_Rating, kW) whose meter (MPAN) has no MCS solar record in any month, excluding postcode, date and capacity matches (one-to-one) to MCS solar records with unusable MPANs; installations above 4 kW or without a recorded capacity are excluded. MCS and LCT Register capacities are both kW and are added into one series (hover a point for the split). The DFES 2026 ≤4 kW rooftop band is a reference only; no percentage of DFES is shown.',
             'EV Chargers': 'EV chargers: domestic charger NOTIFICATIONS (LCT Register, Connected; property type Domestic, or blank with a charger rating of 7.6 kW or less or no rating; repeat notifications with the same meter, date and rating counted once; not verified unique devices). kW is the sum of charger ratings, not demand. Public charging is ZapMap locations, devices, EVSEs and connectors listed at the 31 January 2026 snapshot; monthly public values are FIRST LISTED, not installed, and months after the snapshot are blank. No DFES charger forecast exists.' };
         function reviewNote() {
             const el = document.getElementById('reviewNote'); if (!el) return;
@@ -549,7 +559,7 @@ REVIEW_JS = r"""
             if (currentTech === 'Heat Pump' && currentGeographyLevel !== 'LSOA')
                 extra.push('Heat pump accuracy: the actual = DFES 31 March 2025 stock + provisional FY 2025/26 installations (Policy B), so the comparison is effectively FY installations against forecast additions (cards also show actual additions ÷ forecast additions).');
             if (currentGeographyLevel === 'LSOA') extra.push(currentTech === 'EV Vehicles' ? 'EV vehicle data are not available at LSOA in this build (the published C1 release is LA / LAEP / network level).'
-                                                           : 'LSOA view (review only): main series only; public charging, LCT G98 and 4-150 kW reference lines are shown at Network, LA and LAEP levels.');
+                                                           : 'LSOA view (review only): main series only; public charging lines and the Solar PV MCS / LCT Register split are shown at Network, LA and LAEP levels.');
             el.innerHTML = `<strong>About these figures.</strong> ${REVIEW_NOTES[currentTech] || ''} ${extra.join(' ')}`;
         }
         // ---------------- REVIEW v1.4: sensitivity overlays on the existing charts (values from data_manager/review_forecasts.py)
@@ -670,8 +680,8 @@ REVIEW_JS = r"""
                 if (!r) out.ltMsg = 'No DFES 2026 rooftop PV series for this area.';
                 else {
                     yTitle = 'Installed capacity (MW)';
-                    note = 'DFES 2026 Holistic Transition installed rooftop PV capacity at 31 March of each financial year, by DFES size band (not domestic or G98 classifications). Annual source values as published: not interpolated, extended or recalibrated to actuals. Final year FY ' + L.fy[L.fy.length - 1] + '.';
-                    [['le4', 'DFES 2026 Holistic Transition — rooftop ≤4 kW band', '#FF9800', 'dash'], ['b4150', 'DFES 2026 Holistic Transition — rooftop 4–150 kW band', '#8d6e63', 'dashdot']].forEach(([b, name, color, dash]) => {
+                    note = 'DFES 2026 Holistic Transition installed rooftop PV capacity at 31 March of each financial year, ≤4 kW size band only (reference; Review v1.9). Annual source values as published: not interpolated, extended or recalibrated to actuals. Final year FY ' + L.fy[L.fy.length - 1] + '.';
+                    [['le4', 'DFES 2026 Holistic Transition — rooftop ≤4 kW band', '#FF9800', 'dash']].forEach(([b, name, color, dash]) => {
                         if (r[b]) traces.push({ x: L.fy, y: r[b].map(v => v == null ? null : v / 1000), name, type: 'scatter', mode: 'lines+markers', line: { color, width: 2, dash }, marker: { size: 4 },
                                                 customdata: L.years.map(y => `31 March ${y + 1}`), hovertemplate: `FY %{x} (%{customdata})<br>%{y:,.1f} MW<extra>${name}</extra>` });
                     });
@@ -801,15 +811,13 @@ ACCURACY_JS = r"""
         const REVIEW_SHORT = [   // [long-name pattern, short legend name, series-key entry]; first match wins
             [/^SMMT/, 'SMMT nowcast', 'smmt'],
             [/^(ED3|Sensitivity|Two-year delayed)/i, 'ED3 sensitivity', 'sens'],
-            [/4–150 kW band/, 'DFES 2026 4–150 kW (ref.)', null],
             [/≤4 kW band/, 'DFES 2026 ≤4 kW (ref.)', null],
             [/^(Original )?DFES/, 'DFES 2026', 'dfes'],
             [/Holistic Transition Basic|^HTB\b/, 'HTB', 'htb'],
             [/Holistic Transition|^HT\b/, 'HT', 'ht'],
             [/^Estimated (EV stock|cumulative net stock additions|quarterly net stock change)$/, 'Actual', 'actual'],
             [/^(Installed position|Domestic heat pump installations)/, 'Actual', 'actual'],
-            [/^MCS/, 'Actual (MCS kWp DC)', 'actual'],
-            [/G98/, 'LCT G98 (kW AC)', null],
+            [/^Solar PV ≤4 kW/, 'Actual (≤4 kW)', 'actual'],
             [/^Domestic charger notifications/, 'Actual (domestic)', 'actual'],
             [/DEVICES first listed|devices first listed/i, 'Public devices', null],
             [/CONNECTORS first listed/, 'Public connectors', null],
@@ -1023,7 +1031,7 @@ ACCURACY_JS = r"""
             const el = document.getElementById('reviewKey'); if (!el) return;
             const K = REVIEW_KEY, ev = currentTech === 'EV Vehicles', hp = currentTech === 'Heat Pump';
             const items = ev ? ['actual', 'dfes', 'ht', 'htb', 'smmt', 'sens'] : hp ? ['actual', 'dfes', 'ht', 'htb', 'sens'] : ['actual'];
-            const extra = currentTech === 'Solar PV' ? 'DFES 2026 ≤4 kW / 4–150 kW (ref.): DFES rooftop capacity bands (kW), a different population — reference only. No HT / HTB for Solar PV and no accuracy metrics. LCT G98 (kW AC): a separate series, never added to MCS kWp DC.'
+            const extra = currentTech === 'Solar PV' ? 'Actual (≤4 kW): Solar PV installations of 4 kW or less, MCS plus LCT Register additions, capacity in kW (hover for the MCS / LCT Register split). DFES 2026 ≤4 kW (ref.): the DFES rooftop ≤4 kW capacity band (kW) — reference only. No HT / HTB for Solar PV and no accuracy metrics.'
                         : currentTech === 'EV Chargers' ? 'Axis "Count": Actual (domestic) = domestic charger notifications; Public devices / Public connectors = ZapMap first listings (not installation dates); Non-domestic / unknown and V2G = charger notifications. No DFES charger forecast exists, so no accuracy metrics.' : '';
             const basis = (ev || hp) && currentGeographyLevel !== 'LSOA'
                 ? `<div style="margin-top:4px"><em>${reviewBasis === 'rebased' ? REVIEW_ACC.constants.rebase_note : 'HT and HTB shown as published (not rebased).'}${ev && window.__reviewRebase ? ' ' + reviewEsc(reviewEvNote(window.__reviewRebase)) : ''}</em></div>` : '';
@@ -1156,7 +1164,7 @@ ACCURACY_JS = r"""
                 'EV actuals (DfT VEH0135 via C1) exclude buses and HGVs; the DFES EV stock includes motorcycles, taxis and PHVs.',
                 ...(tech === 'ev' ? [C.ev_variance_caveat + ' Each LAEP\'s own C1 − DFES value is in its row (column "C1 − DFES at 31 Mar 2025"; hover it for that LAEP\'s caveat).',
                                      C.ev_note.replace('({c1_minus_dfes} at this geography;', `(${reviewEvC1Text({ c1d: C.ukpn_ev_c1_minus_dfes0 })} at UKPN Total; each area's own value is shown in its row and its EV dashboard view;`)] : []),
-                'Solar PV and EV chargers are not assessable: Solar PV has DFES capacity bands only (no HT / HTB; different units) and there is no charger forecast.',
+                'Solar PV and EV chargers are not assessable: Solar PV has the DFES ≤4 kW capacity band as a reference only (no HT / HTB; no accuracy percentage) and there is no charger forecast.',
                 `Area-split test: each forecast's additions since 31 March 2025 are scaled so that, summed over the UKPN local authorities with data (${k.dfes.las}), they equal the actual additions (k: ${REVIEW_SER.map(s => `${S[s]} ${k[s].k == null ? '—' : k[s].k.toFixed(3)}`).join(', ')}); the scaled forecast is compared with the actual. This removes the overall level bias and tests only the geographic split.`,
                 `RAG on |% variance|: green ≤${C.rag.green}%, amber ≤${C.rag.amber}%, red >${C.rag.amber}% (${C.rag.label}). "Equal" = |%| within ${C.equal_tol_pp} percentage points.`,
                 `Coverage: ${REVIEW_ACC.coverage.text}`,
@@ -1233,6 +1241,7 @@ SELFTEST_JS = r"""
                 key: ((document.getElementById('reviewKey') || {}).textContent || ''),
                 raw: currentGeographyLevel !== 'LSOA' ? Object.fromEntries(['monthlyChart', 'stockChart', 'evCumulativeChart'].map(id => [id,
                     ((document.getElementById(id) || {}).data || []).map(t => ({ name: t._long || t.name, short: t.name, sens: !!t._sens, type: t.type, x: Array.from(t.x || []).map(String), y: Array.from(t.y || []),
+                                                                                 comp: Array.isArray(t._composition) ? t._composition.map(q => ({ mcs_kw: q.mcs_kw, lct_kw: q.lct_kw, mcs_n: q.mcs_n, lct_n: q.lct_n })) : undefined,
                                                                                  cd: Array.isArray(t.customdata) && typeof t.customdata[0] === 'string' ? Array.from(t.customdata) : undefined }))])) : undefined });
             const setSens = async v => { const el = document.getElementById('showSens'); if (el.checked !== v) { el.checked = v; el.dispatchEvent(new Event('change')); } await sleep(700); };
             const setTech = async t => { const s = document.getElementById('technology'); s.value = t; s.dispatchEvent(new Event('change')); await sleep(700); };
@@ -1374,7 +1383,15 @@ SELFTEST_JS = r"""
                 res.checks.push({ check: `Financial years after FY 2025/26: "to date" KPI = sum of the embedded months at UKPN Total (Heat Pump to ${CUTK.hp_actual}, Solar PV to ${CUTK.solar_actual}, chargers to ${CUTK.chargers_actual}); none when the data end by March 2026`,
                                   passed: later.length > 0 && later.every(l => l.none ? !/FY 20\d\d\/\d\d to Date/i.test(l.got) : l.got.toLowerCase().includes(l.want.toLowerCase())), expected: later.map(l => l.want).filter(Boolean).join('; ') });
             }
-            res.checks.push({ check: 'Solar PV: no Ahead/Behind or % of DFES; MCS in kWp DC and LCT G98 in kW AC', passed: by('Solar PV').every(c => !/Ahead|Behind|% of DFES/.test(kp(c))) && by('Solar PV').filter(c => c.level !== 'LSOA').every(c => /kWp DC/.test(names(c)) && /kW AC/.test(names(c))) });
+            res.checks.push({ check: 'Solar PV (Review v1.9): no Ahead/Behind or % of DFES; capacity in kW only (no kWp, DC or AC labels); no LCT G98 or 4–150 kW lines anywhere', passed: by('Solar PV').every(c => !/Ahead|Behind|% of DFES/.test(kp(c)) && !/kWp|MWp|\bDC\b|kW AC|G98|4–150|4-150/.test([kp(c), names(c), c.monthlyTitle, c.stockTitle, c.caveat, c.stockCaveat, c.note, c.key].join(' | '))) && by('Solar PV').filter(c => c.level !== 'LSOA').every(c => /^Solar PV ≤4 kW/.test(((c.raw || {}).monthlyChart || [])[0] ? c.raw.monthlyChart[0].name : '')) });
+            {   // Review v1.9: the Solar PV actual = MCS + LCT Register additions every month (hover composition = embedded composition = the plotted value)
+                const sol = by('Solar PV').filter(c => c.level !== 'LSOA');
+                const bad = [];
+                sol.forEach(c => ['monthlyChart', 'stockChart'].forEach(id => { const t = ((c.raw || {})[id] || []).find(q => /^Solar PV ≤4 kW/.test(q.name || ''));
+                    if (!t || !t.comp || t.comp.length !== t.y.length) { bad.push(`${c.label} ${id}: no composition`); return; }
+                    t.y.forEach((v, i) => { const q = t.comp[i]; if (v != null && Math.abs(v - (q.mcs_kw + q.lct_kw)) > 1e-6 * Math.max(1, Math.abs(v))) bad.push(`${c.label} ${id} ${t.x[i]}`); }); }));
+                res.checks.push({ check: 'Solar PV (Review v1.9): every plotted point (monthly and cumulative, Network / LA / LAEP) = MCS kW + LCT Register additions kW of its hover composition', passed: sol.length > 0 && !bad.length, cases: sol.length, mismatches: bad.slice(0, 10) });
+            }
             res.checks.push({ check: 'EV Chargers: domestic series is notifications; ZapMap flows labelled first listed; no ZapMap "installed"', passed: by('EV Chargers').filter(c => c.level !== 'LSOA').every(c => /notifications/.test(names(c)) && /first listed/.test(names(c)) && !/ZapMap[^|]*installed/i.test(names(c))) });
             res.checks.push({ check: 'EV Vehicles: stock and nowcast labels present at network level', passed: by('EV Vehicles').filter(c => c.level === 'Network').every(c => /Stock|stock/.test(kp(c) + names(c))) });
             {   // review builds exclude buses and HGVs: what the page plots = the embedded (adjusted) values, at every network area and EV Type
@@ -1437,9 +1454,9 @@ SELFTEST_JS = r"""
             const evHp = ltCases.filter(c => c.tech !== 'Solar PV');
             res.checks.push({ check: 'Long-term EV and Heat Pump DFES values = the selected geography\'s own 31 March anchors for the selected type (UKPN Total heat pumps = network-level totals)',
                               passed: evHp.length > 0 && evHp.every(c => { const a = anchorsFor(c), y = dfesLt(c); return y && L.years.every((yy, i) => nearR(y[i], a[yy])); }) });
-            res.checks.push({ check: 'Long-term Solar PV: two DFES rooftop bands in MW (= embedded kW / 1000) for the selected geography',
+            res.checks.push({ check: 'Long-term Solar PV (Review v1.9): the DFES rooftop ≤4 kW band only, in MW (= embedded kW / 1000) for the selected geography; no 4–150 kW band embedded',
                               passed: ltCases.filter(c => c.tech === 'Solar PV').every(c => { const lv = c.level === 'Network' ? 'dno' : c.level === 'LA' ? 'la' : 'laep', g = c.level === 'Network' ? c.area : c.level === 'LA' ? c.la : c.laep;
-                                  const src = L.solar[lv][g]; return c.longTerm.lt.length === 2 && ['le4', 'b4150'].every((b, k) => c.longTerm.lt[k].y.every((v, i) => nearR(v * 1000, src[b][i]))); }) });
+                                  const src = L.solar[lv][g]; return c.longTerm.lt.length === 1 && !('b4150' in src) && c.longTerm.lt[0].y.every((v, i) => nearR(v * 1000, src.le4[i])); }) });
             const sensCases = ltCases.filter(c => c.tech !== 'Solar PV' && c.longTerm && !c.longTerm.sensMsg);
             const hpS = sensCases.filter(c => c.tech === 'Heat Pump'), evS = sensCases.filter(c => c.tech === 'EV Vehicles');
             const so = c => c.longTerm.sens[0].y, ss = c => c.longTerm.sens[1].y;
@@ -1500,7 +1517,7 @@ SELFTEST_JS = r"""
             {   // v1.6: cumulative lines are one continuous total from April 2025 (no April reset, no re-anchoring to a later DFES 31 March value)
                 const contCases = res.cases.filter(c => ok(c) && c.level !== 'LSOA' && ((c.tech === 'Heat Pump' && c.subtype === 'Total') || c.tech === 'Solar PV' || c.tech === 'EV Chargers'));
                 const pairs = { 'Heat Pump': [t => /^Installed position|^Domestic heat pump installations since/.test(t.name), t => t.name === 'Domestic heat pump installations'],
-                                'Solar PV': [t => t.name === 'MCS cumulative capacity added (kWp DC)', t => t.name === 'MCS-certified installations (domestic rooftop, kWp DC)'],
+                                'Solar PV': [t => /^Solar PV ≤4 kW installations: cumulative capacity added/.test(t.name), t => /^Solar PV ≤4 kW installations: capacity added/.test(t.name)],
                                 'EV Chargers': [t => /^Domestic charger notifications since 1 April 2025/.test(t.name), t => /^Domestic charger notifications \(LCT Register/.test(t.name)] };
                 const bad = [], spans = [];
                 contCases.forEach(c => { const s = rawT(c, 'stockChart', pairs[c.tech][0]), m = rawT(c, 'monthlyChart', pairs[c.tech][1]);
@@ -1799,21 +1816,18 @@ PAGE_REPLACEMENTS = [
      "y: reviewContinuous(stockData, 'actual_cumulative_kw').map(c => c == null ? null : openingCapacity + c),"),
     ("y: stockData.map(d => d.dfes_cumulative_benchmark),", "y: reviewContinuous(stockData, 'dfes_cumulative_benchmark'),"),
     ("chartTitle = 'Domestic Rooftop Solar PV (MCS): Cumulative Capacity Added Since 1 April';",
-     "chartTitle = 'Domestic Rooftop Solar PV (MCS): Cumulative Capacity Added Since 1 April 2025';"),
-    ("Cumulative MCS array capacity (kWp, DC) added since 1 April.",
-     "Cumulative MCS array capacity (kWp, DC) added since 1 April 2025 (one continuous total across financial years; the ≤4 kW band "
-     "reference accumulates its own annual uptake / 12 per month over the same months)."),
+     "chartTitle = 'Solar PV (≤4 kW installations): Cumulative Capacity Added Since 1 April 2025';"),
     ("""                traces = [actualTrace, ...window._extraHpTraces];
             }
 """, """                traces = [actualTrace, ...window._extraHpTraces];
             }
-            traces = reviewAdjust(traces.concat(reviewExtra('monthly', periods, periodLabels)), 'monthly');
+            traces = reviewAdjust(traces.concat(reviewExtra('monthly', periods, periodLabels)), 'monthly', periods);
 """),
     ("""                traces = [actualTrace, ...window._extraHpStockTraces];
             }
 """, """                traces = [actualTrace, ...window._extraHpStockTraces];
             }
-            traces = reviewAdjust(traces.concat(reviewExtra('stock', periods, periods)), 'stock');
+            traces = reviewAdjust(traces.concat(reviewExtra('stock', periods, periods)), 'stock', periods);
 """),
     ("            kpis.forEach(kpi => {", "            reviewKpis(kpis, lastMonth, kpiRows);\n            kpis.forEach(kpi => {"),
     ("        // Initialize\n        applyTechControls();\n        loadData();\n", "__REVIEW_JS__        // Initialize\n        applyTechControls();\n        loadData();\n__SELFTEST_JS__"),
@@ -1839,10 +1853,66 @@ def _hp_page_replacements():
             ("chartTitle = 'Installed Stock Trajectory';", "chartTitle = 'Domestic Heat Pumps: Installed Stock Trajectory';")]
 
 
+def _solar_page_replacements():
+    """Solar PV wording on the reviewed presentation page (Review v1.9, approved by user 2026-12-10): installations of 4 kW or less,
+    MCS + LCT Register additions, capacity in kW (no kWp / DC / AC), DFES <= 4 kW band as a reference only. Each anchor is the
+    presentation patch's own text (data_manager.mcs.dashboard_patch, unchanged: it is the reviewed live proposal pinned by SHA-256)."""
+    from data_manager.mcs import dashboard_patch as DP
+    new = [n for _, n in DP.REPLACEMENTS]
+    pick = lambda marker: next(n for n in new if marker in n)
+    kpi = pick("label: 'MCS Capacity Added',")
+    monthly_caveat = pick("All MCS-certified solar PV installations, treated as domestic rooftop")
+    kpi_new = ("""                kpis.push({
+                    label: 'Solar PV Capacity Added',
+                    value: (lastMonth.actual_cumulative_kw / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}),
+                    unit: 'MW, installations of 4 kW or less, financial year to date'
+                });
+                kpis.push({
+                    label: 'DFES ≤4 kW Band (reference)',
+                    value: lastMonth.dfes_cumulative_benchmark ? (lastMonth.dfes_cumulative_benchmark / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}) : '—',
+                    unit: 'MW, year to date; reference only, not compared'
+                });
+                kpis.push({
+                    label: 'Composition',
+                    value: '—',
+                    unit: 'MCS + LCT Register additions (≤4 kW)'
+                });
+""")
+    return [(kpi, kpi_new),
+            ("chartTitle = 'Domestic Rooftop Solar PV (MCS): Monthly Capacity Added';",
+             "chartTitle = 'Solar PV (≤4 kW installations): Monthly Capacity Added';"),
+            ("name: 'MCS-certified installations (domestic rooftop, kWp DC)',",
+             "name: 'Solar PV ≤4 kW installations: capacity added (kW; MCS + LCT Register additions)',"),
+            ("name: 'DFES 2026 HT, rooftop ≤4 kW band (reference; different population)',",
+             "name: 'DFES 2026 HT, rooftop ≤4 kW band (reference only)',"),
+            ("yAxisTitle = 'Capacity added (MCS kWp DC; DFES kW)';", "yAxisTitle = 'Capacity added (kW)';"),
+            (monthly_caveat,
+             "document.getElementById('monthlyCaveat').textContent = 'Solar PV installations of 4 kW or less: MCS-certified installations "
+             "(Total Installed Capacity, kW) plus LCT Register Connected installations (Generation_Rating, kW) whose meter (MPAN) has no MCS "
+             "solar record in any month, and that are not a postcode, date and capacity match to an MCS solar record with an unusable "
+             "MPAN (one MCS record removes at most one). Installations above "
+             "4 kW or without a recorded capacity are excluded. Hover a point for the MCS / LCT Register split. The DFES 2026 Holistic "
+             "Transition ≤4 kW rooftop band (annual additions / 12) is a reference only and is not used to judge performance. "
+             "Utility-scale (≥1 MW) solar is reported separately.';"),
+            ("const openingCapacity = 0;   // no DFES opening exists for the MCS domestic-assumed population",
+             "const openingCapacity = 0;   // no DFES opening exists for this series (review v1.9: Solar PV <= 4 kW)"),
+            ("name: 'MCS cumulative capacity added (kWp DC)',",
+             "name: 'Solar PV ≤4 kW installations: cumulative capacity added since 1 April 2025 (kW; MCS + LCT Register additions)',"),
+            ("name: 'DFES 2026 HT ≤4 kW band, cumulative uptake (reference; different population)',",
+             "name: 'DFES 2026 HT ≤4 kW band, cumulative uptake since 1 April 2025 (reference only)',"),
+            ("yAxisTitle = 'Cumulative capacity added (MCS kWp DC; DFES kW)';", "yAxisTitle = 'Cumulative capacity added (kW)';"),
+            ("caveat = 'Cumulative MCS array capacity (kWp, DC) added since 1 April. No installed-capacity position is shown because DFES "
+             "has no opening for this population; the ≤4 kW band line is a reference only.';",
+             "caveat = 'Cumulative capacity (kW) of Solar PV installations of 4 kW or less added since 1 April 2025: MCS plus LCT Register "
+             "additions, one continuous total across financial years (hover for the split). No installed-capacity position is shown because "
+             "DFES has no opening for this series; the ≤4 kW band line is a reference only and accumulates its own annual uptake / 12 per "
+             "month over the same months.';")]
+
+
 def _transform(page, data_js, extras_js, meta, vendor_dir):
     eol = "\r\n" if "\r\n" in page else "\n"
     out = page
-    for old, new in PAGE_REPLACEMENTS + _hp_page_replacements():
+    for old, new in PAGE_REPLACEMENTS + _hp_page_replacements() + _solar_page_replacements():
         old_e, new_e = old.replace("\n", eol), new.replace("\n", eol)
         if out.count(old_e) != 1:
             raise BuildError(f"review anchor not found exactly once ({out.count(old_e)}): {old.strip()[:80]!r}")
@@ -2001,6 +2071,9 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
         if not os.path.exists(sp["path"]) or _sha_file(sp["path"]) != sp["sha256"]:
             raise BuildError("the DFES 2026 rooftop PV workbook is missing or differs from the one the sealed candidate used")
         lt["solar"], solar_info = RF.solar_annual(sp["path"], st.geo, cache_dir=os.path.join(REPO, "review_build", "cache"), sha=sp["sha256"])
+        for lvl_ in lt["solar"].values():          # Review v1.9 (S5, approved 2026-12-10): the DFES <= 4 kW band only; 4-150 kW not embedded
+            for g_ in lvl_.values():
+                g_.pop("b4150", None)
         extras["lt"] = lt
         # heat pump sensitivity baseline = the installed-position value the page shows at 31 March 2026:
         # DFES 31 March 2025 stock (UKPN Total: network-level) + installations in FY 2025/26 (Total HP Type only).
@@ -2068,12 +2141,13 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
                                               f"MCS sources to {man['months'][-1]}; LCT Register vintage {man['lct_register']['latest_modified']}; DFES 2026 HolisticTransition"],
                      ["Heat Pump / Solar provisional months", "; ".join(f"{r.period} ({r.flags})" for r in prov.itertuples())],
                      ["Heat Pump FY 2025/26", HP_FY_PROVISIONAL],
-                     ["Solar PV", "MCS domestic rooftop (all unique in-scope MCS, kWp DC, project assumption); LCT G98 additions kW AC shown separately; "
-                                  "DFES <=4 kW and 4-150 kW bands are references only"],
+                     ["Solar PV", "installations of 4 kW or less: MCS (Total Installed Capacity, kW) + LCT Register Connected additions "
+                                  f"(Generation_Rating, kW) {SOLAR_DEDUP_TEXT}; one series in kW; DFES <=4 kW band is a reference only "
+                                  "(approved by user 2026-12-10)"],
                      ["EV Chargers", f"charger candidate {charger_candidate} (seal {cman['seal_sha256'][:16]}); LCT Register vintage {cman['lct_register']['vintage']}; "
                                      f"ZapMap snapshot {cman['zapmap']['latest_added'][:10]} (first-listing dates, not installation dates)"],
                      ["EV Charger provisional months", "; ".join(f"{r.period} ({r.flags})" for r in cper[cper.status == "PROVISIONAL"].itertuples())],
-                     ["Not shown", "LSOA-level extra series (public chargers, LCT G98) - LSOA view shows the main series only"]],
+                     ["Not shown", "LSOA-level extra series (public chargers, Solar PV MCS / LCT Register split) - LSOA view shows the main series only"]],
             "ev_exclusion": {"note": EX.NOTE, "split_id": ev_split, "seal": split_man["seal_sha256"], "excluded": list(EX.EXCLUDED),
                              "nowcast": ev_rep["nowcast"].get("state"), "expected": EX.page_expected(ev_review), "live": ev_live,
                              "anchor_period": EX.ANCHOR_PERIOD, "anchor_dfes": ev_dfes, "source": EX.source_text(split_man)}}

@@ -29,6 +29,28 @@ def tm(v, d=0, suffix="", sign=False):
     return ("−" if r < 0 else "+" if (sign and r > 0) else "") + body
 
 
+def _solar_removed_md(sol_sum, dq):
+    """Review v1.9.1 (fallback b approved by user 2026-12-14): Solar PV <= 4 kW composition and LCT records removed as MCS duplicates
+    (by MPAN / by fallback b), per FY and DNO, from data QA's independent recomputation ('solar_le4' in data_qa_results.json); removed =
+    LCT records of 4 kW or less in months the LCT vintage covers, i.e. what would otherwise have been counted."""
+    sq = (dq or {}).get("solar_le4") or {}
+    if not sq:
+        return "(data QA figures not available)"
+    out = ["", "", "| Period | Area | MCS ≤4 kW | LCT additions ≤4 kW | LCT removed by MPAN (≤4 kW) | LCT removed by fallback b (≤4 kW) | Solar PV ≤4 kW total |",
+           "|---|---|---|---|---|---|---|"]
+    for lab, k in (("FY 2025/26", "fy_2025_26"), (f"FY 2026/27 to {(sq.get('fy_2026_27_to_date') or {}).get('to', '')}", "fy_2026_27_to_date")):
+        f = sq.get(k) or {}
+        rm = f.get("lct_removed") or {}
+        for a in ("UKPN", "EPN", "LPN", "SPN"):
+            g = lambda d, a=a: int(round((d or {}).get(a, 0)))
+            m_, l_ = g(f.get("mcs_installs")), g(f.get("lct_installs"))
+            out.append(f"| {lab} | {a} | {m_:,} | {l_:,} | {g(rm.get('mpan')):,} | {g(rm.get('fallback')):,} | {m_ + l_:,} |")
+    io_ = sq.get("lct_removed_by_fallback_in_vs_outside_fallback_months") or {}
+    out += ["", f"  Removed by fallback b, by the LCT record's own month: dated in an unusable-MPAN month {io_.get('in', 0):,} "
+                f"({io_.get('in_le4', 0):,} of 4 kW or less in covered months), dated outside {io_.get('outside', 0):,} ({io_.get('outside_le4', 0):,})."]
+    return "\n".join(out)
+
+
 def write(out_dir):
     bm = _j(os.path.join(out_dir, "build_manifest.json"))
     dq = _j(os.path.join(out_dir, "data_qa_results.json")) or {"checks": []}
@@ -48,7 +70,11 @@ def write(out_dir):
     pt = pd.read_csv(os.path.join(REPO, "lct_sources", "candidates", mid, "policy_totals_dno.csv"))
     fy = lambda t: t[(t.period >= "2025-04") & (t.period <= "2026-03")]
     hpB = fy(pt[(pt.technology == "Heat Pump") & (pt.policy == "B_MCS_PLUS_LCT_UNCONFIRMED")])
-    ser = fy(ss).groupby("solar_series")[["installs", "kw_dc_mcs", "kw_ac_lct", "uncertain_matches"]].sum()
+    ser = fy(ss).groupby("solar_series")[["installs", "kw", "installs_mcs", "kw_mcs", "installs_lct", "kw_lct", "lct_in_fallback_months"]].sum()
+    sol_sum = (mman.get("solar_series") or {}).get("summary") or {}
+    sol_fy_ex = (sol_sum.get("fy_2025_26") or {}).get("excluded") or {}
+    sx = lambda k: int(sol_fy_ex.get(k, 0))
+    sget = lambda k, c: float(ser.loc[k, c]) if k in ser.index else 0.0
     pvs = fy(pv).groupby("series")[["chargers", "kw_rating_sum", "rating_unknown", "above_7_6kw", "repeat_premises"]].sum()
     # D1 (approved 2026-12-08): domestic classification routes, FY 2025/26 (UKPN), from the charger candidate
     rp = os.path.join(cdir, "private_domestic_routes.csv")
@@ -141,8 +167,7 @@ def write(out_dir):
                    + row("EV stock, BEV + PHEV (vehicles)", sum_types(LT["ev"]["dno"]["UKPN Total"]["dfes"], evT)) + "\n"
                    + row("Heat pumps, domestic (network-level)", LT["hp"]["dno"]["UKPN Total"]["dfes"]["Lct_BB005"]) + "\n"
                    + row("Heat pumps, hybrid (network-level)", LT["hp"]["dno"]["UKPN Total"]["dfes"]["Lct_BB006"]) + "\n"
-                   + row("Rooftop PV <=4 kW (MW)", LT["solar"]["dno"]["UKPN Total"]["le4"], 1000, 1) + "\n"
-                   + row("Rooftop PV 4-150 kW (MW)", LT["solar"]["dno"]["UKPN Total"]["b4150"], 1000, 1) + "\n\n" + lt_tabs)
+                   + row("Rooftop PV <=4 kW (MW)", LT["solar"]["dno"]["UKPN Total"]["le4"], 1000, 1) + "\n\n" + lt_tabs)
     size_mb = out["bytes"] / 1e6
     # ---------------------------------------------------------------- v1.7 forecast accuracy (approved 2026-12-08): tables from the embedded figures
     ACC = X.get("acc") or {}
@@ -277,7 +302,7 @@ DFES vs HT = the effect of tRESP. {AC['key']['sens']}. {AC['key']['smmt']}. {AC[
   The later DFES openings are reported below as a diagnostic only.
 - **FY figures stay FY 2025/26** (KPI cards, Actual vs DFES, QA totals, the heat pump sensitivity baseline at 31 March 2026). Each later financial
   year the data reach gets one extra "FY ... to Date" card (sum of its months to the latest month). Solar PV's DFES <=4 kW band reference
-  accumulates each year's band uptake / 12 per month over the same months; it remains a reference for a different population.
+  accumulates each year's band uptake / 12 per month over the same months; it remains a reference only (no percentage).
 - EV is unchanged (C1 actuals and SMMT nowcast, buses and HGVs excluded; Network start = DFES 31 March 2025 stock as published).
 
 | Heat Pump area | DFES stock at | DFES value (not used) | Review position at the same date | DFES minus review |
@@ -425,9 +450,9 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   interpolation, extension or recalibration to actuals / nowcasts). Source year Y = stock or capacity at 31 March Y+1 = end of FY Y/Y+1; every
   source provides 2024-2050, so the charts run FY 2024/25 to FY 2050/51. EV and Heat Pump lines follow the Series tick-boxes and the EV Type /
   HP Type selectors. UKPN Total heat pumps (DFES) use the workbook's network-level totals; EPN / LPN / SPN, LA and LAEP use the source-modelled
-  values; EV and NESO / UKPN lines at UKPN Total are EPN + LPN + SPN. Solar PV shows the DFES 2026 Holistic Transition rooftop **<= 4 kW** and
-  **4-150 kW** bands in MW (DFES size bands, not domestic or G98 classifications; aggregated from the workbook's LSOA values with the shared
-  lookup, matching the network-level totals within 0.1 kW). EV chargers: no comparable long-term forecast (DFES forecasts vehicles).
+  values; EV and NESO / UKPN lines at UKPN Total are EPN + LPN + SPN. Solar PV shows the DFES 2026 Holistic Transition rooftop **<= 4 kW**
+  band only in MW (Review v1.9, approved by user 2026-12-10: the 4-150 kW band is no longer shown or embedded; aggregated from the workbook's
+  LSOA values with the shared lookup, matching the network-level totals within 0.1 kW). EV chargers: no comparable long-term forecast (DFES forecasts vehicles).
 - **ED3 submitted sensitivity — Heat Pump, 45% of DFES annual additions** (the sensitivity submitted for ED3; not a DFES scenario; Review v1.4, relabelled v1.7): S(FY 2025/26) = the dashboard's
   estimated installed heat pump stock at 31 March 2026 = DFES 31 March 2025 stock + installations in FY 2025/26 (the installed-position value;
   an actual-based estimate, not a stock census); S(y) = S(y-1) + 0.45 x (DFES(y) - DFES(y-1)) to FY 2032/33, each year's uptake spread over 12
@@ -460,17 +485,38 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   preserved; monthly additions are constant within each regulatory year and change only in April; cumulative stock never resets.
 - Domestic and hybrid DFES series are interpolated separately (the HP Type selector chooses domestic, hybrid or their sum). EV forecasts
   are unchanged (they use the same elapsed-day convention; not in scope). The live files are untouched.
-- Solar PV references were already linear: each band's monthly value is (31 March end - 31 March start) / 12 for its own band.
+- Solar PV references were already linear: the <= 4 kW band's monthly value is (31 March end - 31 March start) / 12.
 
-## Solar PV
-- Domestic rooftop series: all unique in-scope MCS solar installations (project assumption: treated as domestic), capacity in **kWp DC**.
-  FY 2025/26: **{int(ser.loc['DOMESTIC_ROOFTOP_MCS','installs']):,}** installations, {ser.loc['DOMESTIC_ROOFTOP_MCS','kw_dc_mcs']:,.0f} kWp.
-- Additional LCT Register G98 installations not confirmed as MCS duplicates: {int(ser.loc['LCT_ADDITIONAL_G98','installs']):,} ({ser.loc['LCT_ADDITIONAL_G98','kw_ac_lct']:,.0f} kW **AC**; uncertain
-  matches {int(ser.loc['LCT_ADDITIONAL_G98','uncertain_matches']):,}); shown as a separate line, never added to MCS kWp. Broader small-scale count: {int(ser.loc['BROADER_SMALL_SCALE','installs']):,}.
-- LCT G99 ({int(ser.loc['LCT_ADDITIONAL_G99','installs']):,}) and unknown-class ({int(ser.loc['LCT_ADDITIONAL_UNKNOWN','installs']):,}) LCT installations and ECR utility-scale (>= 1 MW) are reported separately
-  (embedded series files), not on the main charts.
-- DFES 2026 Holistic Transition rooftop <= 4 kW and 4-150 kW bands are **reference lines only** (a different population; about 45% of
-  MCS systems exceed 4 kWp). No Ahead/Behind, no percentage of DFES and no DFES-opening-based installed-capacity position is shown.
+## Solar PV (Review v1.9.1 — Review v1.9 approved by user 2026-12-10; fallback b approved by user 2026-12-14; review builds only)
+- **Units:** MCS Total Installed Capacity is **kW** (not kWp DC) and LCT Register Generation_Rating is kW (unit-converted); both are added
+  into one series.
+- **Size filter:** only installations of **4 kW or less** count, per record (MCS capacity <= 4.0 kW; LCT Generation_Rating <= 4.0 kW).
+  Installations above 4 kW or without a usable capacity (blank, unparseable or zero) are excluded. FY 2025/26 excluded: MCS above 4 kW
+  **{sx('MCS_ABOVE_4KW'):,}**, MCS unknown capacity **{sx('MCS_CAPACITY_UNKNOWN'):,}**; LCT (not MCS duplicates) above 4 kW **{sx('LCT_ABOVE_4KW'):,}**,
+  unknown **{sx('LCT_CAPACITY_UNKNOWN'):,}**.
+- **Data-quality note:** records under 0.5 kW are counted (614 FY-wide); they are likely unit or entry errors but are allowed by the
+  "0 < kW <= 4" rule.
+- **Solar PV = MCS <= 4 kW + LCT Register additions <= 4 kW** (one series, kW and installations; the MCS / LCT split is in the hover and the
+  Composition card). FY 2025/26 (UKPN): **{int(sget('SOLAR_TOTAL_LE4', 'installs')):,}** installations, {sget('SOLAR_TOTAL_LE4', 'kw'):,.0f} kW =
+  MCS {int(sget('SOLAR_MCS_LE4', 'installs')):,} ({sget('SOLAR_MCS_LE4', 'kw'):,.0f} kW) + LCT additions {int(sget('SOLAR_LCT_ADDITIONS_LE4', 'installs')):,}
+  ({sget('SOLAR_LCT_ADDITIONS_LE4', 'kw'):,.0f} kW; {int(sget('SOLAR_LCT_ADDITIONS_LE4', 'lct_in_fallback_months')):,} of them dated in fallback months).
+- **De-duplication (Solar PV only):** an LCT Register solar record (Connected, UKPN, valid date, not MCS_IMPORT) is not counted when its
+  valid 13-digit MPAN has an MCS solar record in **any** registered month ({mman['months'][0]} to {mman['months'][-1]}), whatever its date or size.
+  FY 2025/26: {sx('LCT_MCS_MPAN_DUPLICATE'):,} LCT records removed this way. **Fallback b (approved by user 2026-12-14):** an LCT record
+  not removed by MPAN is also a duplicate when it is a Policy B POSSIBLE match to an MCS solar record whose MPAN is unusable (MPAN not valid,
+  or dated in a month whose MCS MPANs are unusable: {', '.join(sol_sum.get('fallback_months') or []) or 'none'}; {int(sol_sum.get('mcs_unusable_mpan_records') or 0):,}
+  such MCS records), whatever the LCT record's own month. Exact criteria: Solar PV on both sides; the same non-blank postcode; installation
+  dates at most 183 days apart; no capacity conflict (when both capacities are known, LCT Generation_Rating / MCS Total Installed Capacity
+  between 0.5 and 2.0 inclusive; an unknown MCS capacity is no evidence either way, as in Policy B POSSIBLE). One-to-one: each MCS record
+  removes at most one LCT record (closest date, then closest capacity, then LCT Key, then MCS record id); a valid MPAN in an unusable month
+  that already removed an LCT record by MPAN is not used again; MCS exact-duplicate rows are not used.
+  FY 2025/26: {sx('LCT_FALLBACK_POLICY_B_DUPLICATE'):,} further LCT records removed (all sizes; pairs in solar_le4_fallback_pairs.csv of the candidate).
+  {_solar_removed_md(sol_sum, dq)}
+  LCT additions count only in months the LCT Register vintage covers in full. Heat pumps keep Policy B unchanged.
+- The **G98 / G99** classification is no longer used or shown (the candidate keeps it as diagnostic output).
+- DFES 2026 Holistic Transition rooftop **<= 4 kW band only** is a **reference line** (the 4-150 kW band is removed). No Ahead/Behind, no
+  percentage of DFES and no DFES-opening-based installed-capacity position is shown. Provisional months are flagged as before.
+- Utility-scale (>= 1 MW) ECR solar stays a separate series (embedded series files), not on the main charts.
 
 ## EV Chargers (new review candidate `{cid}`)
 | Series | Unit | FY 2025/26 (UKPN) |
@@ -517,7 +563,7 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
 - DFES 2026 heating model coverage (QA_REPORT.md, "Heat Pump DFES controls and coverage"); DFES 2026 solar shows an unusual EPN step (with the DFES team).
 - {mpan_txt} (duplicates there matched on postcode, date and capacity only).
 - ZapMap: {cman['zapmap']['scope'].get('POSTCODE_NOT_IN_LOOKUP', 0):,} connectors (mostly Scotland / Northern Ireland) have postcodes outside the England / Wales lookup; GB-wide file filtered to UKPN by postcode.
-- LSOA view (review only): main series only (public charging, LCT G98 and DFES 4-150 kW lines are shown at Network, LA and LAEP levels); no EV
+- LSOA view (review only): main series only (public charging lines and the Solar PV MCS / LCT Register split are shown at Network, LA and LAEP levels); no EV
   vehicle data at LSOA.
 - LAEP coverage: {cov_text} LAEP figures are not comparable with UKPN totals and are never shown as a share of them.
 - Repeat-notification rule for chargers (same MPAN, date and rating = one charger) is an assumption for review; status is not part of the
@@ -622,7 +668,9 @@ Mark each item Agree / Comment. Note the technology, area and month for anything
        31 March 2025 stock + provisional FY 2025/26 installations, % variance against DFES 2026 / HT / HTB, actual ÷ forecast additions) read clearly.
 4. [ ] Heat Pump: UKPN Total DFES lines use the DFES 2026 network-level totals; EPN / LPN / SPN, LA and LAEP lines use the source model's local
        values. Areas without a DFES series (North Northamptonshire, Chichester) read clearly.
-5. [ ] Solar PV: all MCS installations as "domestic rooftop" (kWp DC), LCT G98 additions shown separately (kW AC), DFES bands as references.
+5. [ ] Solar PV (Review v1.9.1): installations of 4 kW or less only, MCS + LCT Register additions (LCT records whose meter has no MCS solar
+       record and that are not a postcode / date / capacity match to an MCS solar record with an unusable MPAN), capacity in kW, one series
+       with the MCS / LCT split in the hover and the Composition card; DFES ≤4 kW band as a reference only.
 6. [ ] EV Chargers: domestic charger notifications (de-duplicated) as the main series; public charging as ZapMap devices / EVSEs / connectors
        / locations, first listed, snapshot {cman['zapmap']['latest_added'][:10]}.
 7. [ ] Spot-check at least one LA, one LAEP and one LSOA you know well.

@@ -247,7 +247,8 @@ def page_candidate(cid):
     solar_series = []
     sst = read("solar_series_totals_dno.csv")
     if len(sst):
-        cols = ["installs", "kw_known", "uncertain_matches", "class_g98", "class_g99", "class_unknown"]
+        cols = ["installs", "kw", "installs_mcs", "kw_mcs", "installs_lct", "kw_lct", "lct_in_fallback_months", "lct_possible_matches"]
+        cols = [c for c in cols if c in sst]
         sst[cols] = sst[cols].apply(pd.to_numeric)
         solar_series = sst[sst.period >= "2025-04"].groupby("solar_series")[cols].sum().reset_index().to_dict("records")
     return render_template("mcs_candidate.html", man=man, error=None, tampered=bad,

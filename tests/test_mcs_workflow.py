@@ -516,9 +516,10 @@ def test_web_upload_multiple_review_register_and_candidate(client, store, compar
                     b"Corrected opening stock", b"Utility-scale solar", b"Periods: complete vs provisional", b"Presentation labels",
                     b"Proposed methodology configuration", b"awaiting sign-off", b"Matching-window sensitivity",
                     b"Recommended policy", b"not published", b"DFES opening data requests",
-                    b"Solar PV by connection class (G98 / G99 / unknown)", b"Illustrative G98 benchmark",
-                    b"Solar PV dashboard series", b"DOMESTIC_ROOFTOP_MCS", b"(reference)", b"Publication preview"):
+                    b"Solar PV by connection class (G98 / G99 / unknown)", b"diagnostic only", b"Illustrative G98 benchmark",
+                    b"Solar PV dashboard series", b"SOLAR_TOTAL_LE4", b"(reference only)", b"Publication preview"):
         assert section in r.data, section
+    assert b"DOMESTIC_ROOFTOP_MCS" not in r.data and b"kWp" not in r.data                 # approved by user 2026-12-10
     assert client.get("/mcs-candidates/MCSC-missing").status_code == 404
     # no publish endpoint exists
     assert client.post(f"/api/mcs/candidates/{st['candidate_id']}/publish").status_code in (404, 405)
@@ -773,7 +774,7 @@ def test_outputs_version_is_bumped_and_the_status_page_fingerprint_follows_it(st
     """Content-addressed ids never cover different contents: OUTPUTS_VERSION is part of the fingerprint, and the status page
     (review_status.mcs_current_inputs) takes it from the same method_spec, so both call a candidate stale together."""
     from data_manager import review_status as RS
-    assert CAND.OUTPUTS_VERSION == "20b.4" and CAND.method_spec()["outputs"] == CAND.OUTPUTS_VERSION
+    assert CAND.OUTPUTS_VERSION == "20b.6" and CAND.method_spec()["outputs"] == CAND.OUTPUTS_VERSION
     _reg(store, tmp_path, "UKPN Data for April 2025", april())
     kw = dict(published_dir=str(tmp_path / "none"), dfes_paths={}, ecr_path=str(tmp_path / "none_ecr.csv"),
               lct_path=str(tmp_path / "none_lct.csv"))
@@ -781,7 +782,7 @@ def test_outputs_version_is_bumped_and_the_status_page_fingerprint_follows_it(st
     cache = RS.HashCache(str(tmp_path / "c.json"))
     fp, cid = CAND.current_inputs(store)[1:]
     rs_fp = RS.mcs_current_inputs(store, cache)[1]       # equality with CAND: test_review_status::test_cached_mcs_fingerprint_equals_candidate_fingerprint
-    monkeypatch.setattr(CAND, "OUTPUTS_VERSION", "20b.3")                                   # the previous version
+    monkeypatch.setattr(CAND, "OUTPUTS_VERSION", "20b.5")                                   # the previous version
     old_fp, old_cid = CAND.current_inputs(store)[1:]
     assert old_fp != fp and old_cid != cid
     assert RS.mcs_current_inputs(store, cache)[1] != rs_fp                                  # the status page follows the same constant
@@ -822,7 +823,9 @@ def test_mcs_import_rows_are_excluded_from_lct_additions_in_every_policy(store, 
     t = pd.read_csv(os.path.join(d, "lct_mcs_import_excluded.csv"))
     assert t.rows.sum() == 3 and t.would_count_policy_b.sum() == 2
     ss = pd.read_csv(os.path.join(d, "solar_series_totals_dno.csv")).groupby("solar_series").installs.sum()
-    assert sum(int(ss.get(k, 0)) for k in ("LCT_ADDITIONAL_G98", "LCT_ADDITIONAL_G99", "LCT_ADDITIONAL_UNKNOWN")) == 1
+    assert int(ss.get("SOLAR_LCT_ADDITIONS_LE4", 0)) == 1                                   # S2 only (3 kW); MP1 never counted
+    le4 = pd.read_csv(os.path.join(d, "solar_le4_records.csv"), keep_default_na=False).set_index("record_id")
+    assert le4.exclusion_reason["MP1"] == "LCT_MCS_IMPORT" and le4.solar_series["S2"] == "SOLAR_LCT_ADDITIONS_LE4"
     sc = pd.read_csv(os.path.join(d, "solar_connection_records.csv")).set_index("record_id")
     pols = ["A_MCS_ONLY", "B_MCS_PLUS_LCT_UNCONFIRMED", "C_MCS_PLUS_LCT_DISTINCT"]
     assert "MP1" not in sc.index or not sc.loc["MP1", pols].astype(bool).any()

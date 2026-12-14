@@ -145,7 +145,8 @@ def test_publish_then_rollback_is_byte_exact_and_never_touches_other_rows(env):
     c = pd.read_csv(os.path.join(root, PUB.COMPARISON["dno"]))
     pv = c[c.tech_type == "Solar PV"]
     assert pv.dfes_opening_stock.isna().all() and pv.dfes_cumulative_benchmark.isna().all()   # no comparison on the current page
-    assert set(pv.comparison_unit) == {"MCS installed capacity (kWp, DC)"}
+    assert set(pv.comparison_unit) == {"Installed capacity (kW), installations of 4 kW or less"}      # approved by user 2026-12-10
+    assert set(pv.source) == {"MCS + LCT Register additions (<= 4 kW; MPAN de-duplication)"}
     hp = c[c.tech_type == "Heat Pump"]
     pt = pd.read_csv(os.path.join(st.path("candidates", cid), "policy_totals_dno.csv"))
     b = pt[(pt.policy == "B_MCS_PLUS_LCT_UNCONFIRMED") & (pt.technology == "Heat Pump") & (pt.period == "2025-04")]
@@ -238,8 +239,12 @@ def test_months_beyond_the_lct_register_are_mcs_only_and_provisional(env):
     meta = json.load(open(os.path.join(root, PUB.HP_METADATA), encoding="utf-8"))
     assert meta["actual_notes"]["mcs_only_periods"] == ["2025-05"] and meta["actual_notes"]["latest_complete_period"] == "2025-04"
     ser = pd.read_csv(os.path.join(root, PUB.SOLAR_SERIES["dno"]))
-    may = ser[(ser.period == "2025-05") & (ser.solar_series == "LCT_ADDITIONAL_G98")]
-    assert may.installs.isna().all()                                   # no LCT additions shown for an uncovered month
+    may = ser[(ser.period == "2025-05") & (ser.solar_series == "SOLAR_LCT_ADDITIONS_LE4")]
+    assert (may.installs.fillna(0) == 0).all() and set(may.month_mode) == {"MCS_ONLY_PROVISIONAL"}   # no LCT additions in an uncovered month
+    tot = ser[(ser.period == "2025-05") & (ser.solar_series == "SOLAR_TOTAL_LE4")]
+    assert (tot.installs == tot.installs_mcs).all() and (tot.installs_lct == 0).all()
+    pv = c[(c.tech_type == "Solar PV") & (c.period == "2025-05")]
+    assert set(pv.source) == {"MCS only, <= 4 kW (provisional: LCT Register behind)"}
 
 
 def test_a_changed_methodology_needs_a_new_approval(env, monkeypatch):

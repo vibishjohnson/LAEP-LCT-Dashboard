@@ -228,29 +228,34 @@ def run(out_dir):
     check("Long-term UKPN Total: EV and NESO lines = EPN + LPN + SPN; DFES heat pumps = workbook network-level totals (not redistributed)", tot_ok and hp_ctrl)
     check("Heat Pump areas with no DFES 2026 series carry no long-term DFES or sensitivity values (not zero-filled)",
           all("dfes" not in LT["hp"]["la"].get(la, {}) and la not in SN["hp"].get("la", {}) for la in bm["hp_no_series_areas"]["la"]), str(bm["hp_no_series_areas"]["la"]))
-    # solar: 2024-2026 against the sealed candidate's own LSOA extraction; every year against the workbook's network-level QC totals
+    # solar (Review v1.9, S5 approved 2026-12-10: the <= 4 kW band only): 2024-2026 against the sealed candidate's own LSOA extraction;
+    # every year against the workbook's network-level QC totals; no 4-150 kW band embedded anywhere
     cand = pd.read_csv(os.path.join(REPO, "lct_sources", "candidates", bm["mcs_candidate"]["id"], "solar_dfes_lsoa_years.csv"), dtype={"LSOA21CD": str, "lad22cd": str})
     worst = 0.0
     for lvl, col in (("dno", "dno"), ("la", "lad22cd"), ("laep", "laep")):
-        c_ = cand[cand[col].fillna("") != ""].groupby([col, "year"])[["small_rooftop_le_4kw", "large_rooftop_4_150kw"]].sum()
+        c_ = cand[cand[col].fillna("") != ""].groupby([col, "year"])[["small_rooftop_le_4kw"]].sum()
         for (g, y), row in c_.iterrows():
             e = LT["solar"][lvl][str(g)]
-            worst = max(worst, abs(e["le4"][y - 2024] - row.small_rooftop_le_4kw), abs(e["b4150"][y - 2024] - row.large_rooftop_4_150kw))
-    check("Long-term Solar PV (kW, both bands) = sealed candidate's DFES 2026 LSOA values for 2024-2026 at DNO, LA and LAEP", worst < 1e-6, f"max abs difference {worst:.2e} kW")
+            worst = max(worst, abs(e["le4"][y - 2024] - row.small_rooftop_le_4kw))
+    check("Long-term Solar PV (kW, <= 4 kW band) = sealed candidate's DFES 2026 LSOA values for 2024-2026 at DNO, LA and LAEP", worst < 1e-6, f"max abs difference {worst:.2e} kW")
+    bands = {b for lv_ in LT["solar"].values() for g_ in lv_.values() for b in g_}
+    check("Long-term Solar PV embeds the DFES <= 4 kW band only (no 4-150 kW band; S5, approved 2026-12-10)", bands == {"le4"}, f"bands {sorted(bands)}")
     sp = json.load(open(os.path.join(REPO, "lct_sources", "candidates", bm["mcs_candidate"]["id"], "manifest.json"), encoding="utf-8"))["dfes"]["Solar PV"]
     wb = openpyxl.load_workbook(sp["path"], read_only=True, data_only=True)
     qc = [list(r) for r in wb["QC report"].iter_rows(values_only=True)]
     wb.close()
     hdr = next(r for r in qc if "Network-level (unrounded) or Disaggregated" in r)
-    band = {"Solar Generation (Small rooftop <=4kW)": "le4", "Solar Generation (Large rooftop >4 kW, <=150kW)": "b4150"}
-    gap = 0.0
+    band = {"Solar Generation (Small rooftop <=4kW)": "le4"}
+    gap, n_qc = 0.0, 0
     for r in qc:
-        if r is not hdr and "UKPN" in r and "HolisticTransition" in r and any(isinstance(x, str) and x.startswith("Network-level") for x in r):
+        if r is not hdr and "UKPN" in r and "HolisticTransition" in r and any(isinstance(x, str) and x.startswith("Network-level") for x in r) \
+                and any(x in band for x in r):
             b = next(band[x] for x in r if x in band)
+            n_qc += 1
             for h, v in zip(hdr, r):
                 if isinstance(h, (int, float)) and v is not None:
                     gap = max(gap, abs(LT["solar"]["dno"]["UKPN Total"][b][int(h) - 2024] - float(v)))
-    check("Long-term Solar PV UKPN Total = workbook network-level totals (QC report) within rounding, every year 2024-2050, both bands", gap < 1.0, f"max difference {gap:.2f} kW")
+    check("Long-term Solar PV UKPN Total = workbook network-level totals (QC report) within rounding, every year 2024-2050, <= 4 kW band", n_qc > 0 and gap < 1.0, f"max difference {gap:.2f} kW")
     # sensitivities: independent loops over the live anchors
     # ---- sensitivities (v1.4), recomputed here with independent loops
     def ev_ref(st):
@@ -420,16 +425,15 @@ def run(out_dir):
     check("Solar PV rows carry no DFES opening (no fabricated stock position)", sp.dfes_opening_stock.isna().all())
     check("Solar PV benchmark columns are the <=4 kW band reference only",
           set(sp.dfes_scenario.dropna()) == {"HolisticTransition (DFES 2026) <=4 kW rooftop band - reference only"})
+    check("Solar PV rows: unit kW, installations of 4 kW or less (comparison_unit); no kWp / DC wording (Review v1.9)",
+          set(sp.comparison_unit.dropna()) == {"Installed capacity (kW), installations of 4 kW or less"}
+          and not sp.astype(str).apply(lambda c: c.str.contains(r"kWp|\bDC\b", regex=True)).any().any())
     hpl = pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_la.csv"]))
     dno_open = set(pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_dno.csv"])).dfes_opening_stock.dropna().round(3)) | {49548.0, 14655.0, 18620.0}
     check("Heat Pump LA openings are local (none equals a DNO total, any financial year); unavailable left blank",
           not hpl.dfes_opening_stock.round(3).isin(dno_open).any(), f"blank LAs: {sorted(hpl[hpl.dfes_opening_stock.isna()].LAD22CD.unique())}")
     check("EV Charger rows carry no DFES benchmark", d[d.tech_type == "EV Charger"][["dfes_monthly_benchmark", "dfes_cumulative_benchmark"]].isna().all().all())
-    s = X["solar"]["dno"]["UKPN Total"]
-    g98 = sum(v.get("g98_n") or 0 for p, v in s.items() if "2025-04" <= p <= "2026-03")
-    ss = pd.read_csv(os.path.join(REPO, "lct_sources", "candidates", cid, "solar_series_totals_dno.csv"))
-    gc = ss[(ss.solar_series == "LCT_ADDITIONAL_G98") & (ss.period >= "2025-04") & (ss.period <= "2026-03")].installs.sum()
-    check("Solar extra series: additional LCT G98 FY total = candidate", round(g98) == round(gc), f"{g98:,.0f} vs {gc:,.0f}")
+    solar_res = solar_qa(files, X, bm, mman, check)
     snap = X["evcSnap"]["dno"]["UKPN Total"]
     check("Public charging units kept separate (locations < devices < EVSEs < connectors)",
           snap["locations"] < snap["devices"] < snap["evses"] < snap["connectors"], str({k: snap[k] for k in ("locations", "devices", "evses", "connectors")}))
@@ -438,7 +442,7 @@ def run(out_dir):
           "column headers of every embedded file checked")
     check("No external script or stylesheet URLs in the page", not re.search(r'<script[^>]+src=|<link[^>]+href="https?:', page))
     acc_res = accuracy_qa(files, X, net, check)
-    res = {"checks": Q, "fy_2025_26_ukpn": fy_tot, "accuracy": acc_res,
+    res = {"checks": Q, "fy_2025_26_ukpn": fy_tot, "accuracy": acc_res, "solar_le4": solar_res,
            "later_fy_ukpn": {t: {f"FY {y}/{str(y + 1)[2:]}": float(g_.actual_install_count.sum())
                                  for y, g_ in d[(d.tech_type == t) & (d.period >= "2026-04")].assign(y=lambda x: x.period.str[:4].astype(int) - (x.period.str[5:7].astype(int) < 4)).groupby("y")}
                              for t in ("Heat Pump", "Solar PV", "EV Charger")},
@@ -451,6 +455,148 @@ def run(out_dir):
            "embedded_files": {k: {"bytes": len(v), "sha256": sha(v)} for k, v in files.items()}}
     json.dump(res, open(os.path.join(out_dir, "data_qa_results.json"), "w", encoding="utf-8"), indent=1, default=str)
     return res
+
+
+def solar_qa(files, X, bm, mman, check, repo=REPO):
+    """Review v1.9.1 (Review v1.9 approved by user 2026-12-10; fallback b approved by user 2026-12-14), recomputed here WITHOUT
+    data_manager.mcs.connection: the embedded Solar PV series =
+    MCS <= 4 kW (read from the registered MCS sources' record files) + LCT additions <= 4 kW (the candidate's LCT solar rows - UKPN,
+    valid date, candidate month - re-checked against the raw LCT Register row: status, MCS_IMPORT, MPAN, Generation_Rating x Unit)
+    with the MPAN set rebuilt from the MCS record files (UKPN Solar PV, every registered month, any size) and fallback b recomputed from
+    the MCS record files (postcode, date, kW) and the candidate's located LCT postcode and date. Returns figures for the report."""
+    from data_manager import lct_register as LR
+    from data_manager.mcs.store import Store
+    cdir = os.path.join(repo, "lct_sources", "candidates", bm["mcs_candidate"]["id"])
+    st = Store(root=os.path.join(repo, "lct_sources"))
+    act = st.active()
+    srcs = sorted(s["sha256"] for s in act)
+    check("Solar QA: the registered MCS sources are exactly the sealed candidate's sources",
+          srcs == sorted(s["sha256"] for s in mman["inputs"]["sources"]), f"{len(srcs)} sources")
+    use = ["row", "technology", "date", "period", "date_status", "postcode", "scope_status", "dno", "capacity_kw", "mpan", "mpan_status",
+           "duplicate_of_row"]
+    mr = pd.concat([pd.read_csv(st.records_path(s["source_id"]), dtype=str, keep_default_na=False, usecols=use).pipe(
+        lambda r, s=s: r[r.period.isin(s["classification"]["months"]) & (r.technology == "Solar PV")]).assign(
+        rid=lambda r, s=s: s["sha256"][:12] + ":" + r.row.astype(str)) for s in act], ignore_index=True)
+    mpans = set(mr.mpan[mr.scope_status.isin(["UKPN", "UKPN_GEOGRAPHY_INCOMPLETE"]) & (mr.mpan_status == "VALID") & mr.mpan.str.fullmatch(r"\d{13}")])
+    m = mr[(mr.scope_status == "UKPN") & (mr.date_status == "VALID") & mr.period.isin(mman["months"]) & (mr.duplicate_of_row == "")].copy()
+    m["kw"] = pd.to_numeric(m.capacity_kw, errors="coerce").round(6)
+    m_le4 = m[(m.kw > 0) & (m.kw <= 4.0)]
+    # ---- LCT: candidate rows (scope / date / month as located by the candidate) + raw register fields
+    rec = pd.read_csv(os.path.join(cdir, "solar_le4_records.csv"), dtype={"mpan": str, "record_id": str}, keep_default_na=False, low_memory=False)
+    lr = rec[rec.source == "LCT"].copy()
+    lp = mman["lct_register"]["path"]
+    check("Solar QA: the LCT Register file is the one the sealed candidate used (SHA-256)",
+          hashlib.sha256(open(lp, "rb").read()).hexdigest() == mman["lct_register"]["sha256"], os.path.basename(lp))
+    want = set(lr.record_id)
+    raw = pd.concat([ch[ch.Key.isin(want)] for ch in LR.read(lp, ["Key", "MPAN", "Status", "Generation_Rating", "Unit", "Initiate_Request"])],
+                    ignore_index=True).drop_duplicates("Key").set_index("Key")
+    check("Solar QA: every LCT solar row of the candidate found in the raw LCT Register", len(raw) == len(want), f"{len(raw):,} of {len(want):,}")
+    lr["raw_status"] = lr.record_id.map(raw.Status.str.strip().str.lower())
+    lr["raw_mcs_import"] = lr.record_id.map(raw.Initiate_Request.str.strip() == "MCS_Import").fillna(False).astype(bool)
+    mp = raw.MPAN.str.strip().str.replace(r"\.0$", "", regex=True)
+    lr["raw_mpan"] = lr.record_id.map(mp.where(mp.str.fullmatch(r"\d{13}"), ""))
+    f = raw.Unit.str.strip().str.lower().map({"kw": 1.0, "kwp": 1.0, "mw": 1000.0, "w": 0.001})
+    lr["raw_kw"] = lr.record_id.map((pd.to_numeric(raw.Generation_Rating.str.strip().str.replace(",", ""), errors="coerce") * f).round(6))
+    per = pd.read_csv(os.path.join(cdir, "periods.csv"), keep_default_na=False)
+    fb_months = set(per.period[(per.status == "PROVISIONAL") & per["flags"].str.contains("MCS_MPAN_UNUSABLE")])
+    cut = mman["lct_register"].get("vintage_cutoff") or ""
+    covered = {p for p in mman["months"] if cut and (pd.Period(p, "M").end_time.strftime("%Y-%m-%d") <= cut)}
+    pool = (lr.raw_status == "connected") & ~lr.raw_mcs_import
+    dup_mpan = pool & (lr.raw_mpan != "") & lr.raw_mpan.isin(mpans)
+    # ---- fallback b (approved by user 2026-12-14), recomputed independently: MCS solar records with an unusable MPAN (not VALID, or dated
+    # in a PROVISIONAL MCS_MPAN_UNUSABLE month; UKPN scopes, valid date, not an exact duplicate row; a valid MPAN that removed an LCT
+    # record by MPAN is not used again) x LCT records of the pool not removed by MPAN: same non-blank postcode, dates <= 183 days apart,
+    # LCT / MCS kW ratio within 0.5-2.0 when both are known (> 0); one-to-one, closest date, then closest kW, then LCT Key, then MCS id
+    mu = mr[mr.scope_status.isin(["UKPN", "UKPN_GEOGRAPHY_INCOMPLETE"]) & (mr.date_status == "VALID") & (mr.duplicate_of_row == "")
+            & ((mr.mpan_status != "VALID") | mr.period.isin(fb_months))]
+    mu = mu[~((mu.mpan_status == "VALID") & mu.mpan.isin(set(lr.raw_mpan[dup_mpan])))]
+    cand_l = lr[pool & ~dup_mpan & (lr.postcode != "")][["record_id", "date", "postcode", "raw_kw"]]
+    pr = cand_l.merge(mu[mu.postcode != ""][["rid", "date", "postcode", "capacity_kw"]], on="postcode", suffixes=("_l", "_m"))
+    pr["gap"] = (pd.to_datetime(pr.date_l) - pd.to_datetime(pr.date_m)).dt.days.abs()
+    pr["kl"] = pr.raw_kw.where(pr.raw_kw > 0)
+    pr["km"] = pd.to_numeric(pr.capacity_kw, errors="coerce").pipe(lambda k: k.where(k > 0))
+    ratio = pr.kl / pr.km
+    pr = pr[(pr.gap <= 183) & (ratio.isna() | ((ratio >= 0.5) & (ratio <= 2.0)))]
+    pr = pr.assign(kd=(pr.kl - pr.km).abs().round(6).fillna(float("inf"))).sort_values(["gap", "kd", "record_id", "rid"], kind="mergesort")
+    took_l, took_m, fb_pair = set(), set(), {}
+    for l_, m_ in zip(pr.record_id, pr.rid):
+        if l_ not in took_l and m_ not in took_m:
+            took_l.add(l_); took_m.add(m_); fb_pair[l_] = m_
+    dup_fb = pool & ~dup_mpan & lr.record_id.isin(set(fb_pair))
+    got_fb = lr.exclusion_reason == "LCT_FALLBACK_POLICY_B_DUPLICATE"
+    same_partner = all(fb_pair.get(k) == v for k, v in zip(lr.record_id[got_fb], lr.fallback_partner[got_fb]))
+    check("Solar QA: fallback b (approved by user 2026-12-14) recomputed independently - POSSIBLE match (postcode, <= 183 days, kW ratio "
+          "0.5-2.0 when known) to an MCS solar record with an unusable MPAN, one-to-one - removes the same LCT records with the same MCS partners",
+          bool((dup_fb == got_fb).all()) and same_partner,
+          f"{int(dup_fb.sum()):,} recomputed, {int(got_fb.sum()):,} in the candidate, {int((dup_fb != got_fb).sum())} differ; "
+          f"{len(mu):,} MCS solar records with unusable MPANs; partners identical: {same_partner}")
+    add = pool & ~dup_mpan & ~dup_fb
+    exp = add & (lr.raw_kw > 0) & (lr.raw_kw <= 4.0) & lr.period.isin(covered)
+    got = lr.solar_series == "SOLAR_LCT_ADDITIONS_LE4"
+    check("Solar QA: LCT additions <= 4 kW recomputed from the raw register (Connected, not MCS_IMPORT, MPAN not in the MCS solar MPAN set, "
+          "fallback b for MCS solar records with unusable MPANs, 0 < Generation_Rating x unit <= 4 kW) = the candidate's, record by record",
+          bool((exp == got).all()), f"{int(exp.sum()):,} expected, {int(got.sum()):,} in the candidate, {int((exp != got).sum())} differ")
+    shared = lr[got & (lr.raw_mpan != "") & lr.raw_mpan.isin(mpans)]
+    check("Solar QA: no counted LCT addition shares a valid MPAN with any MCS solar record (any registered month, any size; fallback months included)",
+          shared.empty, f"{len(mpans):,} MCS solar MPANs; fallback months {sorted(fb_months)}; {len(shared)} shared")
+    check("Solar QA: no MCS_IMPORT or non-Connected LCT row counted", not (got & (lr.raw_mcs_import | (lr.raw_status != "connected"))).any())
+    # ---- embedded series = independent MCS <= 4 kW + LCT additions <= 4 kW, every embedded month and DNO; composition (hover) the same
+    d = pd.read_csv(io.BytesIO(files["project/output_processed/dashboard_comparison_dno_monthly.csv"]), low_memory=False)
+    e = d[d.tech_type == "Solar PV"].groupby(["period", "DNO"])[["actual_install_count", "actual_total_kw"]].sum()
+    mi = m_le4.groupby(["period", "dno"]).agg(n=("row", "size"), kw=("kw", "sum"))
+    la = lr[exp].groupby(["period", "dno"]).agg(n=("record_id", "size"), kw=("raw_kw", "sum"))
+    mi.index.names = la.index.names = e.index.names
+    mi, la = mi.reindex(e.index, fill_value=0), la.reindex(e.index, fill_value=0)
+    outside = sorted(set(m_le4.period[m_le4.period >= e.index.get_level_values(0).min()]) - set(e.index.get_level_values(0)))
+    ok_tot = (e.actual_install_count == mi.n + la.n).all() and ((e.actual_total_kw - mi.kw - la.kw).abs() < 1e-3).all() and not outside
+    check("Solar QA: embedded Solar PV (every month x DNO) = MCS <= 4 kW + LCT additions <= 4 kW, installations and kW, recomputed independently",
+          bool(ok_tot), f"{len(e)} month x DNO rows; max kW difference {float((e.actual_total_kw - mi.kw - la.kw).abs().max()):.2e}")
+    comp = X["solar"]["dno"]
+    ok_c = all(abs((comp.get(g, {}).get(p) or {}).get(k, 0) - v) < 1e-3 for (p, g), v in mi.n.items() for k in ("mcs_n",)) and \
+        all(abs((comp.get(g, {}).get(p) or {}).get("lct_n", 0) - v) < 1e-3 for (p, g), v in la.n.items()) and \
+        all(abs((comp.get(g, {}).get(p) or {}).get("mcs_kw", 0) - v) < 1e-2 for (p, g), v in mi.kw.items()) and \
+        all(abs((comp.get(g, {}).get(p) or {}).get("lct_kw", 0) - v) < 1e-2 for (p, g), v in la.kw.items())
+    check("Solar QA: embedded MCS / LCT composition (hover and KPI cards) = the independent recomputation, every month and DNO", ok_c)
+    # ---- exclusions, recomputed (all candidate months and FY 2025/26)
+    def excl(lo, hi):
+        mm = m[(m.period >= lo) & (m.period <= hi)]
+        ll = lr[add & (lr.period >= lo) & (lr.period <= hi)]
+        return {"mcs_above_4kw": int((mm.kw > 4.0).sum()), "mcs_capacity_unknown": int((~(mm.kw > 0)).sum()),
+                "lct_above_4kw": int((ll.raw_kw > 4.0).sum()), "lct_capacity_unknown": int((~(ll.raw_kw > 0)).sum()),
+                "lct_mpan_duplicates": int((dup_mpan & (lr.period >= lo) & (lr.period <= hi)).sum()),
+                "lct_fallback_duplicates": int((dup_fb & (lr.period >= lo) & (lr.period <= hi)).sum())}
+    ex_all, ex_fy = excl("0000", "9999"), excl("2025-04", "2026-03")
+    cx = mman["solar_series"]["summary"]["all_months"]["excluded"]
+    want_ex = {"mcs_above_4kw": "MCS_ABOVE_4KW", "mcs_capacity_unknown": "MCS_CAPACITY_UNKNOWN", "lct_above_4kw": "LCT_ABOVE_4KW",
+               "lct_capacity_unknown": "LCT_CAPACITY_UNKNOWN", "lct_mpan_duplicates": "LCT_MCS_MPAN_DUPLICATE",
+               "lct_fallback_duplicates": "LCT_FALLBACK_POLICY_B_DUPLICATE"}
+    check("Solar QA: excluded counts (above 4 kW, unknown capacity, MPAN and fallback duplicates; all months) recomputed = the candidate's",
+          all(ex_all[k] == int(cx.get(v, 0)) for k, v in want_ex.items()), json.dumps(ex_all))
+    fy = lambda x: x[(x.index.get_level_values(0) >= "2025-04") & (x.index.get_level_values(0) <= "2026-03")]
+    later = lambda x: x[(x.index.get_level_values(0) >= "2026-04") & (x.index.get_level_values(0) <= "2027-03")]
+    by = lambda x, c: {**{dno: round(float(v), 3) for dno, v in x.groupby(level=1)[c].sum().items()}, "UKPN": round(float(x[c].sum()), 3)}
+    # LCT records removed as MCS duplicates that would otherwise have been counted (<= 4 kW, month covered by the LCT vintage), and all sizes
+    would = (lr.raw_kw > 0) & (lr.raw_kw <= 4.0) & lr.period.isin(covered)
+    rm = pd.DataFrame({"mpan": dup_mpan & would, "fallback": dup_fb & would, "mpan_all": dup_mpan, "fallback_all": dup_fb,
+                       "period": lr.period, "dno": lr.dno}).groupby(["period", "dno"])[["mpan", "fallback", "mpan_all", "fallback_all"]].sum()
+    rm = rm.reindex(e.index.union(rm.index), fill_value=0)
+    rm.index.names = e.index.names
+    rem = lambda x: {c: by(x, c) for c in ("mpan", "fallback", "mpan_all", "fallback_all")}
+    fbm_ = lr.period.isin(fb_months)
+    fb_by_month = {p: {"in_fallback_month": p in fb_months, "removed_by_fallback": int(n),
+                       "removed_by_fallback_le4_counted_month": int((dup_fb & would & (lr.period == p)).sum())}
+                   for p, n in lr[dup_fb].period.value_counts().sort_index().items()}
+    return {"fallback_months": sorted(fb_months), "mcs_solar_mpans": len(mpans), "mcs_unusable_mpan_records": len(mu),
+            "excluded_all_months": ex_all, "excluded_fy_2025_26": ex_fy,
+            "fy_2025_26": {"mcs_installs": by(fy(mi), "n"), "mcs_kw": by(fy(mi), "kw"), "lct_installs": by(fy(la), "n"), "lct_kw": by(fy(la), "kw"),
+                           "lct_removed": rem(fy(rm))},
+            "fy_2026_27_to_date": {"mcs_installs": by(later(mi), "n"), "mcs_kw": by(later(mi), "kw"), "lct_installs": by(later(la), "n"),
+                                   "lct_kw": by(later(la), "kw"), "lct_removed": rem(later(rm)), "to": str(e.index.get_level_values(0).max())},
+            "lct_removed_by_fallback_by_lct_month": fb_by_month,
+            "lct_removed_by_fallback_in_vs_outside_fallback_months": {"in": int((dup_fb & fbm_).sum()), "outside": int((dup_fb & ~fbm_).sum()),
+                                                                      "in_le4": int((dup_fb & would & fbm_).sum()),
+                                                                      "outside_le4": int((dup_fb & would & ~fbm_).sum())},
+            "lct_additions_in_fallback_months_fy": int((exp & lr.period.isin(fb_months) & (lr.period >= "2025-04") & (lr.period <= "2026-03")).sum())}
 
 
 def accuracy_qa(files, X, net, check, repo=REPO):

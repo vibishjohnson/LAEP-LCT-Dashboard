@@ -258,6 +258,47 @@ def accuracy_checks(out_dir, st):
                       "area-split, effects, Hounslow exclusion, closer / equal / further counts of both effects by group)", "passed": not ov_bad and not sbad, "mismatches": (ov_bad + sbad)[:10]}]
 
 
+def solar_checks(out_dir, st):
+    """Review v1.9.1 (v1.9 approved by user 2026-12-10; fallback b approved by user 2026-12-14): what the page renders for Solar PV at
+    UKPN Total / EPN / LPN / SPN = data QA's independent recomputation (data_qa_results.json, 'solar_le4'): FY 2025/26 installations
+    (MCS + LCT additions, <= 4 kW) on the KPI card, the MCS / LCT split on the Composition card and in the cumulative hover composition at
+    March 2026 and at the latest month (FY 2025/26 + FY 2026/27 to date, fallback b applied); the chart note names fallback b."""
+    p = os.path.join(out_dir, "data_qa_results.json")
+    sq = (json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}).get("solar_le4")
+    if not sq:
+        return [{"check": "[runner] Solar PV vs data QA: data_qa_results.json with 'solar_le4' present", "passed": False}]
+    fy, fy2 = sq["fy_2025_26"], sq.get("fy_2026_27_to_date") or {}
+    bad, n, n_late = [], 0, 0
+    for c in st.get("cases") or []:
+        if c.get("missing") or c.get("tech") != "Solar PV" or c.get("level") != "Network":
+            continue
+        n += 1
+        key = "UKPN" if c["area"] == "UKPN Total" else c["area"]
+        mi, li = int(round(fy["mcs_installs"].get(key, 0))), int(round(fy["lct_installs"].get(key, 0)))
+        kp = " | ".join(c.get("kpis") or [])
+        if f"{mi + li:,}" not in kp or f"MCS {mi:,} · LCT {li:,}" not in kp:
+            bad.append(f"{c['area']}: KPI cards do not show {mi + li:,} = MCS {mi:,} + LCT {li:,}")
+        if "unusable MPAN" not in (c.get("caveat") or ""):
+            bad.append(f"{c['area']}: chart note does not describe fallback b (unusable MPAN match)")
+        t = next((t for t in ((c.get("raw") or {}).get("stockChart") or []) if str(t.get("name", "")).startswith("Solar PV ≤4 kW")), None)
+        comp, xs = (t or {}).get("comp") or [], [x[:7] for x in (t or {}).get("x") or []]
+        i = xs.index("2026-03") if "2026-03" in xs and xs[0] == "2025-04" else None      # cumulative composition since 1 April 2025
+        cm, cl = (comp[i]["mcs_n"], comp[i]["lct_n"]) if comp and i is not None else (None, None)
+        if cm != mi or cl != li:
+            bad.append(f"{c['area']}: hover composition FY 2025/26 MCS {cm} / LCT {cl} vs data QA {mi} / {li}")
+        to = fy2.get("to")
+        if to and to in xs and xs[0] == "2025-04" and comp:
+            n_late += 1
+            j = xs.index(to)
+            m2, l2 = mi + int(round(fy2["mcs_installs"].get(key, 0))), li + int(round(fy2["lct_installs"].get(key, 0)))
+            if (comp[j]["mcs_n"], comp[j]["lct_n"]) != (m2, l2):
+                bad.append(f"{c['area']}: hover composition to {to} MCS {comp[j]['mcs_n']} / LCT {comp[j]['lct_n']} vs data QA {m2} / {l2}")
+    return [{"check": "[runner] Solar PV (Review v1.9.1) at UKPN Total / EPN / LPN / SPN: FY 2025/26 installation card = MCS + LCT additions (<= 4 kW), "
+                      "Composition card and cumulative hover composition at March 2026 and at the latest month (FY 2026/27 to date) = data QA's "
+                      "independent recalculation (MPAN rule + fallback b); chart note describes fallback b", "passed": n >= 4 and not bad,
+             "cases": n, "cases_latest_month": n_late, "mismatches": bad[:10]}]
+
+
 # A2 legend / axis layout check: viewports (CSS px) and device scale factors; 125% zoom on a 1366 x 768 screen = 1093 x 614 CSS px at 1.25
 LAYOUT_VIEWPORTS = [("1366x768", 1366, 768, 1.0), ("1920x1080", 1920, 1080, 1.0), ("1366x768_zoom125", 1093, 614, 1.25)]
 LAYOUT_VIEWS = [("EV Vehicles|Network|UKPN Total", "ev_ukpn"), ("Heat Pump|Network|UKPN Total", "hp_ukpn"), ("Solar PV|Network|UKPN Total", "solar_ukpn"),
@@ -332,6 +373,7 @@ def main():
         if results["selftest"]:
             results["selftest"].setdefault("checks", []).extend(ev_exclusion_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
             results["selftest"]["checks"].extend(accuracy_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
+            results["selftest"]["checks"].extend(solar_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
         json.dump(results, open(os.path.join(OUTD, "browser_test_results.json"), "w"), indent=1, default=str)
         shots = [("Heat Pump|Network|UKPN Total", "01_heat_pump_ukpn"), ("Solar PV|Network|EPN", "02_solar_epn"), ("EV Chargers|Network|LPN", "03_ev_chargers_lpn"),
                  ("EV Vehicles|Network|SPN", "04_ev_spn"), ("Solar PV|LA|E07000202", "05_solar_ipswich"), ("Heat Pump|LAEP|Essex LAEP", "06_hp_essex_laep"),

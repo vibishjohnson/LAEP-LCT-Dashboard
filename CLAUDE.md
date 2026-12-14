@@ -105,7 +105,7 @@ Scripts `11_merge_march_forecast_into_actuals.py`, `12_merge_april_forecast_into
 
 **Geographic allocation:** Postcode → LSOA21CD via postcode lookup; LSOA21CD → DNO via LSOA-to-DNO lookup.
 
-**Data Manager MCS candidate:** Policy B = MCS plus LCT Register "Connected" records not CONFIRMED as MCS duplicates (MCS preferred; POSSIBLE matches kept and counted). This is proposed for methodology sign-off (`data_manager/mcs/candidate.py:66-68`) and differs from Pipeline 1's MPAN-only rule; do not change either without explicit validation.
+**Data Manager MCS candidate:** Policy B = MCS plus LCT Register "Connected" records not CONFIRMED as MCS duplicates (MCS preferred; POSSIBLE matches kept and counted). This is proposed for methodology sign-off (`data_manager/mcs/candidate.py:66-68`) and differs from Pipeline 1's MPAN-only rule; do not change either without explicit validation. Since 2026-12-10 (approved by user, review builds only) Policy B applies to Heat Pump only: the Data Manager Solar PV series counts installations of 4 kW or less (MCS Total Installed Capacity and LCT Generation_Rating, both kW) = MCS ≤ 4 kW + LCT Register additions ≤ 4 kW. LCT solar ≤4 kW removed if its valid MPAN has any MCS solar record; otherwise (fallback b, approved by user 2026-12-14) removed if it matches one-to-one (same postcode, ≤183 days, capacity ratio 0.5–2.0 when known) an MCS solar record with an unusable MPAN (`solar-le4-mpan/2`); fallback considers LCT records of any size (Sentinel 2026-12-14: more accurate). DFES ≤ 4 kW band reference only; G98 / G99 diagnostic only (`data_manager/mcs/connection.py`).
 
 ## Validation & Testing
 
