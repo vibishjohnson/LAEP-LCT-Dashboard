@@ -97,6 +97,60 @@ def ev_variance_caveat(c1_minus_dfes0, where="UKPN"):
             "a pure growth comparison; where negative, further.")
 
 
+# ------------------------------------------------------------------ viewer-facing wording
+# Approved presentation change (user 2026-12-14): the page shows plain English, without internal method names, ids or
+# jargon. The technical constants above are unchanged (they stay in the embedded accuracy data, the build manifest and
+# the analyst documents); the page reads these from its metadata (__REVIEW_META.text). Wording only: no figure changes.
+PLAIN_KEY = {
+    "dfes": "DFES 2026 – UKPN Distribution Future Energy Scenarios, Holistic Transition, including LAEP and tRESP inputs.",
+    "ht": "HT – Holistic Transition with LAEP inputs (November 2025).",
+    "htb": "HTB – Holistic Transition without LAEP or tRESP inputs (November 2025).",
+    "smmt": ("Estimate – monthly estimate between quarterly DfT releases, based on national new-vehicle registrations (SMMT); "
+             "not a final figure."),
+    "sens": ("ED3 sensitivity – sensitivity submitted for the ED3 business plan (heat pumps: 45% of DFES annual additions; "
+             "electric vehicles: uptake delayed by two years); not a DFES scenario."),
+}
+PLAIN_ACTUAL = {
+    "EV Vehicles": "Actual – electric vehicles registered in the area (DfT vehicle licensing statistics), excluding buses and lorries.",
+    "Heat Pump": ("Actual – heat pump installations (MCS certificates plus additional DNO connection notifications), added to the DFES "
+                  "31 March 2025 figure. Recent months are provisional."),
+    "Solar PV": ("Actual – Solar PV installations of 4 kW or less (MCS certificates plus additional DNO connection notifications, "
+                 "duplicates removed)."),
+    "EV Chargers": "Actual – home EV chargers notified to UK Power Networks.",
+}
+PLAIN_ALIGN_NOTE = ("HT and HTB are drawn from the DFES 31 March 2025 figure for the area, each with its own growth since then; DFES and "
+                    "the ED3 sensitivity are as published.")
+PLAIN_EV_NOTE = ("The line starts at the DFES 31 March 2025 figure; the step to June 2025 includes the difference between DFES and the "
+                 "DfT count at that date ({c1_minus_dfes} here).")
+PLAIN_EV_HT_PUBLISHED = "HT and HTB are shown as published in this view."
+PLAIN_EV_NO_DFES_NOTE = ("There is no DFES 31 March 2025 figure for this area, so the line starts at the first DfT count; HT and HTB "
+                         "are not shown and there is no accuracy comparison.")
+PLAIN_EV_GROWTH_NOTE = ("Growth since 31 March 2025 and the step to June 2025 include the difference between DFES and the DfT count at "
+                        "that date ({c1_minus_dfes}).")
+PLAIN_EXCLUDED = {"Hounslow LAEP": "forecast and actual geographies differ for this LAEP; shown for information and left out of the counts"}
+
+
+def plain_ev_variance_caveat(c1_minus_dfes0, where="UKPN Total"):
+    """Viewer wording of ev_variance_caveat (same value, same sign convention: DfT count minus DFES at 31 March 2025)."""
+    val = f"{where} {fmt_signed(c1_minus_dfes0)}" if not (c1_minus_dfes0 is None or pd.isna(c1_minus_dfes0)) else f"{where}: not available"
+    return (f"Electric vehicle differences include the gap between the DfT count and DFES at 31 March 2025 ({val}); where positive, "
+            "forecasts look closer to actuals than growth alone would suggest; where negative, further.")
+
+
+def plain_text(acc):
+    """Everything the page shows from this module, in viewer wording ({"key", "actual", notes, per-LAEP caveats, exclusions})."""
+    rows = (acc.get("overview") or {}).get("ev", {}).get("rows") or []
+    excl = {}
+    for t in ("ev", "hp"):
+        for n, why in ((acc.get("overview") or {}).get(t, {}).get("excluded") or {}).items():
+            excl[n] = PLAIN_EXCLUDED.get(n, why)
+    return {"key": dict(PLAIN_KEY), "actual": dict(PLAIN_ACTUAL), "align_note": PLAIN_ALIGN_NOTE, "ev_note": PLAIN_EV_NOTE,
+            "ev_ht_published": PLAIN_EV_HT_PUBLISHED, "ev_no_dfes_note": PLAIN_EV_NO_DFES_NOTE,
+            "ev_growth_note": PLAIN_EV_GROWTH_NOTE, "excluded": excl,
+            "ev_variance_caveat": plain_ev_variance_caveat((acc.get("constants") or {}).get("ukpn_ev_c1_minus_dfes0"), "UKPN Total"),
+            "laep_ev_caveat": {r["laep"]: plain_ev_variance_caveat(r.get("c1_minus_dfes0"), r["laep"]) for r in rows if r.get("ev_caveat")}}
+
+
 class NoBaseline(ValueError):
     """No DFES 31 March 2025 value (missing or zero) or no own t0 value for a geography: the series is not rebased or plotted."""
 

@@ -335,20 +335,27 @@ def test_version_and_page_anchors_found_once_in_the_reviewed_presentation_page()
     eol = "\r\n" if "\r\n" in page else "\n"
     for o, _ in RB.PAGE_REPLACEMENTS + RB._hp_page_replacements() + RB._solar_page_replacements():
         assert page.count(o.replace("\n", eol)) == 1, o[:80]
-    meta = {"built_at": "t", "vintage_line": "v", "laep_coverage": "62 local authorities & more"}
+    meta = {"built_at": "t", "laep_coverage": "62 local authorities & more",
+            "header": {"title": RB.PAGE_TITLE, "updated": "14 December 2026", "latest": "Heat pumps and solar PV to October 2026 · EV chargers to November 2026"}}
     out = RB._transform(page, "{}", "{}", meta, os.path.join(REPO, "review_build", "vendor"))
     assert "62 local authorities &amp; more" in out and "__LAEP_COVERAGE__" not in out and 'id="reviewTabs"' in out and 'id="reviewBasis"' in out
     assert "yAxisTitle = 'Count';" in out and "Count (units in legend" not in out
+    # approved presentation change (2026-12-14): header and footer of the viewer edition, no test banner
+    assert f"<title>{RB.PAGE_TITLE}</title>" in out and f"<h1>{RB.PAGE_TITLE}</h1>" in out and "Updated 14 December 2026</p>" in out
+    assert "Latest data: Heat pumps and solar PV to October 2026 · EV chargers to November 2026</p>" in out
+    assert "Prepared by UK Power Networks" in out and "Sources and methodology: see accompanying notes" in out
+    assert 'id="reviewBanner"' not in out and "INTERNAL UKPN TEST BUILD" not in out and "reviewVintages" not in out and "__DENY__" not in out
     # Review v1.9 (approved by user 2026-12-10): Solar PV labels in kW, <= 4 kW, MCS + LCT additions; no kWp / DC / AC / G98 / 4-150 kW wording
     sol = out[out.index("} else if (currentTech === 'Solar PV') {"):]
     assert "name: 'Solar PV ≤4 kW installations: capacity added (kW; MCS + LCT Register additions)'," in out
     assert "label: 'Solar PV Capacity Added'," in out and "label: 'Composition'," in out and "label: 'MCS Capacity Added'," not in out
-    chk = out.replace(RB.SELFTEST_JS.replace("\n", eol), "")       # the self-test's own patterns name the old wording
+    chk = out.replace(RB.SELFTEST_JS.replace("__DENY__", json.dumps(RB.DENYLIST + RB.JARGON)).replace("\n", eol), "")   # the self-test's own patterns name the old wording
     for w in ("kWp", "MWp", "kW AC", "domestic rooftop", "Domestic Rooftop", "different population", "4–150 kW band", "Additional LCT Register G98"):
         assert w not in chk, w
-        # Review v1.9.1 (approved by user 2026-12-14, fallback b): the Solar PV caveat and selector text name the unusable-MPAN match
-        assert out.count("match to an MCS solar record with an unusable MPAN (one MCS record removes at most one)") == 1
-        assert "excluding postcode, date and capacity matches (one-to-one) to MCS solar records with unusable MPANs" in out
+        # Review v1.9.1 (approved by user 2026-12-14, fallback b): the Solar PV caveat and note name the unusable-meter-number match
+        # (viewer wording since the presentation change of 2026-12-14)
+        assert out.count("where the MCS meter number is unusable, by postcode, date and capacity, one for one") == 1
+        assert "or by postcode, date and capacity where the MCS meter number is unusable" in out
         assert "existing postcode match is used as well" not in out
     assert sol
 
@@ -478,16 +485,18 @@ console.log(JSON.stringify({stock: reviewEvActualHover(xs, rb, 'stockChart'), cu
   nullAnn: reviewEvStepAnnotation({x: xs, y: [1, 2, 3]}, null), fq: reviewEvFirstQ(54475), fqn: reviewEvFirstQ(null)}));
 """)
     o = json.loads(subprocess.run([NODE], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout)   # stdin: keeps non-ASCII intact on Windows
-    inc = "first-quarter change includes the C1 − DFES difference at 31 March 2025 (+54,475)"
+    # viewer wording (approved presentation change 2026-12-14): "DfT count" instead of C1, same value and sign
+    inc = "the step to June 2025 includes the difference between DFES and the DfT count at 31 March 2025 (+54,475)"
     assert o["fq"] == inc and "not available" in o["fqn"]
-    assert "DFES 31 Mar 2025 start" in o["stock"][0] and "716,342" in o["stock"][0] and "C1 − DFES +54,475" in o["stock"][0]
-    assert "published C1" in o["stock"][1] and inc in o["stock"][1]
-    assert "C1 − DFES" not in o["stock"][2] and "published C1" in o["stock"][2]
+    assert "starts at the DFES 31 Mar 2025 figure" in o["stock"][0] and "716,342" in o["stock"][0] and "difference +54,475" in o["stock"][0]
+    assert "DfT count" in o["stock"][1] and inc in o["stock"][1]
+    assert "difference" not in o["stock"][2] and o["stock"][2] == "DfT count (excl. buses and lorries)"
     assert all(inc in t for t in o["cum"][1:])
-    assert inc in o["q"][0] and "C1 − DFES" not in o["q"][1]
+    assert inc in o["q"][0] and "difference" not in o["q"][1]
     assert "(−1,200)" in o["neg"][0]
     assert "not available" in o["none"][1] and "DFES–C1" not in json.dumps(o, ensure_ascii=False)
-    assert o["ann"]["x"] == "2025-06-01" and o["ann"]["y"] == 700000 and o["ann"]["text"] == "first-quarter change includes the C1 − DFES<br>difference at 31 March 2025 (+54,475)"
+    assert not re.search(r"\bC1\b", json.dumps(o, ensure_ascii=False))
+    assert o["ann"]["x"] == "2025-06-01" and o["ann"]["y"] == 700000 and o["ann"]["text"] == "step to June 2025 includes the difference<br>between DFES and the DfT count (+54,475)"
     assert o["noAnn"] is None and o["nullAnn"] is None
 
 
@@ -547,9 +556,9 @@ def test_hp_no_baseline_cards_keep_the_provisional_fy_installations_kpi():
 
 def _caveats_js(src, rb, stock_text):
     """Runs the page's reviewRebaseCaveats against stub chart-note elements (no DOM)."""
-    acc = {"constants": {"ev_note": RA.EV_NOTE, "ev_no_dfes_note": RA.EV_NO_DFES_NOTE, "ev_growth_note": RA.EV_GROWTH_NOTE,
-                         "ev_note_ht_published": RA.EV_NOTE_HT_PUBLISHED, "rebase_note": RA.REBASE_NOTE}}
-    js = (f"const REVIEW_ACC = {json.dumps(acc)}; let currentTech = 'EV Vehicles', currentGeographyLevel = 'LA'; const window = {{ __reviewRebase: {json.dumps(rb)} }};\n"
+    txt = {"ev_note": RA.PLAIN_EV_NOTE, "ev_no_dfes_note": RA.PLAIN_EV_NO_DFES_NOTE, "ev_growth_note": RA.PLAIN_EV_GROWTH_NOTE,
+           "ev_ht_published": RA.PLAIN_EV_HT_PUBLISHED, "align_note": RA.PLAIN_ALIGN_NOTE}
+    js = (f"const REVIEW_TXT = {json.dumps(txt)}; let currentTech = 'EV Vehicles', currentGeographyLevel = 'LA'; const window = {{ __reviewRebase: {json.dumps(rb)} }};\n"
           + "const els = { stockCaveat: { textContent: %s }, monthlyCaveat: { textContent: '' }, evCumulativeCaveat: { textContent: '' } };\n" % json.dumps(stock_text)
           + "const document = { getElementById: id => els[id] || null };\n"
           + "\n".join(_js_function(src, f) for f in ("reviewSigned", "reviewEvC1Text", "reviewEvNote", "reviewRebaseCaveats"))
@@ -564,7 +573,19 @@ def test_no_baseline_stock_note_says_there_is_no_march_2025_point():
     base = ("All points, including March 2025, are calculated quarter-end EV stock estimates. DFES and UKPN lines are independent monthly "
             "interpolated stock trajectories and are not rebased to actuals. Shown to the latest actual observation (2026-06).")
     t = _caveats_js(RB.REVIEW_JS, {"applied": True, "noBaseline": True, "dfes0": 0, "a0": 658, "c1d": None}, base)
-    assert t.startswith(RA.EV_NO_DFES_NOTE) and "including March 2025" not in t and "There is no 31 March 2025 point" in t
+    assert t.startswith(RA.PLAIN_EV_NO_DFES_NOTE) and "including March 2025" not in t and "There is no 31 March 2025 point" in t
+    assert "Shown to the latest DfT quarter (June 2026)." in t and not re.search(r"\bC1\b|rebased", t)
+
+
+@pytest.mark.skipif(not NODE, reason="node not available")
+def test_ev_stock_note_in_viewer_wording_carries_the_area_value():
+    """Approved presentation change (2026-12-14): the EV chart notes use the plain wording with this area's DfT − DFES value."""
+    base = ("March 2025 is the selected network area's DFES stock (an opening anchor, not a DVLA-observed value); later points are calculated "
+            "quarter-end EV stock estimates. DFES and UKPN lines are independent monthly interpolated stock trajectories and are not rebased to "
+            "actuals. Shown to the latest actual observation (2026-06).")
+    t = _caveats_js(RB.REVIEW_JS, {"applied": True, "noBaseline": False, "dfes0": 661867, "a0": 716342, "c1d": 54475, "ht0": 1, "htb0": 2}, base)
+    assert t.startswith(RA.PLAIN_EV_NOTE.replace("{c1_minus_dfes}", "+54,475")) and RA.PLAIN_ALIGN_NOTE in t
+    assert "Later points are DfT quarterly counts." in t and "DVLA" not in t and not re.search(r"\bC1\b|rebased", t)
 
 
 def test_docs_typographic_minus_and_starting_point_wording():
@@ -588,10 +609,125 @@ const names = ['Estimated EV stock', 'DFES', 'UKPN — Holistic Transition befor
   'HT — Holistic Transition with LAEP, pre-tRESP — BEV', 'HTB — Holistic Transition before LAEP and tRESP — BEV', 'Original DFES 2026 Holistic Transition — BEV',
   'DFES 2026 HT, rooftop ≤4 kW band (reference only)', 'Solar PV ≤4 kW installations: capacity added (kW; MCS + LCT Register additions)',
   'Solar PV ≤4 kW installations: cumulative capacity added since 1 April 2025 (kW; MCS + LCT Register additions)', 'Public charge-point DEVICES first listed on ZapMap (not installation dates)',
-  'Charger notifications, non-domestic or unknown property (separate)', 'Domestic charger notifications (LCT Register, Connected; deduplicated)'];
+  'Charger notifications, non-domestic or unknown property (separate)', 'Domestic charger notifications (LCT Register, Connected; deduplicated)',
+  'HT — Holistic Transition with LAEP inputs — BEV', 'HTB — Holistic Transition without LAEP or tRESP inputs — BEV',
+  'Public charging devices first listed on ZapMap (not installation dates)', 'Public charging connectors first listed on ZapMap',
+  'Vehicle-to-grid (two-way) charger notifications (separate)'];
 console.log(JSON.stringify(names.map(n => reviewShort(n)[0])));
 """
     out = json.loads(subprocess.run([NODE, "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout)
-    assert out == ["Actual", "DFES 2026", "HT", "HTB", "SMMT nowcast", "ED3 sensitivity", "Actual", "DFES 2026", "HT", "HTB", "HT", "HTB", "DFES 2026",
-                   "DFES 2026 ≤4 kW (ref.)", "Actual (≤4 kW)", "Actual (≤4 kW)", "Public devices", "Non-domestic / unknown", "Actual (domestic)"]
+    assert out == ["Actual", "DFES 2026", "HT", "HTB", "Estimate", "ED3 sensitivity", "Actual", "DFES 2026", "HT", "HTB", "HT", "HTB", "DFES 2026",
+                   "DFES 2026 ≤4 kW (ref.)", "Actual (≤4 kW)", "Actual (≤4 kW)", "Public devices", "Non-domestic / unknown", "Actual (home)",
+                   "HT", "HTB", "Public devices", "Public connectors", "Vehicle-to-grid"]
     assert all(len(n) <= 32 for n in out)
+
+
+# ------------------------------------------------------------------ approved presentation change (user 2026-12-14): viewer edition
+def _deny(text):
+    return [t for t, _ in RB.deny_hits(text)]
+
+
+def test_denylist_is_word_boundary_aware_and_complete():
+    want = ["C1", "Policy B", "MCS_IMPORT", "VEH01", "EVBT", "candidate", "review build", "Review v", "NOT LIVE", "seal", "SHA-256", "MCSC-", "EVCC-"]
+    assert [d[0] for d in RB.DENYLIST] == want
+    for s, term in (("published C1 stock", "C1"), ("Policy B rows", "Policy B"), ("LCT MCS_IMPORT rows", "MCS_IMPORT"), ("DfT VEH0142 shares", "VEH01"),
+                    ("split EVBT-202606-f9", "EVBT"), ("sealed candidate", "candidate"), ("an internal review build", "review build"),
+                    ("Review v1.9.1", "Review v"), ("TEST BUILD — NOT LIVE", "NOT LIVE"), ("seal 740d82", "seal"), ("SHA-256 abc", "SHA-256"),
+                    ("MCSC-2024-04", "MCSC-"), ("EVCC-2025-04", "EVCC-")):
+        assert term in _deny(s), (s, term)
+    # word boundaries: no hits inside other words or codes
+    for s in ("E0C1 C10 AC1 C1D", "Policy Brief", "LAEP accuracy overview", "reviewer", "sealing", "Hounslow LAEP"):
+        assert not _deny(s), (s, _deny(s))
+    assert _deny("sealed") == ["seal"] and _deny("seals") == ["seal"] and _deny("C1.") == ["C1"] and _deny("(C1)") == ["C1"]
+
+
+def test_viewer_wording_constants_have_no_internal_terms():
+    import json as _j
+    txt = RA.plain_text({"constants": {"ukpn_ev_c1_minus_dfes0": 54475.0},
+                         "overview": {"ev": {"rows": [{"laep": "Essex LAEP", "c1_minus_dfes0": -1234.4, "ev_caveat": "x"}], "excluded": {"Hounslow LAEP": "y"}},
+                                      "hp": {"rows": [], "excluded": {"Hounslow LAEP": "y"}}}})
+    flat = _j.dumps(txt, ensure_ascii=False)
+    assert not RB.deny_hits(flat) and not RB.deny_hits(RB.HP_FY_PROVISIONAL_PLAIN)
+    assert txt["ev_variance_caveat"].count("(UKPN Total +54,475)") == 1 and txt["laep_ev_caveat"]["Essex LAEP"].count("(Essex LAEP −1,234)") == 1
+    assert txt["excluded"]["Hounslow LAEP"].startswith("forecast and actual geographies differ for this LAEP")
+    assert txt["key"]["smmt"].startswith("Estimate – monthly estimate between quarterly DfT releases")
+    assert txt["actual"]["EV Vehicles"] == ("Actual – electric vehicles registered in the area (DfT vehicle licensing statistics), excluding buses "
+                                            "and lorries.")
+    assert RA.PLAIN_EV_NOTE.replace("{c1_minus_dfes}", "+54,475") == (
+        "The line starts at the DFES 31 March 2025 figure; the step to June 2025 includes the difference between DFES and the DfT count at "
+        "that date (+54,475 here).")
+    # the technical constants are unchanged (they stay in the embedded accuracy data and the analyst documents)
+    assert RA.EV_NOTE.startswith("EV actuals are the published DfT/C1 stock") and "C1" in RA.KEY["actual"]
+
+
+def test_header_date_latest_data_line_and_file_name():
+    import datetime as _dt
+    utc = _dt.timezone.utc
+    assert RB.long_date(RB.uk_date(_dt.datetime(2026, 12, 14, 15, 23, tzinfo=utc))) == "14 December 2026"
+    assert RB.uk_date(_dt.datetime(2026, 6, 30, 23, 30, tzinfo=utc)).isoformat() == "2026-07-01"        # BST: already 1 July in the UK
+    assert RB.uk_date(_dt.datetime(2026, 12, 31, 23, 30, tzinfo=utc)).isoformat() == "2026-12-31"       # GMT
+    assert RB.output_name(_dt.date(2026, 12, 14)) == "LCT_Dashboard_2026-12-14.html"
+    cut = {"hp_actual": "2026-10", "solar_actual": "2026-10", "chargers_actual": "2026-11", "ev_actual": "2026-06", "ev_nowcast": "2026-08"}
+    assert RB.latest_data_line(cut) == ("Heat pumps and solar PV to October 2026 · EV chargers to November 2026 · "
+                                        "Electric vehicles to June 2026 (estimates to August 2026)")
+    assert RB.latest_data_line(cut, nowcast_shown=False).endswith("Electric vehicles to June 2026")
+    assert RB.latest_data_line(dict(cut, solar_actual="2026-09")).startswith("Heat pumps to October 2026 · Solar PV to September 2026 · ")
+    assert RB.month_ranges(["2026-05", "2025-12", "2026-10", "2025-04", "2025-05", "2025-06"]) == "April–June 2025, December 2025, May 2026 and October 2026"
+    assert RB.month_ranges(["2025-11", "2025-12", "2026-01"]) == "November 2025–January 2026" and RB.month_ranges([]) == ""
+
+
+def test_output_html_prefers_the_manifest_then_the_new_name_then_the_legacy_name(tmp_path):
+    d = tmp_path / "dm_x"
+    d.mkdir()
+    assert RB.output_html(str(d)).endswith("dashboard_review.html")
+    (d / "LCT_Dashboard_2026-12-14.html").write_text("x")
+    assert RB.output_html(str(d)).endswith("LCT_Dashboard_2026-12-14.html")
+    (d / "other.html").write_text("y")
+    (d / "build_manifest.json").write_text(json.dumps({"output": {"file": "other.html"}}))
+    assert RB.output_html(str(d)).endswith("other.html")
+
+
+@pytest.mark.skipif(not NODE, reason="node not available")
+def test_estimate_tick_box_shown_for_electric_vehicles_only():
+    """Approved 2026-12-14: the "Estimate" (SMMT monthly estimate) tick-box and its label are hidden on Heat Pump, Solar PV and
+    EV Chargers and shown on electric vehicles; the page's technology-controls hook applies it on every technology change."""
+    src = RB.REVIEW_JS
+    override = src[src.index("applyTechControls = function () {"):src.index("// ---- A1: visible series key")]
+    assert "reviewApplyEstimateBox();" in override
+    js = "let currentTech;\nconst lab = {style: {display: ''}};\nconst document = {getElementById: id => id === 'showSmmtLabel' ? lab : null};\n" \
+         + _js_function(src, "reviewApplyEstimateBox") + """
+const out = {};
+for (const t of ['EV Vehicles', 'Heat Pump', 'Solar PV', 'EV Chargers', 'EV Vehicles']) { currentTech = t; reviewApplyEstimateBox(); out[t] = lab.style.display; }
+console.log(JSON.stringify(out));
+"""
+    o = json.loads(subprocess.run([NODE], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+    assert o == {"EV Vehicles": "", "Heat Pump": "none", "Solar PV": "none", "EV Chargers": "none"}
+    # the label keeps its id and wording in the page markup, so the tick-box itself is unchanged on electric vehicles
+    assert any('<label id="showSmmtLabel"><input type="checkbox" id="showSmmt" checked> Estimate</label>' in n for _, n in RB.PAGE_REPLACEMENTS)
+
+
+def test_page_static_markup_has_no_internal_wording():
+    """The viewer edition's static markup (outside scripts and styles, incl. tooltips) carries no denylist / jargon term."""
+    from data_manager.mcs import dashboard_patch as DP
+    import html as _h
+    page = DP.patched_dashboard(open(os.path.join(REPO, "dashboard.html"), encoding="utf-8", newline="").read())
+    meta = {"built_at": "t", "laep_coverage": "62 local authorities (districts, unitaries and London boroughs) in 14 LAEPs.",
+            "header": {"title": RB.PAGE_TITLE, "updated": "14 December 2026", "latest": "Heat pumps and solar PV to October 2026"}}
+    out = RB._transform(page, "{}", "{}", meta, os.path.join(REPO, "review_build", "vendor"))
+    body = re.sub(r"<script\b.*?</script>|<style\b.*?</style>|<!--.*?-->", " ", out, flags=re.S | re.I)
+    static = _h.unescape(re.sub(r"<[^>]+>", " ", body)) + " ".join(_h.unescape(a) for a in re.findall(r'\btitle="([^"]*)"', body))
+    assert not RB.deny_hits(static), RB.deny_hits(static)[:5]
+    assert "LSOA (review)" not in static and "Review build only" not in static and "SMMT nowcast" not in static
+
+
+@pytest.mark.skipif(not NODE, reason="node not available")
+def test_page_denylist_scan_flags_internal_terms():
+    """The in-page scan (reviewDenyScan, same patterns as RB.DENYLIST + RB.JARGON) finds planted terms and passes plain text."""
+    src = RB.SELFTEST_JS.replace("__DENY__", json.dumps(RB.DENYLIST + RB.JARGON))
+    js = src[src.index("const REVIEW_DENY = "):src.index("function reviewVisibleText(")] + _js_function(src, "reviewDenyScan") + """
+const bad = reviewDenyScan('EV actual = published C1 stock; sealed candidate MCSC-2024-04 (SHA-256 abc); INTERNAL UKPN TEST BUILD — NOT LIVE; Review v1.9.1; VEH0142; EVBT-1');
+const good = reviewDenyScan('Electric vehicles registered in the area (DfT vehicle licensing statistics), excluding buses and lorries. LAEP accuracy overview. E01000001');
+console.log(JSON.stringify({bad: [...new Set(bad.map(h => h.term))], good}));
+"""
+    o = json.loads(subprocess.run([NODE], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+    assert {"C1", "seal", "candidate", "MCSC-", "SHA-256", "NOT LIVE", "Review v", "VEH01", "EVBT"} <= set(o["bad"]) and o["good"] == []

@@ -559,6 +559,8 @@ def review_builds(repo=REPO):
                     "mcs": (m.get("mcs_candidate") or {}).get("id"), "chargers": (m.get("charger_candidate") or {}).get("id"),
                     "ev_split": (m.get("ev_bodytype") or {}).get("split_id"),
                     "sha256": (m.get("output") or {}).get("sha256", "")[:16], "cutoffs": m.get("cutoffs"),
+                    "file": (m.get("output") or {}).get("file") or "dashboard_review.html",
+                    "updated": (m.get("page") or {}).get("updated"),
                     "data_qa": f"{sum(c['passed'] for c in q['checks'])}/{len(q['checks'])}" if q else "not run",
                     "browser": f"{sum(c['passed'] for c in st.get('checks', []))}/{len(st.get('checks', []))}" if st.get("checks") else "not run"})
     return sorted(out, key=lambda r: r["built_at"] or "", reverse=True)
@@ -740,7 +742,7 @@ def build_review(mcs_id, charger_id, store, repo=REPO, out_dir=None, progress=pr
     progress("review documents")
     DOCS.write(out_dir)
     failed = [c["check"] for c in qa["checks"] if not c["passed"]]
-    return {"out_dir": out_dir, "html": os.path.join(out_dir, "dashboard_review.html"), "sha256": man["output"]["sha256"], "bytes": man["output"]["bytes"],
+    return {"out_dir": out_dir, "html": RB.output_html(out_dir), "file": (man.get("output") or {}).get("file"), "sha256": man["output"]["sha256"], "bytes": man["output"]["bytes"],
             "selection": sel, "data_qa": f"{len(qa['checks']) - len(failed)}/{len(qa['checks'])}", "data_qa_failed": failed,
             "browser_test_command": f'python -m data_manager.review_browser_test "{os.path.relpath(out_dir, repo)}"',
             "browser_tested": False}

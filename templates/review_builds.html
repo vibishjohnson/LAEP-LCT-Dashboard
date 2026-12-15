@@ -65,25 +65,26 @@
 <p class="muted">In review builds only, EV actuals (and the SMMT nowcast, held flat at the latest actual) exclude the buses and HGVs of the selected split;
     forecasts are DFES / NESO as published. The live dashboard is unchanged.</p>
 </div>
-<div class="card"><h2>Build Latest Review Dashboard</h2>
-<p class="muted">Writes a new folder <code>review_build\dm_&lt;timestamp&gt;\</code> (never overwrites), runs the embedded-data QA and writes the review
-    documents. It does not publish, change the live dashboard, release pins or candidates. Only intact, QA-passed candidates built from the current
-    sources, and an intact, QA-passed EV body-type split of the C1 release in force, are accepted.</p>
+<div class="card"><h2>Build dashboard update</h2>
+<p class="muted">Writes a new folder <code>review_build\dm_&lt;timestamp&gt;\</code> (never overwrites) containing the dashboard page
+    <code>LCT_Dashboard_&lt;date&gt;.html</code> (dated the day it is built), runs the embedded-data QA and writes the analyst notes. It does not
+    publish, change the live dashboard, release pins or candidates; promotion and rollback stay disabled. Only intact, QA-passed candidates built
+    from the current sources, and an intact, QA-passed EV body-type split of the C1 release in force, are accepted.</p>
 <form id="bf" onsubmit="return go(event)">
     <p>MCS candidate: <select name="mcs" id="mcs">{% for c in s.candidates.mcs if c.qa_ok and c.intact %}<option value="{{ c.id }}">{{ c.id }} ({{ c.months }}{{ '' if c.current else ', STALE' }})</option>{% endfor %}</select></p>
     <p>Charger candidate: <select name="chg" id="chg">{% for c in s.candidates.chargers if c.qa_ok and c.intact %}<option value="{{ c.id }}">{{ c.id }} ({{ c.months }}{{ '' if c.current else ', STALE' }})</option>{% endfor %}</select></p>
     <p>EV body-type split (buses and HGVs excluded): <select name="evs" id="evs">{% for x in s.ev_splits if x.valid %}<option value="{{ x.id }}">{{ x.id }} ({{ x.periods }})</option>{% endfor %}</select></p>
     <p>Type the MCS candidate id to confirm: <input id="cm" size="40"> &nbsp; Type the charger candidate id: <input id="cc" size="40"></p>
-    <p><label><input type="checkbox" id="ro"> I understand this is an internal review build of unapproved candidates, not a publication.</label></p>
-    <button type="submit">Build Latest Review Dashboard</button>
+    <p><label><input type="checkbox" id="ro"> I have checked the selected data and want to produce a dashboard update</label></p>
+    <button type="submit">Build dashboard update</button>
 </form>
 <pre id="job" class="muted" style="white-space:pre-wrap">{{ job | tojson(indent=1) }}</pre>
 <p class="muted">A successful build is <strong>not</strong> a browser test. To browser-test it (headless Edge, offline), run in the project folder:
     <code>python -m data_manager.review_browser_test review_build\&lt;folder&gt;</code> then <code>python -m data_manager.review_docs review_build\&lt;folder&gt;</code>.</p>
 </div>
-<div class="card"><h2>Review builds</h2>
-<table class="grid"><tr><th>Folder</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>EV split</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th></tr>
-{% for b in s.builds %}<tr><td>{{ b.folder }}</td><td>{{ b.version }}</td><td class="muted">{{ b.built_at }}</td><td class="muted">{{ b.mcs }}</td><td class="muted">{{ b.chargers }}</td>
+<div class="card"><h2>Dashboard builds</h2>
+<table class="grid"><tr><th>Folder</th><th>Page</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>EV split</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th></tr>
+{% for b in s.builds %}<tr><td>{{ b.folder }}</td><td class="muted">{{ b.file }}</td><td>{{ b.version }}</td><td class="muted">{{ b.built_at }}</td><td class="muted">{{ b.mcs }}</td><td class="muted">{{ b.chargers }}</td>
     <td class="muted">{{ b.ev_split or '—' }}</td>
     <td class="muted">{% if b.cutoffs %}HP {{ b.cutoffs.hp_actual }} · PV {{ b.cutoffs.solar_actual }} · EV {{ b.cutoffs.ev_actual }}{% endif %}</td>
     <td>{{ b.data_qa }}</td><td>{{ b.browser }}</td><td class="muted">{{ b.sha256 }}</td></tr>{% endfor %}</table>

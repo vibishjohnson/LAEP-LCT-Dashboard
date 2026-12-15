@@ -64,7 +64,7 @@ def build():
     mcs, chg = (b.get("mcs_candidate") or "").strip(), (b.get("charger_candidate") or "").strip()
     split = (b.get("ev_split") or "").strip() or None
     if not b.get("confirm_review_only") or b.get("confirm_mcs") != mcs or b.get("confirm_chargers") != chg:
-        return jsonify({"ok": False, "error": "confirm the exact candidate versions and that this is an internal review build (not a publication)"}), 400
+        return jsonify({"ok": False, "error": "confirm the exact candidate versions and tick \"I have checked the selected data and want to produce a dashboard update\""}), 400
     store = _store()
     c1ws = _c1_workspace()
     try:

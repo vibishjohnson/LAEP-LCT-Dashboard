@@ -139,9 +139,13 @@ def test_page_anchors_found_once_in_the_reviewed_presentation_page():
 
 
 def test_fy_2025_26_heat_pump_figures_are_labelled_provisional():
-    """D4 (approved 2026-12-08): the page note, the FY KPI unit, the sources table and the in-page self-test use one wording."""
+    """D4 (approved 2026-12-08): the page note, the FY KPI unit, the sources table and the in-page self-test use one wording.
+    Approved presentation change (2026-12-14): the page carries the same label in viewer wording; the analyst documents and the
+    build manifest keep the technical wording."""
     want = "PROVISIONAL: FY 2025/26 heat pump additions may change as later MCS months confirm LCT Register records as MCS duplicates."
     assert RB.HP_FY_PROVISIONAL == want
-    assert f"const REVIEW_HP_PROVISIONAL = '{want}'" in RB.REVIEW_JS and "' + REVIEW_HP_PROVISIONAL + '" in RB.REVIEW_JS
-    assert "(MCS + LCT Register) · PROVISIONAL`" in RB.REVIEW_JS
-    assert want[:-1].replace("/", "\\/") in RB.SELFTEST_JS                    # the self-test regex (escaped slash)
+    plain = RB.HP_FY_PROVISIONAL_PLAIN
+    assert plain.startswith("PROVISIONAL: FY 2025/26 heat pump figures may change") and "LCT Register" not in plain
+    assert f"const REVIEW_HP_PROVISIONAL = '{plain}'" in RB.REVIEW_JS and "' + REVIEW_HP_PROVISIONAL + '" in RB.REVIEW_JS
+    assert "(MCS + DNO notifications) · PROVISIONAL`" in RB.REVIEW_JS and "(MCS + LCT Register) · PROVISIONAL`" not in RB.REVIEW_JS
+    assert plain[:-1].replace("/", "\\/") in RB.SELFTEST_JS                    # the self-test regex (escaped slash)

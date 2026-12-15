@@ -276,10 +276,10 @@ def solar_checks(out_dir, st):
         key = "UKPN" if c["area"] == "UKPN Total" else c["area"]
         mi, li = int(round(fy["mcs_installs"].get(key, 0))), int(round(fy["lct_installs"].get(key, 0)))
         kp = " | ".join(c.get("kpis") or [])
-        if f"{mi + li:,}" not in kp or f"MCS {mi:,} · LCT {li:,}" not in kp:
-            bad.append(f"{c['area']}: KPI cards do not show {mi + li:,} = MCS {mi:,} + LCT {li:,}")
-        if "unusable MPAN" not in (c.get("caveat") or ""):
-            bad.append(f"{c['area']}: chart note does not describe fallback b (unusable MPAN match)")
+        if f"{mi + li:,}" not in kp or f"MCS {mi:,} · DNO {li:,}" not in kp:
+            bad.append(f"{c['area']}: KPI cards do not show {mi + li:,} = MCS {mi:,} + DNO notifications {li:,}")
+        if "unusable" not in (c.get("caveat") or "") or "postcode, date and capacity" not in (c.get("caveat") or ""):
+            bad.append(f"{c['area']}: chart note does not describe the duplicate rule for unusable MCS meter numbers (fallback b)")
         t = next((t for t in ((c.get("raw") or {}).get("stockChart") or []) if str(t.get("name", "")).startswith("Solar PV ≤4 kW")), None)
         comp, xs = (t or {}).get("comp") or [], [x[:7] for x in (t or {}).get("x") or []]
         i = xs.index("2026-03") if "2026-03" in xs and xs[0] == "2025-04" else None      # cumulative composition since 1 April 2025
@@ -341,7 +341,8 @@ def main():
         pass
     EDGE = sys.argv[sys.argv.index("--browser") + 1] if "--browser" in sys.argv else r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
     HERE = tempfile.mkdtemp(prefix="review-browser-")
-    HTML = os.path.join(os.path.abspath(sys.argv[1]), "dashboard_review.html")
+    from data_manager import review_build as RB
+    HTML = RB.output_html(os.path.abspath(sys.argv[1]))
     OUTD = os.path.join(os.path.abspath(sys.argv[1]), "browser_test")
     os.makedirs(OUTD, exist_ok=True)
     URL = "file:///" + HTML.replace("\\", "/").replace(" ", "%20")
@@ -384,6 +385,23 @@ def main():
                  ("Solar PV|Network|UKPN Total", "18_solar_ukpn_long_term"), ("EV Vehicles|LA|E07000202", "19_ev_ipswich_long_term_and_delay"),
                  ("EV Chargers|Network|UKPN Total", "20_ev_chargers_no_long_term")]
         results["screenshots"] = []
+        deny_views = []          # runner's own denylist scan (Python regex on the page's visible text, incl. tooltips / legends / hovers)
+
+        def deny_scan(view):
+            vis = evaluate(ws, "reviewVisibleText()") or ""
+            deny_views.append({"view": view, "chars": len(vis), "hits": [{"term": t, "context": c} for t, c in RB.deny_hits(vis)][:10]})
+        # header close-up (title, update date, latest-data line) at a normal desktop size
+        ws.send("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+        ws.send("Page.navigate", url="about:blank")
+        time.sleep(0.5)
+        ws.send("Page.navigate", url=URL + "#shot=" + "Heat Pump|Network|UKPN Total".replace(" ", "%20"))
+        time.sleep(1)
+        ok, _ = wait_for(ws, "document.title === 'SHOT READY'", 300)
+        time.sleep(2)
+        evaluate(ws, "window.scrollTo(0, 0); true")
+        err = shot(ws, os.path.join(OUTD, "00_header.png"))
+        results["header_text"] = evaluate(ws, "document.querySelector('header') ? document.querySelector('header').innerText : null")
+        results["screenshots"].append({"view": "Header (Heat Pump, UKPN Total)", "file": "00_header.png", "ready": bool(ok), "kpis": [], "error": err})
         ws.send("Emulation.setDeviceMetricsOverride", width=1440, height=4300, deviceScaleFactor=1, mobile=False)   # tall enough for the v1.3 long-term and sensitivity charts
         for spec, name in shots:
             ws.send("Page.navigate", url="about:blank")          # full reload for every view (a hash change alone does not reload)
@@ -394,7 +412,9 @@ def main():
             time.sleep(3)
             err = shot(ws, os.path.join(OUTD, name + ".png"))
             kp = evaluate(ws, "Array.from(document.querySelectorAll('#kpis .kpi-card')).map(c => c.innerText.replace(/\\s+/g,' ').trim())")
-            results["screenshots"].append({"view": spec, "file": name + ".png", "ready": bool(ok), "kpis": kp, "error": err})
+            est = evaluate(ws, "(() => { const l = document.getElementById('showSmmtLabel'); return !!l && l.offsetParent !== null && getComputedStyle(l).display !== 'none'; })()")
+            deny_scan(spec)
+            results["screenshots"].append({"view": spec, "file": name + ".png", "ready": bool(ok), "kpis": kp, "estimate_box_visible": est, "error": err})
         # v1.7 LAEP accuracy overview tab (EV and Heat Pump)
         for t in ("ev", "hp"):
             ws.send("Page.navigate", url="about:blank")
@@ -405,7 +425,28 @@ def main():
             evaluate(ws, f"reviewOvTech = '{t}'; reviewShowTab('overview'); window.scrollTo(0, 0); true")
             time.sleep(1.5)
             err = shot(ws, os.path.join(OUTD, f"21_laep_overview_{t}.png"))
+            deny_scan(f"LAEP accuracy overview ({t.upper()})")
             results["screenshots"].append({"view": f"LAEP accuracy overview ({t.upper()})", "file": f"21_laep_overview_{t}.png", "ready": bool(ok), "kpis": [], "error": err})
+        results["deny_scan"] = deny_views
+        if results.get("selftest"):
+            # approved 2026-12-14: the "Estimate" tick-box is for electric vehicles only (runner's own DOM reading of every screenshot view after a full reload)
+            sv = [s for s in results["screenshots"] if "|" in s["view"]]
+            bad_e = [f"{s['view']}: {'visible' if s.get('estimate_box_visible') else 'hidden'}" for s in sv
+                     if bool(s.get("estimate_box_visible")) != s["view"].startswith("EV Vehicles|")]
+            techs = {s["view"].split("|")[0] for s in sv}
+            results["selftest"]["checks"].append({"check": "[runner] \"Estimate\" tick-box visible on every electric-vehicle view and hidden on every Heat Pump, Solar PV and EV Chargers view (screenshot views, full reload each)",
+                                                  "passed": {"EV Vehicles", "Heat Pump", "Solar PV", "EV Chargers"} <= techs and not bad_e, "views": len(sv), "mismatches": bad_e[:10]})
+        if results.get("selftest"):
+            dh = [f"{v['view']}: {h['term']} …{h['context']}…" for v in deny_views for h in v["hits"]]
+            results["selftest"]["checks"].append({"check": f"[runner] visible text (page text, tooltips, options, legends, hovers, annotations, axis titles) of {len(deny_views)} views "
+                                                           f"incl. the LAEP overview contains none of: {', '.join(t for t, _, _ in RB.DENYLIST + RB.JARGON)} (Python regex, independent of the page's own scan)",
+                                                  "passed": len(deny_views) >= 20 and all(v["chars"] > 500 for v in deny_views) and not dh, "views": len(deny_views), "mismatches": dh[:10]})
+            hd = results.get("header_text") or ""
+            bm_ = json.load(open(os.path.join(os.path.abspath(sys.argv[1]), "build_manifest.json"), encoding="utf-8"))
+            pg = bm_.get("page") or {}
+            results["selftest"]["checks"].append({"check": "[runner] header shows the title, \"Updated <date>\" and \"Latest data\" line recorded in build_manifest.json",
+                                                  "passed": bool(pg) and pg.get("title", "?") in hd and f"Updated {pg.get('updated')}" in hd and f"Latest data: {pg.get('latest_data')}" in hd,
+                                                  "header": hd})
         # v1.7 A2: legend / axis overlap check at 1366 x 768, 1920 x 1080 and 125% zoom (Plotly's rendered DOM boxes) with screenshots
         results["layout"] = layout_checks(ws, URL, OUTD)
         bad_l = [f"{r['viewport']} {r['view']}: " + "; ".join(f"{c['id']} {c['overlaps'] or ('in-plot title' if c.get('inPlotTitle') else '')}" for c in r["charts"] if not c["ok"] or c.get("inPlotTitle"))

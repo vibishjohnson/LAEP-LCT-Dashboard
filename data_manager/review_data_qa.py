@@ -29,7 +29,9 @@ def run(out_dir):
     from data_manager.mcs.store import Store
     sha = lambda b: hashlib.sha256(b).hexdigest()
     bm = json.load(open(os.path.join(out_dir, "build_manifest.json"), encoding="utf-8"))
-    page = open(os.path.join(out_dir, "dashboard_review.html"), encoding="utf-8").read()
+    from data_manager import review_build as RB
+    html_path = RB.output_html(out_dir)
+    page = open(html_path, encoding="utf-8").read()
     data = json.loads(re.search(r"const __REVIEW_DATA = (\{.*?\});\n", page, re.S).group(1))
     X = json.loads(re.search(r"const __REVIEW_X = (\{.*?\});\n", page, re.S).group(1))
     files = {k: gzip.decompress(base64.b64decode(v)) for k, v in data.items()}
@@ -130,8 +132,10 @@ def run(out_dir):
               and "r.actual_install_count = reb(" not in page and "num(r.smmt) + info.offset" not in page and "num(r.smmt) + info.c1d" not in page
               and all("2025-03" not in (f_.get("actual") or {}) and "c1_2025_03" in f_
                       for a_ in (page_meta_x.get("expected") or {"": {"": {}}}).values() for f_ in a_.values()))
-        check("EV body-type split source disclosed (VEH0142 source, latest quarter, carried-forward periods) in the page note data",
-              page_meta_x.get("source") == bm["ev_bodytype"].get("source") and "VEH0142" in (page_meta_x.get("source") or ""), page_meta_x.get("source", ""))
+        check("EV body-type split provenance (VEH0142 source, latest quarter, carried-forward periods) recorded in build_manifest.json for analysts; "
+              "the page metadata carries no split id, seal or source text (approved presentation change 2026-12-14)",
+              "VEH0142" in (bm["ev_bodytype"].get("source") or "") and not any(k in page_meta_x for k in ("split_id", "seal", "source")),
+              bm["ev_bodytype"].get("source", ""))
     # Heat Pump monthly forecasts: re-interpolated linearly in the review build (live files unchanged)
     hp_tot = {}
     for lvl, geo_col in (("dno", "DNO"), ("la", "LAD22CD"), ("laep", "LAEP")):
@@ -371,7 +375,7 @@ def run(out_dir):
                     if r.get("review_position") is not None and r.get("dfes_opening") is not None else f"{g} {r['anchor_date']}: DFES {r.get('dfes_opening')}, review position n/a"
                     for g, rs in ld.items() for r in rs) or "single financial year: no later openings")
     shell = re.sub(r"const __REVIEW_DATA = \{.*?\};\n", "", page, flags=re.S)
-    shell = re.sub(r"// -+ REVIEW BUILD self-test.*?async function reviewShot", "", shell, flags=re.S)   # the self-test's own search patterns
+    shell = re.sub(r"// -+ (?:REVIEW BUILD self-test|visible-text denylist).*?async function reviewShot", "", shell, flags=re.S)   # the self-test's own search patterns
     old = re.compile(r"domestic and commercial|domestic \+ commercial|I&C|mixed coverage|lack DFES|LSOAs missing|LSOAs lack|partial opening|Not like-for-like|"
                      r"no local DFES opening|all heat pumps \(", re.I)
     hits = sorted(set(m.group(0) for m in old.finditer(shell)))
@@ -441,6 +445,7 @@ def run(out_dir):
     check("No record-level or personal fields embedded", not any(pers.search(files[f].decode("utf-8", "ignore").split("\n")[0]) for f in files),
           "column headers of every embedded file checked")
     check("No external script or stylesheet URLs in the page", not re.search(r'<script[^>]+src=|<link[^>]+href="https?:', page))
+    presentation_qa(page, page_meta, bm, cut, files, html_path, check)
     acc_res = accuracy_qa(files, X, net, check)
     res = {"checks": Q, "fy_2025_26_ukpn": fy_tot, "accuracy": acc_res, "solar_le4": solar_res,
            "later_fy_ukpn": {t: {f"FY {y}/{str(y + 1)[2:]}": float(g_.actual_install_count.sum())
@@ -455,6 +460,63 @@ def run(out_dir):
            "embedded_files": {k: {"bytes": len(v), "sha256": sha(v)} for k, v in files.items()}}
     json.dump(res, open(os.path.join(out_dir, "data_qa_results.json"), "w", encoding="utf-8"), indent=1, default=str)
     return res
+
+
+def presentation_qa(page, page_meta, bm, cut, files, html_path, check):
+    """Approved presentation change (user 2026-12-14): the page is the viewer edition. Static checks of the packaged HTML (the rendered
+    text of every view is checked by the browser test): header title, "Updated <build date, UK>", "Latest data" line recomputed from the
+    embedded data, file name, no test banner, and no denylist / jargon term in the static markup (outside scripts and styles, including
+    title attributes) or in the viewer wording the page carries in its metadata."""
+    import datetime as dt
+    import html as H
+    from data_manager import review_build as RB
+    built = dt.datetime.strptime(bm["built_at"], "%Y-%m-%d %H:%M UTC").replace(tzinfo=dt.timezone.utc)
+    uk = RB.uk_date(built)
+    evm, smm = json.loads(files[f"{INT}/metadata.json"]), json.loads(files[f"{INT}/smmt_nowcast_manifest.json"])
+    shown = smm.get("baseline_period") == evm.get("latest_actual_period")
+    latest = RB.latest_data_line(cut, shown)
+    def txt(rx):
+        m = re.search(rx, page, re.S)
+        return H.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip() if m else ""
+    h1, upd, lat = txt(r"<h1>(.*?)</h1>"), txt(r'id="lctUpdated">(.*?)</p>'), txt(r'id="lctLatest">(.*?)</p>')
+    title = txt(r"<title>(.*?)</title>")
+    check(f"Header: title \"{RB.PAGE_TITLE}\", \"Updated {RB.long_date(uk)}\" (UK date of the build), latest-data line recomputed from the embedded data; no test banner",
+          h1 == title == RB.PAGE_TITLE and upd == f"Updated {RB.long_date(uk)}" and lat == f"Latest data: {latest}"
+          and 'id="reviewBanner"' not in page and "INTERNAL UKPN TEST BUILD" not in page and page_meta.get("header", {}).get("latest") == latest,
+          f"{h1} | {upd} | {lat}")
+    check("Output file name LCT_Dashboard_<UK build date>.html, as recorded in build_manifest.json",
+          os.path.basename(html_path) == RB.output_name(uk) == (bm.get("output") or {}).get("file"), os.path.basename(html_path))
+    body = re.sub(r"<script\b.*?</script>|<style\b.*?</style>|<!--.*?-->", " ", page, flags=re.S | re.I)
+    attrs = re.findall(r'\b(?:title|placeholder|alt|aria-label)="([^"]*)"', body)
+    static = H.unescape(re.sub(r"<[^>]+>", " ", body)) + "\n" + "\n".join(H.unescape(a) for a in attrs)
+    hits = RB.deny_hits(static)
+    check("Static page text (outside scripts and styles; including title / placeholder attributes) contains no denylist or internal-jargon term",
+          not hits, f"{len(static):,} characters checked; " + ("; ".join(f"{t}: …{c}…" for t, c in hits[:6]) if hits else "none found"))
+
+    def strings(o):
+        if isinstance(o, str):
+            yield o
+        elif isinstance(o, dict):
+            for v in o.values():
+                yield from strings(v)
+        elif isinstance(o, list):
+            for v in o:
+                yield from strings(v)
+    viewer = [page_meta.get("text"), page_meta.get("provisional_text"), page_meta.get("header"), (page_meta.get("ev_exclusion") or {}).get("display_note")]
+    vhits = RB.deny_hits("\n".join(s for v in viewer for s in strings(v)))
+    check("Viewer wording carried in the page metadata (series key, notes, caveats, provisional months, header) contains no denylist or internal-jargon term; "
+          "the page metadata carries no build ids, seals or method version",
+          not vhits and not any(k in page_meta for k in ("rows", "vintage_line", "version")),
+          "; ".join(f"{t}: …{c}…" for t, c in vhits[:6]) if vhits else "none found")
+    # the viewer wording carries the same per-area values as the technical caveats embedded with the accuracy data
+    X = json.loads(re.search(r"const __REVIEW_X = (\{.*?\});\n", page, re.S).group(1))
+    val = lambda s: (re.search(r"\(([^()]*)\); where", s or "") or [None, None])[1]
+    T = page_meta.get("text") or {}
+    rows = [r for r in X["acc"]["overview"]["ev"]["rows"] if r.get("ev_caveat")]
+    bad = [r["laep"] for r in rows if val(r["ev_caveat"]) is None or val(r["ev_caveat"]) != val((T.get("laep_ev_caveat") or {}).get(r["laep"]))]
+    uk_ok = val(X["acc"]["constants"]["ev_variance_caveat"]) is not None and val(X["acc"]["constants"]["ev_variance_caveat"]) == val(T.get("ev_variance_caveat"))
+    check("Viewer EV caveats carry the same DfT − DFES values at 31 March 2025 as the embedded technical caveats (UKPN Total and every EV LAEP row)",
+          uk_ok and rows and not bad, f"UKPN Total ({val(T.get('ev_variance_caveat'))}); {len(rows)} LAEP rows" + (f"; mismatched {bad[:4]}" if bad else ""))
 
 
 def solar_qa(files, X, bm, mman, check, repo=REPO):

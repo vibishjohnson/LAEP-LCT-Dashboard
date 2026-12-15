@@ -1,6 +1,6 @@
 """
-Stakeholder documents for an offline review build, generated from its manifests and QA results (no hand edits):
-README_REVIEW.md, METHODOLOGY_AND_LIMITATIONS.md, QA_REPORT.md, REVIEW_CHECKLIST.md.
+Analyst documents for a dashboard build, generated from its manifests and QA results (no hand edits):
+README.md, METHODOLOGY_AND_LIMITATIONS.md, QA_REPORT.md, REVIEW_CHECKLIST.md (technical detail; the page itself is viewer wording).
 
   python -m data_manager.review_docs <review_dir>
 """
@@ -117,7 +117,10 @@ def write(out_dir):
         for r in ctrl[ctrl.source_year.isin([2024, 2025, 2026, 2030, 2050])].sort_values(["source_year", "building_block_id"]).itertuples())
     # v1.3 long-term trackers and sensitivities: tables straight from the data embedded in the packaged page
     import re
-    page = open(os.path.join(out_dir, "dashboard_review.html"), encoding="utf-8").read()
+    from data_manager.review_build import output_html
+    html_path = output_html(out_dir)
+    html_name = os.path.basename(html_path)
+    page = open(html_path, encoding="utf-8").read()
     cut = bm.get("cutoffs") or {}
     X = json.loads(re.search(r"const __REVIEW_X = (\{.*?\});\n", page, re.S).group(1))
     LT, SN = X.get("lt"), X.get("sens")
@@ -347,26 +350,32 @@ differences and is not a reconciliation. LA / LAEP values: `hp_later_fy_dfes_ope
                   f"Comparison-file copies: EV rows dropped {cmp_txt}.\n\n"
                   f"### SMMT nowcast ({ev_nc.get('state', 'n/a')})\n{ev_nc.get('method', '')}\n\n{ev_table(ev_nc.get('dno_table'), 'nowcast months')}\n") if evb else "_No EV body-type split recorded._\n"
     # ---------------------------------------------------------------- README
-    readme = f"""# Four-technology dashboard — {bm.get('version', 'Review')} — INTERNAL UKPN TEST BUILD — NOT LIVE
+    pg = bm.get("page") or {}
+    readme = f"""# LAEP Low Carbon Technology Dashboard — update of {pg.get('updated', bm['built_at'])} — analyst notes
 
-This is an offline copy for internal stakeholder testing. It is not the published dashboard and it does not approve any methodology
-or publication.
+`{html_name}` is the dashboard as pushed on {pg.get('updated', bm['built_at'])} (header: "Updated {pg.get('updated', '')}";
+latest data: {pg.get('latest_data', 'see build_manifest.json')}). The page carries viewer wording only; the technical detail (method
+versions, candidate ids, seals, hashes) is in this folder's notes and `build_manifest.json`.
+
+**Produced by the LCT Data Manager** (`data_manager.review_build`, method {bm.get('version', '')}) into this new folder. The live repository
+`dashboard.html`, `project/output_processed/**`, release pins and candidates are unchanged (input hashes re-checked after the build:
+`live_inputs_sha256` in `build_manifest.json`). Promotion and rollback stay disabled; this is not a change to the live dashboard.
 
 ## Opening it
-1. Save `dashboard_review.html` ({size_mb:.1f} MB, SHA-256 `{out['sha256'][:16]}...`) to an internal location on your computer.
+1. Save `{html_name}` ({size_mb:.1f} MB, SHA-256 `{out['sha256'][:16]}...`) to an internal location on your computer.
 2. **Double-click it.** It opens in **Microsoft Edge** (tested) or Google Chrome. No internet connection, local server or installation is
    needed: the data and the charting libraries (Plotly 1.58.5, PapaParse 5.4.1) are inside the file, and it makes no network requests.
 3. The first view appears in about 2 seconds. Local authority and LAEP views are prepared in the background (about {round((st.get('preloadMs') or 10000) / 1000)} seconds in testing;
-   the red banner says when they are ready); opening one earlier simply takes a few seconds longer the first time.
-4. Firefox and Safari are not supported for this review (untested).
+   a short line under the header says when they are ready); opening one earlier simply takes a few seconds longer the first time.
+4. Firefox and Safari are not supported (untested).
 
-## Reviewing
-- Choose a technology, then Network (UKPN / EPN / LPN / SPN), Local Authority, LAEP or **LSOA (review)**.
-- The grey "About these figures" note under the KPI cards says exactly what each number counts; legend entries give units and coverage.
-- The red banner shows source vintages; "sources, vintages and how to review" lists provisional months and candidates.
-- Record feedback in `REVIEW_CHECKLIST.md`.
-- The LSOA level is enabled in this review copy only: the live dashboard currently has no LSOA view. EV vehicle data are not available
-  at LSOA (the published C1 release is network / LA / LAEP).
+## Using it
+- Choose a technology, then Network (UKPN / EPN / LPN / SPN), Local Authority, LAEP or LSOA.
+- The grey "About these figures" note under the KPI cards says what each number counts; the series key and hovers describe each line.
+- Provenance (sources, vintages, provisional months with their reasons) is listed below and in `build_manifest.json` (`sources_and_vintages`);
+  the page itself shows only plain-English provisional notes.
+- Record analyst feedback in `REVIEW_CHECKLIST.md`.
+- The LSOA level is not in the live dashboard. EV vehicle data are not available at LSOA (the published C1 release is network / LA / LAEP).
 
 ## Provenance
 - Built {bm['built_at']} with: `{bm['command']}`
@@ -374,8 +383,11 @@ or publication.
 - EV Charger candidate `{cid}` (seal `{bm['charger_candidate']['seal_sha256'][:16]}`, QA {bm['charger_candidate']['qa']['passed']}/{bm['charger_candidate']['qa']['total']})
 - EV body-type split `{evb.get('split_id')}` (seal `{(evb.get('seal_sha256') or '')[:16]}`, QA {evb.get('qa_summary')}): {ev_note}
   {evb.get('source') or ''} {anchor_note}
-- Output `dashboard_review.html` SHA-256 `{out['sha256']}`
+- Output `{html_name}` SHA-256 `{out['sha256']}`
 - Full input and embedded-file hashes: `build_manifest.json`.
+
+## Sources and vintages
+{chr(10).join(f"- **{k}**: {v}" for k, v in (bm.get('sources_and_vintages') or []))}
 
 ## Regenerating after a data refresh
 ```
@@ -386,12 +398,14 @@ python -m data_manager.review_data_qa review_build/<name>
 python -m data_manager.review_browser_test review_build/<name>
 python -m data_manager.review_docs review_build/<name>
 ```
-New MCS months are added through the Data Manager uploader and a new MCS candidate is built there; nothing is edited by hand.
+Or use "Build dashboard update" on the Data Manager's /data-status page. New MCS months are added through the Data Manager uploader and a
+new MCS candidate is built there; nothing is edited by hand.
 
 ## Sharing restrictions
-**Approved internal UK Power Networks distribution only.** The file contains aggregated counts derived from licensed sources (MCS, ZapMap)
-and internal connection notifications (LCT Register), including small-area (LSOA) counts. Do not email it outside UKPN, upload it to external
-services or AI tools, or publish it. It contains no meter numbers, names, addresses or credentials (checked automatically).
+**Approved internal UK Power Networks distribution only** until a publication decision is made. The file contains aggregated counts derived
+from licensed sources (MCS, ZapMap) and internal connection notifications (LCT Register), including small-area (LSOA) counts. Do not email it
+outside UKPN, upload it to external services or AI tools, or publish it. It contains no meter numbers, names, addresses or credentials
+(checked automatically).
 """
     # ---------------------------------------------------------------- METHODOLOGY
     meth = f"""# Methodology, vintages and limitations (review build)
@@ -590,7 +604,7 @@ audience or publish without the separate approvals and licence checks.
                          f"{', '.join('`browser_test/' + f + '`' for f in r.get('screenshots') or [])} |" for r in bt.get("layout") or [])
     qa = f"""# QA report (review build)
 
-Output `dashboard_review.html`: {out['bytes']:,} bytes, SHA-256 `{out['sha256']}`; {bm['embedded_uncompressed_bytes']:,} bytes of data embedded (gzip).
+Output `{html_name}`: {out['bytes']:,} bytes, SHA-256 `{out['sha256']}`; {bm['embedded_uncompressed_bytes']:,} bytes of data embedded (gzip).
 
 ## Source candidates
 - Heat Pump / Solar PV `{mid}`: QA {bm['mcs_candidate']['qa']['passed']}/{bm['mcs_candidate']['qa']['total']}, seal `{bm['mcs_candidate']['seal_sha256']}`
@@ -661,7 +675,8 @@ Heat pump model coverage (source evidence, Phase 21C investigation; no values im
 
 Mark each item Agree / Comment. Note the technology, area and month for anything that looks wrong.
 
-1. [ ] The "INTERNAL UKPN TEST BUILD — NOT LIVE" banner, vintages and provisional months are clear.
+1. [ ] The header ("{pg.get('title', 'LAEP Low Carbon Technology Dashboard')}", "Updated {pg.get('updated', '')}", latest data per technology),
+       the plain-English notes and the provisional notes are clear; no internal wording is visible.
 2. [ ] EV vehicles: C1 actuals and the SMMT provisional nowcast exclude buses and HGVs (lower than the live dashboard by the excluded
        amounts in QA_REPORT.md); forecasts unchanged. The note "{ev_note}" is clear.
 3. [ ] Heat Pump: installations reported as "domestic heat pump installations" (reporting convention); the accuracy cards (actual = DFES
@@ -676,7 +691,7 @@ Mark each item Agree / Comment. Note the technology, area and month for anything
 7. [ ] Spot-check at least one LA, one LAEP and one LSOA you know well.
 7a. [ ] Long-Term Forecast to 2050 (EV, Heat Pump, Solar PV) and the two ED3 submitted sensitivities (Heat Pump 45% of DFES annual additions;
         EV two-year delay) are clear and clearly separate from official DFES scenarios.
-7b. [ ] Review v1.7: short legend names (Actual, DFES 2026, HT, HTB, SMMT nowcast, ED3 sensitivity) with the series key and hover descriptions;
+7b. [ ] Review v1.7: short legend names (Actual, DFES 2026, HT, HTB, Estimate, ED3 sensitivity) with the series key and hover descriptions;
         no legend / axis overlap on your screen (also at 125% zoom); selector tooltips.
 7c. [ ] Review v1.8 / v1.8.1: EV actual = published C1 after a DFES 31 March 2025 start (the first-quarter change includes the C1 − DFES
         difference at 31 March 2025, signed; note, hover and annotation show it per area); HT / HTB start at the DFES 31 March 2025 value ("HT / HTB
@@ -688,7 +703,7 @@ Mark each item Agree / Comment. Note the technology, area and month for anything
        "FY ... to Date" card read clearly (see "Months after March 2026" in METHODOLOGY_AND_LIMITATIONS.md).
 9. [ ] Anything missing that you need before a publication decision.
 """
-    for n, t in (("README_REVIEW.md", readme), ("METHODOLOGY_AND_LIMITATIONS.md", meth), ("QA_REPORT.md", qa), ("REVIEW_CHECKLIST.md", chk)):
+    for n, t in (("README.md", readme), ("METHODOLOGY_AND_LIMITATIONS.md", meth), ("QA_REPORT.md", qa), ("REVIEW_CHECKLIST.md", chk)):
         with open(os.path.join(out_dir, n), "w", encoding="utf-8", newline="\n") as f:
             f.write(t)
 
