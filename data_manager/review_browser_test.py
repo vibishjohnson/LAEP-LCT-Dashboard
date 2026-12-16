@@ -299,6 +299,74 @@ def solar_checks(out_dir, st):
              "cases": n, "cases_latest_month": n_late, "mismatches": bad[:10]}]
 
 
+def ed3_sensitivity_checks(out_dir, st):
+    """Runner checks (approved by user 2026-12-15): the ED3 sensitivity the page PLOTTED = data QA's independent recalculation from the
+    workbooks and lookups/ed3_sensitivity_factors.csv (data_qa_results.json, 'ed3_sensitivity'): the ED3 sensitivity chart at UKPN Total /
+    EPN / LPN / SPN for every HP Type and for EV Type BEV; the monthly overlay on the stock charts = 12 equal steps between those annual values
+    (recomputed here in Python); no ED3 sensitivity for EV Type Total / PHEV."""
+    p = os.path.join(out_dir, "data_qa_results.json")
+    q = (json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}).get("ed3_sensitivity")
+    if not q:
+        return [{"check": "[runner] ED3 sensitivity vs data QA: data_qa_results.json with 'ed3_sensitivity' present", "passed": False}]
+    years = q["years"]
+    near = lambda x, y: x is not None and abs(x - y) <= 1e-6 * max(1.0, abs(y))
+
+    def monthly(annual):           # {'YYYY-MM': value}: exact at 31 March, 12 equal steps in between (independent of the page's JS)
+        out = {}
+        for i, y in enumerate(years):
+            out[f"{y + 1}-03"] = annual[i]
+            if i:
+                for k in range(1, 12):
+                    m = 3 + k
+                    out[f"{y if m <= 12 else y + 1}-{(m - 1) % 12 + 1:02d}"] = annual[i - 1] + (annual[i] - annual[i - 1]) * k / 12
+        return out
+    key = {("Heat Pump", "Total"): "hp", ("Heat Pump", "Domestic"): "hp_domestic", ("Heat Pump", "Hybrid"): "hp_hybrid",
+           ("EV Vehicles", "BEV"): "ev_bev", ("EV Vehicles", "Total"): "ev_total"}
+    orig_key = {"hp": "hp_dfes", "ev_bev": "ev_bev_dfes", "ev_total": "ev_total_dfes"}
+    bad, n_chart, n_month, no_bad, n_ev = [], 0, 0, [], 0
+    for c in st.get("cases") or []:
+        if c.get("missing") or c.get("level") != "Network" or c.get("area") not in q["dno"]:
+            continue
+        k = key.get((c.get("tech"), c.get("subtype") or "Total"))
+        if c.get("tech") == "EV Vehicles" and k is None:
+            if any(t.get("sens") for ts in (c.get("raw") or {}).values() for t in ts) or (c.get("longTerm") or {}).get("sens"):
+                no_bad.append(c["label"])
+            continue
+        if k is None:
+            continue
+        want = q["dno"][c["area"]][k]
+        sens = (c.get("longTerm") or {}).get("sens") or []
+        n_chart += 1
+        n_ev += c.get("tech") == "EV Vehicles"
+        if len(sens) != 2 or len(sens[1]["y"]) != len(years) or not all(near(a, b) for a, b in zip(sens[1]["y"], want)):
+            bad.append(f"{c['label']}: ED3 sensitivity chart")
+        orig = q["dno"][c["area"]][orig_key[k]] if k in orig_key else None
+        if orig is not None and len(sens) == 2 and not all(near(a, b) for a, b in zip(sens[0]["y"], orig)):
+            bad.append(f"{c['label']}: original DFES (LSOA basis)")
+        if c.get("sensOn") is False:
+            continue
+        t = next((t for t in ((c.get("raw") or {}).get("stockChart") or []) if t.get("sens")), None)
+        if t is None:
+            bad.append(f"{c['label']}: no stock-chart overlay")
+            continue
+        mw = monthly(want)
+        for x, v in zip(t["x"], t["y"]):
+            p_ = x[:7]
+            if v is None:
+                if p_ >= "2026-03":
+                    bad.append(f"{c['label']} {p_}: blank overlay")
+                continue
+            n_month += 1
+            if p_ not in mw or not near(v, mw[p_]):
+                bad.append(f"{c['label']} {p_}: page {v} vs {mw.get(p_)}")
+    return [{"check": "[runner] ED3 sensitivity at UKPN Total / EPN / LPN / SPN (heat pumps: Total, heat pumps, hybrids; EV Type BEV and Total: battery-electric "
+                      "cars x effective factor + other battery-electric vehicles and plug-in hybrids as DFES) = data QA's independent recalculation from the DFES "
+                      "workbooks and the supplied factors (annual chart values and original DFES; monthly overlay on the stock chart = 12 equal steps between "
+                      "31 March values, recomputed here)", "passed": n_chart >= 24 and n_ev >= 8 and n_month > 0 and not bad,
+             "chart_cases": n_chart, "ev_cases": n_ev, "overlay_points": n_month, "mismatches": bad[:10]},
+            {"check": "[runner] EV Type PHEV (Network): no ED3 sensitivity traces or chart", "passed": not no_bad, "mismatches": no_bad[:10]}]
+
+
 # A2 legend / axis layout check: viewports (CSS px) and device scale factors; 125% zoom on a 1366 x 768 screen = 1093 x 614 CSS px at 1.25
 LAYOUT_VIEWPORTS = [("1366x768", 1366, 768, 1.0), ("1920x1080", 1920, 1080, 1.0), ("1366x768_zoom125", 1093, 614, 1.25)]
 LAYOUT_VIEWS = [("EV Vehicles|Network|UKPN Total", "ev_ukpn"), ("Heat Pump|Network|UKPN Total", "hp_ukpn"), ("Solar PV|Network|UKPN Total", "solar_ukpn"),
@@ -375,15 +443,18 @@ def main():
             results["selftest"].setdefault("checks", []).extend(ev_exclusion_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
             results["selftest"]["checks"].extend(accuracy_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
             results["selftest"]["checks"].extend(solar_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
+            results["selftest"]["checks"].extend(ed3_sensitivity_checks(os.path.abspath(sys.argv[1]), results["selftest"]))
         json.dump(results, open(os.path.join(OUTD, "browser_test_results.json"), "w"), indent=1, default=str)
         shots = [("Heat Pump|Network|UKPN Total", "01_heat_pump_ukpn"), ("Solar PV|Network|EPN", "02_solar_epn"), ("EV Chargers|Network|LPN", "03_ev_chargers_lpn"),
                  ("EV Vehicles|Network|SPN", "04_ev_spn"), ("Solar PV|LA|E07000202", "05_solar_ipswich"), ("Heat Pump|LAEP|Essex LAEP", "06_hp_essex_laep"),
                  ("EV Chargers|LA|E09000033", "07_ev_chargers_westminster"), ("Heat Pump|LA|E06000061", "08_hp_north_northants_no_dfes_series"), ("Heat Pump|LA|E07000202", "10_hp_ipswich_la"),
                  ("Heat Pump|Network|EPN", "11_hp_epn"), ("Heat Pump|Network|LPN", "12_hp_lpn"), ("Heat Pump|Network|SPN", "13_hp_spn"),
                  ("Heat Pump|LA|E09000006", "14_hp_bromley_la"), ("Heat Pump|LAEP|West London LAEP", "15_hp_west_london_laep"),
-                 ("EV Vehicles|Network|UKPN Total", "16_ev_ukpn_long_term_and_delay"), ("EV Vehicles|Network|EPN", "17_ev_epn_long_term_and_delay"),
-                 ("Solar PV|Network|UKPN Total", "18_solar_ukpn_long_term"), ("EV Vehicles|LA|E07000202", "19_ev_ipswich_long_term_and_delay"),
-                 ("EV Chargers|Network|UKPN Total", "20_ev_chargers_no_long_term")]
+                 ("EV Vehicles|Network|UKPN Total", "16_ev_total_ukpn_ed3_sensitivity"), ("EV Vehicles|Network|EPN", "17_ev_epn_long_term"),
+                 ("Solar PV|Network|UKPN Total", "18_solar_ukpn_long_term"), ("EV Vehicles|LA|E07000202", "19_ev_ipswich_long_term"),
+                 ("EV Chargers|Network|UKPN Total", "20_ev_chargers_no_long_term"),
+                 ("EV Vehicles|Network|UKPN Total|BEV", "22_ev_bev_ukpn_ed3_sensitivity"), ("Heat Pump|Network|EPN|Hybrid", "23_hp_hybrid_epn_ed3_sensitivity"),
+                 ("EV Vehicles|Network|UKPN Total|PHEV", "24_ev_phev_ukpn_ed3_hidden")]
         results["screenshots"] = []
         deny_views = []          # runner's own denylist scan (Python regex on the page's visible text, incl. tooltips / legends / hovers)
 

@@ -260,81 +260,9 @@ def run(out_dir):
                 if isinstance(h, (int, float)) and v is not None:
                     gap = max(gap, abs(LT["solar"]["dno"]["UKPN Total"][b][int(h) - 2024] - float(v)))
     check("Long-term Solar PV UKPN Total = workbook network-level totals (QC report) within rounding, every year 2024-2050, <= 4 kW band", n_qc > 0 and gap < 1.0, f"max difference {gap:.2f} kW")
-    # sensitivities: independent loops over the live anchors
-    # ---- sensitivities (v1.4), recomputed here with independent loops
-    def ev_ref(st):
-        out = [st[2024], st[2024], st[2024]]
-        for y in range(2027, 2033):
-            out.append(out[-1] + st[y - 2] - st[y - 3])
-        return out
-    def months(a, b):
-        y, m, out = int(a[:4]), int(a[5:]), []
-        while f"{y}-{m:02d}" <= b:
-            out.append(f"{y}-{m:02d}")
-            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
-        return out
-    def linear(ann, ps):            # ann {calendar year of March: value}; 12 equal steps between Marches
-        out = []
-        for p in ps:
-            y, m = int(p[:4]), int(p[5:])
-            c, k = (y, m - 3) if m >= 4 else (y - 1, m + 9)
-            out.append(ann[y] if m == 3 else ann[c] + (ann[c + 1] - ann[c]) * k / 12)
-        return out
-    HM, EM = months("2026-03", "2033-03"), months("2025-03", "2033-03")
-    check("Sensitivity month ranges: Heat Pump March 2026 - March 2033, EV March 2025 - March 2033 (nothing after March 2033)", SN["hpMonths"] == HM and SN["evMonths"] == EM)
-    ebad, n = [], 0
-    for lvl, geos in LT["ev"].items():
-        for g, ser in geos.items():
-            for t, vals in (ser.get("dfes") or {}).items():
-                st = {2024 + i: v for i, v in enumerate(vals)}
-                ann = ev_ref(st)
-                mon = linear({2025 + i: v for i, v in enumerate(ann)}, EM)
-                got_a, got_m = SN["ev"][lvl][g][t], SN["evm"][lvl][g][t]
-                n += 1
-                if any(abs(a - b) > 1e-6 * max(1, abs(b)) for a, b in zip(got_a, ann)) or len(got_a) != 9 or len(got_m) != 97                         or any(abs(a - b) > 1e-6 * max(1, abs(b)) for a, b in zip(got_m, mon)) or any(v != st[2024] for v in got_m[:EM.index("2027-03") + 1]):
-                    ebad.append((lvl, g, t))
-    check("EV sensitivity = independent recalculation (annual FY 2024/25-2032/33 unchanged from v1.3 rule; monthly flat to March 2027, 12 equal steps, March = annual) for every geography and type",
-          not ebad and n > 0, f"{n:,} series" + (f"; mismatches {ebad[:4]}" if ebad else ""))
-    # heat pump baseline: the installed-position inputs, read again from the embedded actuals files. The opening is the FY 2025/26
-    # one (DFES 31 March 2025 stock); later financial years carry their own DFES opening, which the review never uses (diagnostic only)
-    base, hbad, hn = {}, [], 0
-    for lvl, geo_col in (("dno", "DNO"), ("la", "LAD22CD"), ("laep", "LAEP")):
-        a_ = pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_{lvl}.csv"]), dtype={geo_col: str})
-        for g, grp in a_.groupby(geo_col):
-            o = grp[(grp.period >= "2025-04") & (grp.period <= "2026-03")].dfes_opening_stock.dropna()
-            f = grp[grp.period == "2026-03"].actual_cumulative_count.sum()
-            base[(lvl, str(g))] = (float(o.iloc[0]) if len(o) else None, float(f))
-    base[("dno", "UKPN Total")] = (net["Lct_BB005"][2024] + net["Lct_BB006"][2024], sum(base[("dno", d)][1] for d in ("EPN", "LPN", "SPN")))
-    for lvl, geos in SN["hp"].items():
-        for g, e in geos.items():
-            o, f = base.get((lvl, g), (None, None))
-            exp_b = None if o is None else o + f
-            hn += 1
-            if (exp_b is None) != (e["base"] is None) or (exp_b is not None and abs(e["base"] - exp_b) > 1e-6):
-                hbad.append((lvl, g, "base"))
-            d = LT["hp"][lvl][g]["dfes"]
-            for t, up in e["uptake"].items():
-                dm = linear({2026 + i: d[t][2025 - 2024 + i] for i in range(8)}, HM)
-                exp_u = [0.45 * (v - d[t][1]) for v in dm]
-                if len(up) != 85 or any(abs(a - b) > 1e-6 * max(1, abs(b)) for a, b in zip(up, exp_u)):
-                    hbad.append((lvl, g, t))
-    check("Heat Pump sensitivity = independent recalculation for every geography: baseline = DFES 31 March 2025 stock + FY 2025/26 installations; monthly uptake = 45% of the 12-step DFES path since March 2026 (domestic, hybrid)",
-          not hbad and hn > 0, f"{hn:,} geographies" + (f"; mismatches {hbad[:4]}" if hbad else ""))
-    nb = {lvl: sorted(g for g, e in SN["hp"].get(lvl, {}).items() if e["base"] is None) for lvl in ("dno", "la", "laep")}
-    check("Heat Pump geographies without a valid opening get no baseline (not zero)", not any(nb.values()) or all(base.get((l, g), (None,))[0] is None for l in nb for g in nb[l]), str(nb))
-    hpT = ("Lct_BB005", "Lct_BB006")
-    def ann_hp(lvl, g):
-        e = SN["hp"][lvl][g]
-        return [e["base"] + sum(e["uptake"][t][HM.index(f"{y + 1}-03")] for t in hpT) for y in range(2025, 2033)]
-    u_ann, d_l = ann_hp("dno", "UKPN Total"), LT["hp"]["dno"]["UKPN Total"]["dfes"]
-    ok_rule = all(abs((u_ann[i] - u_ann[i - 1]) - 0.45 * sum(d_l[t][i + 1] - d_l[t][i] for t in hpT)) < 1e-6 for i in range(1, 8))
-    lic = [sum(ann_hp("dno", d)[i] for d in ("EPN", "LPN", "SPN")) for i in range(8)]
-    check("Heat Pump UKPN Total sensitivity: starts at network-level opening + FY installations, increments = 45% of network-level DFES increments; licence-area sum differs by the source opening gap (reported, not reconciled)",
-          abs(u_ann[0] - (net["Lct_BB005"][2024] + net["Lct_BB006"][2024] + base[("dno", "UKPN Total")][1])) < 1e-6 and ok_rule,
-          f"31 March 2026 UKPN {u_ann[0]:,.0f} vs EPN+LPN+SPN {lic[0]:,.0f}; FY 2032/33 UKPN {u_ann[-1]:,.0f} vs {lic[-1]:,.0f}")
-    ev_la = sum(SN["ev"]["la"][g][t][-1] for g in SN["ev"]["la"] for t in ("BEV", "PHEV"))
-    ev_u = sum(SN["ev"]["dno"]["UKPN Total"][t][-1] for t in ("BEV", "PHEV"))
-    check("EV sensitivity: sum of LAs vs UKPN Total at FY 2032/33 (same source anchors)", abs(ev_la - ev_u) <= 1e-6 * ev_u, f"LAs {ev_la:,.0f} vs UKPN {ev_u:,.0f}")
+    # ---- ED3 submitted sensitivities (approved by user 2026-12-15), recomputed here independently of data_manager.review_forecasts:
+    # the DFES workbooks and the factors file are read again, LSOAs mapped with the lookups read here (csv module)
+    ed3_res = ed3_qa(X, bm, check, files=files)
     # ---- v1.5 actuals-chart cutoffs: detected from the embedded data, cross-checked with the candidates and EV metadata
     from data_manager import review_status as RS
     cut = RS.detect_cutoffs(lambda rel: files.get(rel))
@@ -368,9 +296,7 @@ def run(out_dir):
     ld = later.get("dno") or {}
     check("Heat Pump later financial years: the DFES 31 March openings they carry are NOT used (one continuous position from the 31 March 2025 "
           "stock; diagnostic: DFES opening vs review position at the same date)",
-          all(not r.get("used") for rs in ld.values() for r in rs) and all(e["base"] is None or abs(e["base"] - (base.get(("dno", g), (0, 0))[0] or 0)
-                                                                                                         - base.get(("dno", g), (0, 0))[1]) < 1e-6
-                                                                          for g, e in SN["hp"]["dno"].items() if g != "UKPN Total"),
+          all(not r.get("used") for rs in ld.values() for r in rs),
           "; ".join(f"{g} {r['anchor_date']}: DFES {r['dfes_opening']:,.0f} vs review {r['review_position']:,.0f} ({r['dfes_minus_review']:+,.0f})"
                     if r.get("review_position") is not None and r.get("dfes_opening") is not None else f"{g} {r['anchor_date']}: DFES {r.get('dfes_opening')}, review position n/a"
                     for g, rs in ld.items() for r in rs) or "single financial year: no later openings")
@@ -447,7 +373,7 @@ def run(out_dir):
     check("No external script or stylesheet URLs in the page", not re.search(r'<script[^>]+src=|<link[^>]+href="https?:', page))
     presentation_qa(page, page_meta, bm, cut, files, html_path, check)
     acc_res = accuracy_qa(files, X, net, check)
-    res = {"checks": Q, "fy_2025_26_ukpn": fy_tot, "accuracy": acc_res, "solar_le4": solar_res,
+    res = {"checks": Q, "fy_2025_26_ukpn": fy_tot, "accuracy": acc_res, "solar_le4": solar_res, "ed3_sensitivity": ed3_res,
            "later_fy_ukpn": {t: {f"FY {y}/{str(y + 1)[2:]}": float(g_.actual_install_count.sum())
                                  for y, g_ in d[(d.tech_type == t) & (d.period >= "2026-04")].assign(y=lambda x: x.period.str[:4].astype(int) - (x.period.str[5:7].astype(int) < 4)).groupby("y")}
                              for t in ("Heat Pump", "Solar PV", "EV Charger")},
@@ -460,6 +386,237 @@ def run(out_dir):
            "embedded_files": {k: {"bytes": len(v), "sha256": sha(v)} for k, v in files.items()}}
     json.dump(res, open(os.path.join(out_dir, "data_qa_results.json"), "w", encoding="utf-8"), indent=1, default=str)
     return res
+
+
+def ed3_qa(X, bm, check, files=None):
+    """ED3 submitted sensitivities (approved by user 2026-12-15; EV option (a); heat pump UKPN Total = LSOA sum), recomputed from the
+    DFES 2026 workbooks, lookups/ed3_sensitivity_factors.csv and the shared lookups with independent loops; compared with the values
+    embedded in the page at every geography. Returns per-year UKPN figures and per-licence-area values for the browser runner."""
+    import csv
+    import openpyxl
+    SN = X.get("sens") or {}
+    info = (bm.get("long_term_and_sensitivities") or {}).get("ed3_sensitivity") or {}
+    years = list(range(2025, 2051))
+    shaf = lambda p_: hashlib.sha256(open(p_, "rb").read()).hexdigest()
+    fac_p, prov_p = os.path.join(REPO, "lookups", "ed3_sensitivity_factors.csv"), os.path.join(REPO, "lookups", "ed3_sensitivity_factors.provenance.json")
+    if not info or not os.path.exists(fac_p):
+        check("ED3 sensitivity recorded in the build manifest and factors file present", False)
+        return {}
+    fac = {}
+    with open(fac_p, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            fac.setdefault(r["technology"], {})[int(r["year"])] = (float(r["ukpn_ed3_total"]), float(r["scaling_factor"]))
+    prov = json.load(open(prov_p, encoding="utf-8"))
+    check("ED3 factors file: HP and BEV_CARS for every year 2025-2050, positive; SHA-256 = the one recorded at build; provenance names the user supply "
+          "(2026-12-15) and the EV method (BEV cars scaled so the UKPN total equals the supplied ED3 total)", set(fac) == {"HP", "BEV_CARS"} and all(sorted(v) == years and all(t > 0 and k > 0 for t, k in v.values()) for v in fac.values())
+          and shaf(fac_p) == info["factors_file"]["sha256"] and shaf(prov_p) == info["provenance_file"]["sha256"]
+          and prov["source"].startswith("supplied by user 2026-12-15") and "scaled so the UKPN total equals the supplied ED3 BEV-cars total" in prov["method"]["BEV_CARS"], info["factors_file"]["sha256"][:16])
+    # lookups (UKPN scope: majority licence area EPN / LPN / SPN)
+    lsoa = {}
+    with open(os.path.join(REPO, "lookups", "LSOA to DNO.csv"), newline="", encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            if (r.get("Majority Licence area") or "").strip() in ("EPN", "LPN", "SPN"):
+                lsoa.setdefault(r["LSOA21CD"].strip(), ((r.get("Majority Licence area") or "").strip(), (r.get("LAD22CD") or "").strip()))
+    laep = {}
+    with open(os.path.join(REPO, "lookups", "LA-LAEP lookup.csv"), newline="", encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            if (r.get("ID_CODE") or "").strip():
+                laep[r["ID_CODE"].strip()] = (r.get("LAEP") or "").strip()
+
+    def read(path, sheet, params):
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            it = wb[sheet].iter_rows(values_only=True)
+            hdr = next(it)
+            col = {(str(int(h)) if isinstance(h, (int, float)) else str(h)): i for i, h in reversed(list(enumerate(hdr))) if h is not None}
+            out, n_all = {}, 0
+            for r in it:
+                if not r or all(v is None for v in r):
+                    continue
+                n_all += 1
+                if str(r[col["Scenario World"]] or "").replace(" ", "") == "HolisticTransition" and r[col["Parameter"]] in params:
+                    out[(r[col["LSOA21CD"]], params[r[col["Parameter"]]])] = [float(r[col[str(y)]]) for y in years]
+        finally:
+            wb.close()
+        return out, n_all
+
+    src = info["sources"]
+    ev_src = (src.get("ev") or {}).get("sheets") or []
+    # the EV classes of the dashboard's DFES BEV / PHEV lines, listed here independently (integration_runner/dashboard_integration/anchors.py:116-122)
+    ev_want = [("UKPN-electric-car-van-scenarios-LSOA UPDATED.xlsx", "cars", {"BEV Cars": "BEV_CARS", "PHEV Cars": "PHEV_CARS"}),
+               ("UKPN-electric-car-van-scenarios-LSOA UPDATED.xlsx", "vans", {"BEV Vans": "BEV_VANS", "PHEV Vans": "PHEV_VANS"}),
+               ("UKPN-electric-taxi-phv-scenarios-LSOA UPDATED.xlsx", "Taxi", {"EV Taxis": "BEV_TAXIS"}),
+               ("UKPN-electric-taxi-phv-scenarios-LSOA UPDATED.xlsx", "PHV", {"EV PHVs": "BEV_PHVS"}),
+               ("UKPN-electric-motorcycle-scenarios-LSOA-w-LAEP UPDATED.xlsx", "motorcycles", {"EV Motorcycles": "BEV_MOTORCYCLES"})]
+    ev_path = {s["sheet"]: os.path.join(REPO, *s["workbook"].split("/")) for s in ev_src}
+    ok_sha = shaf(src["hp"]["workbook"]) == src["hp"]["sha256"] == bm["hp_dfes_controls"]["source"]["sha256"] \
+        and len(ev_src) == len(ev_want) and all(shaf(ev_path[s["sheet"]]) == s["sha256"] for s in ev_src) \
+        and [(s["workbook"].split("/")[-1], s["sheet"]) for s in ev_src] == [(w, sh) for w, sh, _ in ev_want]
+    check("ED3 sensitivity sources: DFES 2026 heating workbook (the sealed candidate's) and the EV workbooks / sheets of the dashboard's DFES BEV and PHEV lines "
+          "(cars, vans, taxis, PHVs, motorcycles) unchanged since the build (SHA-256)", ok_sha,
+          f"heating {src['hp']['sha256'][:16]}; " + ", ".join(f"{s['sheet']} {s['sha256'][:12]}" for s in ev_src))
+    hp_rows, hp_n = read(src["hp"]["workbook"], "Domestic Heating", {"Domestic heat pump": "Lct_BB005", "Domestic hybrid heat pump": "Lct_BB006"})
+    ev_rows, ev_n, ev_scope_n = {}, {}, {}
+    for wbn, sheet, params in ev_want:
+        rows_, n_ = read(os.path.join(REPO, "dfes", "DFES 2026", wbn), sheet, params)
+        ev_rows.update(rows_)
+        ev_n[sheet], ev_scope_n[sheet] = n_, len(rows_)
+    scope = {}
+    for name, rows, n_all in (("hp", hp_rows, hp_n), ("ev", ev_rows, sum(ev_n.values()))):
+        ls = {k[0] for k in rows}
+        scope[name] = {"workbook_rows": n_all, "rows_selected": len(rows), "source_lsoas": len(ls), "ukpn_lsoas": len(ls & set(lsoa)),
+                       "excluded_non_ukpn_lsoas": len(ls - set(lsoa)), "scope_field": "lookups/LSOA to DNO.csv 'Majority Licence area' in EPN / LPN / SPN"}
+    check("ED3 sensitivity UKPN scope: rows read, selected (Holistic Transition; heat pumps + hybrids / every EV class), UKPN LSOAs and excluded LSOAs = the build's own counts",
+          all(scope["hp"][f] == src["hp"].get(f) for f in ("workbook_rows", "rows_selected"))
+          and all(ev_n[s["sheet"]] == s["workbook_rows"] and ev_scope_n[s["sheet"]] == s["rows_selected"] for s in ev_src)
+          and all(scope[k]["ukpn_lsoas"] > 0 for k in scope),
+          "; ".join(f"{k}: {v['rows_selected']:,} rows, {v['ukpn_lsoas']:,} UKPN LSOAs, {v['excluded_non_ukpn_lsoas']} excluded" for k, v in scope.items()))
+
+    def agg(rows, mult):
+        out = {"dno": {}, "la": {}, "laep": {}}
+        for (code, key), vals in rows.items():
+            if code not in lsoa:
+                continue
+            dno, la = lsoa[code]
+            for lvl, g in (("dno", dno), ("dno", "UKPN Total"), ("la", la), ("laep", laep.get(la, ""))):
+                if not g:
+                    continue
+                for kind in ("dfes", "sens"):
+                    acc = out[lvl].setdefault(g, {}).setdefault(kind, {}).setdefault(key, [0.0] * len(years))
+                    for i in range(len(years)):
+                        acc[i] += vals[i] * (mult[i] if kind == "sens" else 1.0)
+        return out
+    hp_f = [fac["HP"][y][1] for y in years]
+    H = agg(hp_rows, hp_f)
+    # EV (extended by the user 2026-12-15): BEV = f_eff x DFES BEV cars + DFES other BEV classes; PHEV = DFES PHEV; cars component kept
+    ev_sum = [sum(v[i] for (c, k), v in ev_rows.items() if c in lsoa and k == "BEV_CARS") for i in range(len(years))]
+    f_eff = [fac["BEV_CARS"][y][0] / ev_sum[i] for i, y in enumerate(years)]
+    E = {"dno": {}, "la": {}, "laep": {}}
+    for (code, key), vals in ev_rows.items():
+        if code not in lsoa:
+            continue
+        dno_, la = lsoa[code]
+        cls = "BEV" if key.startswith("BEV_") else "PHEV" if key.startswith("PHEV_") else None
+        targets = [cls] + (["BEV_CARS"] if key == "BEV_CARS" else [])
+        for lvl, g in (("dno", dno_), ("dno", "UKPN Total"), ("la", la), ("laep", laep.get(la, ""))):
+            if not g:
+                continue
+            for kind in ("dfes", "sens"):
+                for t in targets:
+                    acc = E[lvl].setdefault(g, {}).setdefault(kind, {}).setdefault(t, [0.0] * len(years))
+                    for i in range(len(years)):
+                        acc[i] += vals[i] * (f_eff[i] if kind == "sens" and key == "BEV_CARS" else 1.0)
+    near = lambda a_, b_: a_ is not None and abs(a_ - b_) <= 1e-9 * max(1.0, abs(b_)) + 1e-6
+    bad, n = [], 0
+    no_series = set(bm.get("hp_no_series_areas", {}).get("la", []))
+    for lvl in ("dno", "la", "laep"):
+        want = {g: e for g, e in H[lvl].items() if not (lvl == "la" and g in no_series)}
+        got = SN.get("hp", {}).get(lvl, {})
+        if set(want) != set(got):
+            bad.append(f"hp {lvl}: geographies {sorted(set(want) ^ set(got))[:5]}")
+        for g, e in want.items():
+            for kind in ("dfes", "sens"):
+                for bb, vals in e[kind].items():
+                    n += 1
+                    gv = ((got.get(g) or {}).get(kind) or {}).get(bb) or []
+                    if len(gv) != len(years) or not all(near(x, y) for x, y in zip(gv, vals)):
+                        bad.append(f"hp {lvl} {g} {kind} {bb}")
+        want, got = E[lvl], SN.get("ev", {}).get(lvl, {})
+        if set(want) != set(got):
+            bad.append(f"ev {lvl}: geographies {sorted(set(want) ^ set(got))[:5]}")
+        for g, e in want.items():
+            for kind in ("dfes", "sens"):
+                if set(((got.get(g) or {}).get(kind) or {})) != {"BEV", "PHEV", "BEV_CARS"}:
+                    bad.append(f"ev {lvl} {g} {kind}: series {sorted(((got.get(g) or {}).get(kind) or {}))}")
+                for t in ("BEV", "PHEV", "BEV_CARS"):
+                    n += 1
+                    gv = ((got.get(g) or {}).get(kind) or {}).get(t) or []
+                    if len(gv) != len(years) or not all(near(x, y) for x, y in zip(gv, e[kind][t])):
+                        bad.append(f"ev {lvl} {g} {kind} {t}")
+    check("ED3 sensitivity embedded = independent recalculation at every licence area, UKPN Total (LSOA sum), LA and LAEP: heat pumps = yearly factor x "
+          "DFES 2026 Holistic Transition per LSOA, year and type (heat pumps, hybrids); EV BEV = effective factor x DFES BEV cars + DFES BEV vans, taxis, "
+          "PHVs and motorcycles per LSOA; PHEV = DFES PHEV cars + vans; original DFES and the cars component alongside",
+          not bad and n > 0, f"{n:,} series" + (f"; mismatches {bad[:5]}" if bad else ""))
+    check("ED3 heat pump areas without a DFES 2026 series carry no ED3 sensitivity (never zero)", not (no_series & set(SN.get("hp", {}).get("la", {}))), str(sorted(no_series)))
+    hp_u = [sum(H["dno"]["UKPN Total"]["sens"][bb][i] for bb in H["dno"]["UKPN Total"]["sens"]) for i in range(len(years))]
+    hp_rel = [hp_u[i] / fac["HP"][y][0] - 1 for i, y in enumerate(years)]
+    check("ED3 heat pump sensitivity UKPN Total (LSOA sum, heat pumps + hybrids) within 0.1% of the supplied ED3 total every year 2025-2050",
+          max(map(abs, hp_rel)) <= 0.001, f"largest difference {max(map(abs, hp_rel)):.5%}")
+    U = E["dno"]["UKPN Total"]
+    ev_u = list(U["sens"]["BEV_CARS"])
+    ev_rel = [ev_u[i] / fac["BEV_CARS"][y][0] - 1 for i, y in enumerate(years)]
+    ratio = [f_eff[i] / fac["BEV_CARS"][y][1] for i, y in enumerate(years)]
+    check("ED3 EV sensitivity: battery-electric cars component UKPN Total = the supplied ED3 BEV-cars total every year (within 0.001%)", max(map(abs, ev_rel)) <= 1e-5,
+          f"largest difference {max(map(abs, ev_rel)):.2e}")
+    check("ED3 EV effective factor within 1% of the supplied factor every year (guard against a wrong source); embedded effective and supplied factors = recalculation / file",
+          max(abs(r - 1) for r in ratio) <= 0.01 and all(near(a_, b_) for a_, b_ in zip(SN["factors"]["bev_cars_eff"], f_eff))
+          and SN["factors"]["bev_cars"] == [fac["BEV_CARS"][y][1] for y in years] and SN["factors"]["hp"] == hp_f
+          and SN["totals"]["hp"] == [fac["HP"][y][0] for y in years] and SN["totals"]["bev_cars"] == [fac["BEV_CARS"][y][0] for y in years],
+          "f_eff / factor " + ", ".join(f"{y}: {r:.4f}" for y, r in zip(years, ratio) if y in (2025, 2030, 2035, 2050)) + f"; largest deviation {max(abs(r - 1) for r in ratio):.3%}")
+    # composition, on the EMBEDDED values at every geography: DFES BEV - S BEV = (1 - f_eff) x DFES cars; S PHEV = DFES PHEV (Total - BEV = PHEV)
+    comp, comp_n, emb_ev, exceed = 0.0, 0, SN.get("ev", {}), {}
+    for lvl in ("dno", "la", "laep"):
+        for g, e in (emb_ev.get(lvl) or {}).items():
+            for i in range(len(years)):
+                try:
+                    comp = max(comp, abs((e["dfes"]["BEV"][i] - e["sens"]["BEV"][i]) - (1 - f_eff[i]) * e["dfes"]["BEV_CARS"][i]),
+                               abs((e["sens"]["BEV"][i] + e["sens"]["PHEV"][i]) - e["sens"]["BEV"][i] - e["dfes"]["PHEV"][i]))
+                    if e["sens"]["BEV"][i] > e["dfes"]["BEV"][i] + 0.01:
+                        exceed.setdefault(years[i], 0)
+                        exceed[years[i]] += 1
+                except (KeyError, TypeError, IndexError):
+                    comp = float("inf")
+            comp_n += 1
+    check("ED3 EV sensitivity at every licence area, UKPN Total, LA and LAEP (embedded): DFES BEV - sensitivity BEV = (1 - effective factor) x DFES BEV cars "
+          "(<= 0.01 vehicles); EV Total sensitivity - BEV sensitivity = DFES PHEV",
+          comp <= 0.01 and comp_n > 0, f"{comp_n} geographies; largest difference {comp:.2e}")
+    # reported, not a pass / fail check: where the effective factor exceeds 1 the BEV sensitivity is above DFES BEV (by (f_eff - 1) x cars)
+    over = {y: {"f_eff": f_eff[years.index(y)], "geographies": n_, "ukpn_excess": U["sens"]["BEV"][years.index(y)] - U["dfes"]["BEV"][years.index(y)]}
+            for y, n_ in sorted(exceed.items())}
+    # the DFES BEV / PHEV built here = the dashboard's DFES lines: annual 31 March anchors of the embedded monthly forecast files, parsed here
+    line_gap, line_bad = 0.0, []
+    if files is not None:
+        for lvl, gcol in (("dno", "DNO"), ("la", "LAD22CD"), ("laep", "LAEP")):
+            f_ = pd.read_csv(io.BytesIO(files[f"{INT}/monthly_forecast_{lvl}.csv"]), dtype=str, keep_default_na=False)
+            f_ = f_[(f_.forecast_source == "DFES") & (f_.is_anchor.str.lower() == "true")]
+            ref = {}
+            for g_, t_, y_, v_ in zip(f_[gcol], f_.EV_Type, f_.source_year.astype(int), pd.to_numeric(f_.value)):
+                if y_ in years:
+                    ref.setdefault(g_, {}).setdefault(t_, {})[y_] = ref.get(g_, {}).get(t_, {}).get(y_, 0.0) + float(v_)
+            if lvl == "dno":
+                ref["UKPN Total"] = {t_: {y_: sum(ref[d_][t_][y_] for d_ in ("EPN", "LPN", "SPN")) for y_ in years} for t_ in ("BEV", "PHEV")}
+            if set(ref) != set(E[lvl]):
+                line_bad.append(f"{lvl}: geographies {sorted(set(ref) ^ set(E[lvl]))[:5]}")
+            for g_, e in E[lvl].items():
+                for t_ in ("BEV", "PHEV"):
+                    for i, y_ in enumerate(years):
+                        r_ = (ref.get(g_) or {}).get(t_, {}).get(y_)
+                        line_gap = max(line_gap, float("inf") if r_ is None else abs(e["dfes"][t_][i] - r_))
+    check("ED3 EV: the DFES BEV (cars + vans + taxis + PHVs + motorcycles) and PHEV (cars + vans) recomputed from the workbooks = the dashboard's DFES BEV / PHEV "
+          "lines (31 March anchors of the embedded monthly forecast files) at every licence area, UKPN Total, LA and LAEP, 2025-2050 (<= 0.01)",
+          files is not None and not line_bad and line_gap <= 0.01, f"largest difference {line_gap:.2e}" + (f"; {line_bad}" if line_bad else ""))
+    mo, (y_, m_) = [], (2026, 3)
+    while (y_, m_) <= (2051, 3):
+        mo.append(f"{y_}-{m_:02d}")
+        y_, m_ = (y_ + 1, 1) if m_ == 12 else (y_, m_ + 1)
+    check("ED3 sensitivity years FY 2025/26 to FY 2050/51 and months March 2026 to March 2051 (nothing before 31 March 2026)",
+          SN.get("years") == years and SN.get("fy", [None])[0] == "2025/26" and SN["fy"][-1] == "2050/51" and SN.get("months") == mo, f"{len(mo)} months")
+    pick = lambda D, area, kind, keys: [sum(D["dno"][area][kind][k][i] for k in keys) for i in range(len(years))]
+    dno = {a: {"hp": pick(H, a, "sens", ("Lct_BB005", "Lct_BB006")), "hp_domestic": pick(H, a, "sens", ("Lct_BB005",)), "hp_hybrid": pick(H, a, "sens", ("Lct_BB006",)),
+               "hp_dfes": pick(H, a, "dfes", ("Lct_BB005", "Lct_BB006")),
+               "ev_bev": pick(E, a, "sens", ("BEV",)), "ev_bev_dfes": pick(E, a, "dfes", ("BEV",)),
+               "ev_total": pick(E, a, "sens", ("BEV", "PHEV")), "ev_total_dfes": pick(E, a, "dfes", ("BEV", "PHEV")),
+               "bev_cars": pick(E, a, "sens", ("BEV_CARS",)), "bev_cars_dfes": pick(E, a, "dfes", ("BEV_CARS",))}
+           for a in ("UKPN Total", "EPN", "LPN", "SPN")}
+    return {"years": years, "scope": scope, "dno": dno,
+            "hp": {y: {"computed": hp_u[i], "supplied": fac["HP"][y][0], "rel_diff": hp_rel[i], "dfes_lsoa_sum": dno["UKPN Total"]["hp_dfes"][i],
+                       "factor": hp_f[i]} for i, y in enumerate(years)},
+            "ev": {y: {"dfes_lsoa_sum": ev_sum[i], "supplied_factor": fac["BEV_CARS"][y][1], "f_eff": f_eff[i], "f_eff_over_factor": ratio[i],
+                       "computed": ev_u[i], "supplied": fac["BEV_CARS"][y][0], "rel_diff": ev_rel[i],
+                       "dfes_bev": U["dfes"]["BEV"][i], "sens_bev": U["sens"]["BEV"][i], "reduction_bev": U["dfes"]["BEV"][i] - U["sens"]["BEV"][i],
+                       "dfes_phev": U["dfes"]["PHEV"][i], "dfes_total": U["dfes"]["BEV"][i] + U["dfes"]["PHEV"][i],
+                       "sens_total": U["sens"]["BEV"][i] + U["sens"]["PHEV"][i]} for i, y in enumerate(years)},
+            "ev_composition_max_abs_diff": comp, "ev_dashboard_line_max_abs_diff": line_gap, "ev_sensitivity_above_dfes_bev": over}
 
 
 def presentation_qa(page, page_meta, bm, cut, files, html_path, check):

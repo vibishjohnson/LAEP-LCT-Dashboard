@@ -58,7 +58,9 @@ KEY = {
     "htb": "HTB – Holistic Transition before LAEP and tRESP (Nov 2025)",
     "smmt": ("SMMT nowcast – provisional monthly EV stock estimate between DfT quarters, from Society of Motor Manufacturers and "
              "Traders UK registrations allocated by fixed licence-area share; not an actual"),
-    "sens": "ED3 sensitivity – sensitivity submitted for ED3 (HP: 45% of DFES annual additions; EV: two-year delay)",
+    "sens": ("ED3 sensitivity – sensitivity submitted for ED3: DFES 2026 Holistic Transition x supplied yearly factor (HP: domestic "
+             "heat pumps + hybrids; EV: BEV cars scaled so the UKPN BEV-cars total equals the ED3 submitted total, plus DFES BEV vans, "
+             "taxis, PHVs and motorcycles; PHEV as DFES)"),
     "actual": ("Actual – EV: DfT VEH0135 via C1 as published, excl. buses/HGVs (the 31 Mar 2025 point is the DFES value; none where DFES "
                "is missing or zero); HP: MCS + LCT Register (Policy B), provisional; Solar: MCS + LCT Register additions, ≤4 kW per "
                "installation, de-duplicated by MPAN (fallback for unusable MCS MPANs); Chargers: LCT Register"),
@@ -107,8 +109,13 @@ PLAIN_KEY = {
     "htb": "HTB – Holistic Transition without LAEP or tRESP inputs (November 2025).",
     "smmt": ("Estimate – monthly estimate between quarterly DfT releases, based on national new-vehicle registrations (SMMT); "
              "not a final figure."),
-    "sens": ("ED3 sensitivity – sensitivity submitted for the ED3 business plan (heat pumps: 45% of DFES annual additions; "
-             "electric vehicles: uptake delayed by two years); not a DFES scenario."),
+    "sens": ("ED3 sensitivity – the sensitivity submitted in UK Power Networks' ED3 business plan: DFES 2026 Holistic Transition scaled by "
+             "a yearly factor (heat pumps and hybrids)."),
+    # electric vehicles (user wording 2026-12-15)
+    "sens_ev": ("ED3 sensitivity – the sensitivity submitted in UK Power Networks' ED3 business plan: DFES 2026 Holistic Transition with "
+                "battery-electric cars scaled each year to the ED3 submitted totals (mostly below DFES; slightly above in 2049–2050); "
+                "other battery-electric vehicles (vans, taxis, private hire, "
+                "motorcycles) and plug-in hybrids as in DFES."),
 }
 PLAIN_ACTUAL = {
     "EV Vehicles": "Actual – electric vehicles registered in the area (DfT vehicle licensing statistics), excluding buses and lorries.",

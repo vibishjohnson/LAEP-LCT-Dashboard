@@ -604,7 +604,7 @@ def test_short_legend_names():
     end = src.index("]];", start) + 3
     js = src[start:end] + "\n" + _js_function(src, "reviewShort") + """
 const names = ['Estimated EV stock', 'DFES', 'UKPN — Holistic Transition before tRESP', 'UKPN — Holistic Transition Basic before tRESP', 'SMMT provisional nowcast',
-  'ED3 submitted sensitivity — two-year DFES uptake delay — BEV + PHEV (DFES-based)', 'Installed position: DFES 31 March 2025 stock + domestic heat pump installations since April 2025',
+  'ED3 sensitivity — DFES 2026 Holistic Transition × yearly factor — domestic heat pumps incl. hybrids', 'Installed position: DFES 31 March 2025 stock + domestic heat pump installations since April 2025',
   'DFES — domestic heat pumps incl. hybrids', 'Holistic Transition — hybrid heat pumps', 'Holistic Transition Basic — domestic heat pumps incl. hybrids',
   'HT — Holistic Transition with LAEP, pre-tRESP — BEV', 'HTB — Holistic Transition before LAEP and tRESP — BEV', 'Original DFES 2026 Holistic Transition — BEV',
   'DFES 2026 HT, rooftop ≤4 kW band (reference only)', 'Solar PV ≤4 kW installations: capacity added (kW; MCS + LCT Register additions)',

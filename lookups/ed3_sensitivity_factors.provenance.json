@@ -1,0 +1,16 @@
+{
+  "file": "lookups/ed3_sensitivity_factors.csv",
+  "source": "supplied by user 2026-12-15; ED3 submitted sensitivities",
+  "approved": "user 2026-12-15 (EV option (a); heat pump UKPN Total = LSOA sum)",
+  "columns": {
+    "year": "DFES source year Y = stock at 31 March Y+1 (2025 = 31 March 2026 ... 2050 = 31 March 2051)",
+    "technology": "HP | BEV_CARS",
+    "ukpn_ed3_total": "UKPN total of the ED3 submitted sensitivity in that year (as supplied)",
+    "scaling_factor": "yearly factor applied to DFES 2026 Holistic Transition (as supplied)"
+  },
+  "method": {
+    "HP": "DFES HT domestic heat pumps + hybrids x factor: sensitivity(LSOA, y, type) = scaling_factor(y) x DFES 2026 Holistic Transition (LSOA, y, type) for 'Domestic heat pump' (Lct_BB005) and 'Domestic hybrid heat pump' (Lct_BB006), sheet 'Domestic Heating' of dfes/DFES 2026/UKPN-domestic-heating-scenarios-LSOA-w-LAEP.xlsx; summed over LSOAs to LA, LAEP, licence area and UKPN Total (UKPN Total = LSOA sum). QA: UKPN within 0.1% of ukpn_ed3_total every year (build-blocking).",
+    "BEV_CARS": "BEV sensitivity = DFES 2026 HT BEV cars scaled so the UKPN total equals the supplied ED3 BEV-cars total, plus DFES other BEV (vans, taxis, PHVs, motorcycles); Total adds DFES PHEV; factors may exceed 1 (2049–2050, user decision 2026-12-16)"
+  },
+  "monthly": "12 equal steps between the 31 March values, 31 March 2026 (2025) to 31 March 2051 (2050); no values before 31 March 2026"
+}

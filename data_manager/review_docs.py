@@ -51,6 +51,65 @@ def _solar_removed_md(sol_sum, dq):
     return "\n".join(out)
 
 
+def ed3_tables(SN, ed3):
+    """Analyst tables of the ED3 sensitivity (approved by user 2026-12-15) from the embedded values and the build's QA record."""
+    if not SN or "factors" not in SN:
+        return "(no ED3 sensitivity embedded)"
+    yrs, qa = SN["years"], ed3.get("qa") or {}
+    hq, eq = qa.get("hp", {}).get("years", {}), qa.get("ev", {}).get("years", {})
+    g = lambda d, y: d.get(y) or d.get(str(y)) or {}
+    hpT = ("Lct_BB005", "Lct_BB006")
+    u = SN["hp"]["dno"]["UKPN Total"]
+    hp_c = [sum(u["sens"][t][i] for t in hpT) for i in range(len(yrs))]
+    hp_d = [sum(u["dfes"][t][i] for t in hpT) for i in range(len(yrs))]
+    EU = SN["ev"]["dno"]["UKPN Total"]
+    ev_c, ev_d = EU["sens"]["BEV_CARS"], EU["dfes"]["BEV_CARS"]
+    t1 = ("### Heat pumps (heat pumps + hybrids): computed UKPN Total (LSOA sum) vs the supplied ED3 total\n\n"
+          "| FY | DFES HT LSOA sum | Factor | Computed | Supplied | Difference |\n|---|---|---|---|---|---|\n"
+          + "\n".join(f"| {fy} | {d:,.0f} | {f:.6f} | {c:,.1f} | {t:,.0f} | {c / t - 1:+.5%} |"
+                      for fy, d, f, c, t in zip(SN["fy"], hp_d, SN["factors"]["hp"], hp_c, SN["totals"]["hp"])))
+    t2 = ("### Electric vehicles: battery-electric cars component, effective factor vs the supplied factor (option (a))\n\n"
+          "| FY | DFES HT BEV cars LSOA sum | Supplied factor | DFES x supplied factor | vs supplied total | Effective factor | Effective / supplied | Cars in sensitivity UKPN | Supplied total |\n"
+          "|---|---|---|---|---|---|---|---|---|\n"
+          + "\n".join(f"| {fy} | {d:,.0f} | {f:.6f} | {d * f:,.1f} | {d * f / t - 1:+.3%} | {fe:.6f} | {fe / f:.5f} | {c:,.1f} | {t:,.1f} |"
+                      for fy, d, f, fe, c, t in zip(SN["fy"], ev_d, SN["factors"]["bev_cars"], SN["factors"]["bev_cars_eff"], ev_c, SN["totals"]["bev_cars"])))
+    t2b = ("### Electric vehicles: ED3 sensitivity shown on the dashboard, UKPN Total (BEV = cars x effective factor + DFES vans, taxis, PHVs, "
+           "motorcycles; Total = BEV + DFES PHEV)\n\n"
+           "| FY | DFES BEV | of which BEV cars | BEV sensitivity | Reduction | DFES PHEV | DFES Total | Total sensitivity |\n|---|---|---|---|---|---|---|---|\n"
+           + "\n".join(f"| {fy} | {EU['dfes']['BEV'][i]:,.0f} | {EU['dfes']['BEV_CARS'][i]:,.0f} | {EU['sens']['BEV'][i]:,.0f} | "
+                       f"{EU['dfes']['BEV'][i] - EU['sens']['BEV'][i]:,.0f} ({(EU['dfes']['BEV'][i] - EU['sens']['BEV'][i]) / EU['dfes']['BEV'][i]:.1%}) | "
+                       f"{EU['dfes']['PHEV'][i]:,.0f} | {EU['dfes']['BEV'][i] + EU['dfes']['PHEV'][i]:,.0f} | {EU['sens']['BEV'][i] + EU['sens']['PHEV'][i]:,.0f} |"
+                       for i, fy in enumerate(SN["fy"])))
+    sel = [yrs.index(y) for y in (2025, 2030, 2035, 2050)]
+    rows = []
+    for a in ("UKPN Total", "EPN", "LPN", "SPN"):
+        h, e = SN["hp"]["dno"][a], SN["ev"]["dno"][a]
+        rows.append(f"| {a} | heat pumps + hybrids | " + " | ".join(f"{sum(h['sens'][t][i] for t in hpT):,.0f}" for i in sel) + " |")
+        rows.append(f"| {a} | of which hybrids | " + " | ".join(f"{h['sens']['Lct_BB006'][i]:,.0f}" for i in sel) + " |")
+        rows.append(f"| {a} | EV BEV (DFES) | " + " | ".join(f"{e['dfes']['BEV'][i]:,.0f}" for i in sel) + " |")
+        rows.append(f"| {a} | EV BEV sensitivity | " + " | ".join(f"{e['sens']['BEV'][i]:,.0f}" for i in sel) + " |")
+        rows.append(f"| {a} | of which BEV cars | " + " | ".join(f"{e['sens']['BEV_CARS'][i]:,.0f}" for i in sel) + " |")
+        rows.append(f"| {a} | EV Total sensitivity | " + " | ".join(f"{e['sens']['BEV'][i] + e['sens']['PHEV'][i]:,.0f}" for i in sel) + " |")
+    t3 = ("### ED3 sensitivity by licence area (31 March of the second year)\n\n| Area | Series | " + " | ".join(SN["fy"][i] for i in sel)
+          + " |\n|---|---|" + "---|" * len(sel) + "\n" + "\n".join(rows)
+          + "\n\nUKPN Total is the sum of every UKPN LSOA (= EPN + LPN + SPN).")
+    sc = ed3.get("sources") or {}
+    srcs = [("HP", sc["hp"])] if sc.get("hp") else []
+    srcs += [(f"EV {s.get('sheet')}", s) for s in ((sc.get("ev") or {}).get("sheets") or [])]
+    evq = qa.get("ev") or {}
+    t4 = "### Sources and UKPN scope\n\n" + "\n".join(
+        f"- {k}: `{os.path.basename(v.get('workbook', ''))}` (SHA-256 `{(v.get('sha256') or '')[:16]}...`), sheet \"{v.get('sheet')}\", "
+        f"{v.get('scenario')} {', '.join(v.get('parameters') or [])}: {v.get('workbook_rows', 0):,} rows read, {v.get('rows_selected', 0):,} selected, "
+        f"{v.get('lsoas', 0):,} LSOAs" for k, v in srcs) \
+        + "\n" + "\n".join(f"- UKPN scope ({k}) by {s_.get('scope_field', '')}: {s_.get('source_lsoas', 0):,} source LSOAs, {s_.get('ukpn_lsoas', 0):,} UKPN LSOAs, "
+                           f"{s_.get('excluded_non_ukpn_lsoas', 0):,} excluded" for k, s_ in (qa.get("scope") or {}).items()) \
+        + (f"\n- EV classes: {', '.join(evq.get('classes') or [])}; composition as the dashboard's DFES lines ({(sc.get('ev') or {}).get('composition_ref', '')}); "
+           f"DFES BEV / PHEV vs the dashboard's DFES lines: largest difference {((evq.get('dashboard_dfes_line') or {}).get('max_abs_diff') or 0):.2e}; "
+           f"DFES BEV - sensitivity BEV vs (1 - f_eff) x DFES cars: largest difference {(evq.get('max_abs_composition_diff') or 0):.2e}" if evq else "") \
+        + (f"\n- Factors: `{(ed3.get('factors_file') or {}).get('path')}` (SHA-256 `{((ed3.get('factors_file') or {}).get('sha256') or '')[:16]}...`)" if ed3 else "")
+    return "\n\n".join([t1, t2, t2b, t3, t4])
+
+
 def write(out_dir):
     bm = _j(os.path.join(out_dir, "build_manifest.json"))
     dq = _j(os.path.join(out_dir, "data_qa_results.json")) or {"checks": []}
@@ -125,42 +184,14 @@ def write(out_dir):
     X = json.loads(re.search(r"const __REVIEW_X = (\{.*?\});\n", page, re.S).group(1))
     LT, SN = X.get("lt"), X.get("sens")
 
-    def sens_table(kind, geo, types, first, label):
-        lt = sum_types(LT[kind]["dno"][geo]["dfes"], types)
-        if kind == "hp":      # v1.4: actual-based 31 March 2026 baseline + embedded uptake (combined view)
-            e = SN["hp"]["dno"][geo]
-            sv = [e["base"] + sum(e["uptake"][t][SN["hpMonths"].index(f"{y + 1}-03")] for t in types) for y in range(2025, 2033)]
-        else:
-            sv = sum_types(SN[kind]["dno"][geo], types)
-        i0 = LT["years"].index(first)
-        o = lt[i0:i0 + len(sv)]
-        oa = [None if i == 0 and i0 == 0 else o[i] - (lt[i0 - 1] if i == 0 else o[i - 1]) for i in range(len(o))]   # no source year before 2024
-        sa = ["start"] + [tm(sv[i] - sv[i - 1]) for i in range(1, len(sv))]
-        fy = LT["fy"][i0:i0 + len(sv)]
-        head = f"| {label} | " + " | ".join(fy) + " |\n|---|" + "---|" * len(fy)
-        rows = [("Original DFES stock", [tm(v) for v in o]), ("Original annual addition", [tm(v) for v in oa]),
-                ("Sensitivity annual addition", sa), ("Sensitivity stock", [tm(v) for v in sv]),
-                ("Sensitivity minus original", [tm(a - b) for a, b in zip(sv, o)])]
-        return head + "\n" + "\n".join(f"| {n} | " + " | ".join(v) + " |" for n, v in rows)
-
     def sum_types(d, types):
         return [sum(d[t][i] for t in types) for i in range(len(d[types[0]]))]
 
     lt_tabs = ""
     if LT:
         hpT, evT = ["Lct_BB005", "Lct_BB006"], ["BEV", "PHEV"]
-        lt_tabs = "\n\n".join([
-            "### Heat Pump sensitivity — 45% of DFES annual uptake from the actual-based 31 March 2026 installed stock (combined view)\n\n"
-            + "| Geography | DFES 31 March 2025 stock | FY 2025/26 installations | Estimated installed stock 31 March 2026 (baseline) | DFES stock 31 March 2026 |\n|---|---|---|---|---|\n"
-            + "\n".join(f"| {g} | {SN['hp']['dno'][g]['opening']:,.1f} | {SN['hp']['dno'][g]['fy_installs']:,.0f} | {SN['hp']['dno'][g]['base']:,.1f} | "
-                        f"{sum(LT['hp']['dno'][g]['dfes'][t][1] for t in hpT):,.1f} |" for g in ("UKPN Total", "EPN", "LPN", "SPN"))
-            + "\n\nUKPN Total uses the network-level DFES 31 March 2025 stock; the licence areas use their source-modelled stock, so the UKPN baseline is not "
-            + "the sum of the licence-area baselines. Geographies without a DFES 31 March 2025 stock have no baseline: "
-            + (", ".join(f"{lvl} {g}" for lvl in ("dno", "la", "laep") for g, e in SN["hp"].get(lvl, {}).items() if e["base"] is None) or "none") + ".\n\n"
-            + "**UKPN Total**\n\n" + sens_table("hp", "UKPN Total", hpT, 2025, "UKPN"),
-            "**EPN**\n\n" + sens_table("hp", "EPN", hpT, 2025, "EPN"),
-            "### EV sensitivity — two-year delay in uptake (BEV + PHEV)\n\n**UKPN Total**\n\n" + sens_table("ev", "UKPN Total", evT, 2024, "UKPN"),
-            "**EPN**\n\n" + sens_table("ev", "EPN", evT, 2024, "EPN")])
+        ed3 = (bm.get("long_term_and_sensitivities") or {}).get("ed3_sensitivity") or {}
+        lt_tabs = ed3_tables(SN, ed3)
         sel = [LT["years"].index(y) for y in (2024, 2025, 2030, 2035, 2040, 2045, 2050)]
         def row(name, vals, div=1, d=0):
             return f"| {name} | " + " | ".join(f"{vals[i] / div:,.{d}f}" for i in sel) + " |"
@@ -303,7 +334,7 @@ DFES vs HT = the effect of tRESP. {AC['key']['sens']}. {AC['key']['smmt']}. {AC[
   previous years' closing totals, so nothing resets in April. The Heat Pump installed position stays anchored at the **DFES 31 March 2025 stock
   only** plus every installation since April 2025; it is never re-anchored to a later DFES 31 March value (that would put a step in the line).
   The later DFES openings are reported below as a diagnostic only.
-- **FY figures stay FY 2025/26** (KPI cards, Actual vs DFES, QA totals, the heat pump sensitivity baseline at 31 March 2026). Each later financial
+- **FY figures stay FY 2025/26** (KPI cards, Actual vs DFES, QA totals, the heat pump installed position at 31 March 2026). Each later financial
   year the data reach gets one extra "FY ... to Date" card (sum of its months to the latest month). Solar PV's DFES <=4 kW band reference
   accumulates each year's band uptake / 12 per month over the same months; it remains a reference only (no percentage).
 - EV is unchanged (C1 actuals and SMMT nowcast, buses and HGVs excluded; Network start = DFES 31 March 2025 stock as published).
@@ -459,7 +490,7 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
 - Areas with no DFES 2026 Heat Pump series ({', '.join(f'{la_names.get(c, c)} ({c})' for c in no_series)}) show actual installations and a neutral
   "no DFES 2026 series for this area" state: no zero forecast line, no position line built on a missing stock.
 
-## Long-term forecasts to 2050 and uptake sensitivities (review build {bm.get('version', '')})
+## Long-term forecasts to 2050 and the ED3 sensitivity (review build {bm.get('version', '')})
 - **Long-Term Forecast to 2050** (EV, Heat Pump, Solar PV): the annual 31 March values of the source forecasts, plotted as published (no
   interpolation, extension or recalibration to actuals / nowcasts). Source year Y = stock or capacity at 31 March Y+1 = end of FY Y/Y+1; every
   source provides 2024-2050, so the charts run FY 2024/25 to FY 2050/51. EV and Heat Pump lines follow the Series tick-boxes and the EV Type /
@@ -467,28 +498,39 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   values; EV and NESO / UKPN lines at UKPN Total are EPN + LPN + SPN. Solar PV shows the DFES 2026 Holistic Transition rooftop **<= 4 kW**
   band only in MW (Review v1.9, approved by user 2026-12-10: the 4-150 kW band is no longer shown or embedded; aggregated from the workbook's
   LSOA values with the shared lookup, matching the network-level totals within 0.1 kW). EV chargers: no comparable long-term forecast (DFES forecasts vehicles).
-- **ED3 submitted sensitivity — Heat Pump, 45% of DFES annual additions** (the sensitivity submitted for ED3; not a DFES scenario; Review v1.4, relabelled v1.7): S(FY 2025/26) = the dashboard's
-  estimated installed heat pump stock at 31 March 2026 = DFES 31 March 2025 stock + installations in FY 2025/26 (the installed-position value;
-  an actual-based estimate, not a stock census); S(y) = S(y-1) + 0.45 x (DFES(y) - DFES(y-1)) to FY 2032/33, each year's uptake spread over 12
-  equal months. UKPN Total uses the network-level DFES stock and increments; licence areas, LAs and LAEPs their source-modelled values; areas
-  without a DFES 31 March 2025 stock have no baseline. Installations are not split by heat pump type, so the Domestic and Hybrid views show the
-  45% uptake only (no cumulative line and no allocated starting stock).
+- **ED3 sensitivity** (approved by user 2026-12-15; replaces the 45% / two-year-delay sensitivities): the sensitivity submitted in UK Power
+  Networks' ED3 business plan, not a DFES scenario. Yearly UKPN totals and scaling factors as supplied by the user (2026-12-15):
+  `lookups/ed3_sensitivity_factors.csv` with `lookups/ed3_sensitivity_factors.provenance.json`. **Convention:** source year Y = stock at 31 March
+  Y+1, so the values run FY 2025/26 (31 March 2026) to FY 2050/51 (31 March 2051); confirmed against the supplied figures (heat pumps 2025:
+  DFES LSOA sum 151,007 x 0.658897 = 99,498). Monthly values are 12 equal steps between the 31 March values; there is nothing before 31 March 2026.
+- **Heat pumps:** S(LSOA, y, type) = factor(y) x DFES 2026 Holistic Transition (LSOA, y, type) for "Domestic heat pump" (Lct_BB005) and
+  "Domestic hybrid heat pump" (Lct_BB006), sheet "Domestic Heating" of the heating workbook (the sealed candidate's); summed over UKPN LSOAs
+  (majority licence area in the shared lookup) to LA, LAEP, licence area and UKPN Total. UKPN Total = the LSOA sum (approved 2026-12-15), so
+  in the ED3 sensitivity chart the original DFES line at UKPN Total is the LSOA sum, while the long-term chart and the monthly charts keep the
+  workbook's network-level DFES totals (unchanged). Shown for every HP Type (Total, heat pumps, hybrids). Build-blocking QA: UKPN within 0.1%
+  of the supplied total every year.
+- **Electric vehicles (option (a), approved 2026-12-15; extended by the user 2026-12-15 to every battery-electric class):** f_eff(y) =
+  supplied UKPN BEV-cars total(y) / sum over UKPN LSOAs of DFES 2026 Holistic Transition "BEV Cars" (sheet "cars" of the car / van workbook).
+  BEV S(LSOA, y) = f_eff(y) x DFES BEV cars(LSOA, y) + DFES BEV vans, taxis, PHVs and motorcycles (LSOA, y); PHEV S = DFES PHEV cars + vans
+  (unchanged); EV Total S = BEV S + DFES PHEV. The classes and sheets are exactly those of the dashboard's DFES BEV / PHEV lines
+  (`integration_runner/dashboard_integration/anchors.py:116-122`, `config.py:66-76`); the build checks that the DFES BEV / PHEV rebuilt from
+  them equal the dashboard's DFES anchors at every geography. LSOA values are summed to LA, LAEP, licence area and UKPN Total. The supplied
+  factor applied directly to the cars distribution misses the supplied totals by 0.05-0.36%, so the effective factor is used and the UKPN cars
+  component equals the supplied total exactly; f_eff is reported next to the supplied factor (table below). Build-blocking QA: cars component
+  UKPN = supplied total (<= 0.001%); |f_eff / supplied factor - 1| <= 1% (wrong source); DFES BEV - S BEV = (1 - f_eff) x DFES BEV cars and
+  S PHEV = DFES PHEV at every geography (<= 0.01). Where f_eff exceeds 1 (the years with a negative reduction in the table below) the
+  sensitivity is above DFES by (f_eff - 1) x DFES BEV cars. Shown with EV Type BEV and Total, labelled "ED3 sensitivity"; hidden for EV Type PHEV
+  (plug-in hybrids are unchanged from DFES; the series key says so).
+- **Where it is shown:** an overlay on the Heat Pump monthly and installed-stock charts and on the EV stock and quarterly charts, clipped to
+  each chart's period (latest actual / estimate month) with the "Sensitivity" tick-box; not on the EV cumulative chart (its lines are measured
+  from 31 March 2025, which the sensitivity does not have); a purple line on the long-term chart (FY 2025/26 to FY 2050/51, with the tick-box);
+  and the ED3 sensitivity chart and table (FY 2025/26 to FY 2050/51: original DFES on the same LSOA basis, yearly factor, sensitivity,
+  additions). Calculated in `data_manager/review_forecasts.py` (unit-tested), embedded once; LSOA level shows no long-term or sensitivity charts.
 - **Actuals charts end at the latest actual month** (Review v1.5), detected from the data each build embeds (not hard-coded): Heat Pump
   {cut.get('hp_actual')}, Solar PV {cut.get('solar_actual')}, EV chargers {cut.get('chargers_actual')} (ZapMap public listings to {cut.get('zapmap_listed')}, blank after),
   EV C1 actuals {cut.get('ev_actual')} and SMMT nowcast {cut.get('ev_nowcast')} (the EV charts end at the nowcast month while it is shown, otherwise
   at the latest actual). DFES, NESO and sensitivity overlays on those charts are clipped to the same month; the source forecasts are not truncated.
   When a new candidate adds months, the charts extend automatically.
-- **Sensitivity overlays** ("Sensitivity" tick-box): clipped to the chart period. The Heat Pump installed-stock chart shows the sensitivity
-  anchor at 31 March 2026 (= the installed-position value); monthly sensitivity additions start in April 2026, so they appear only once actuals
-  run past March 2026. EV overlays show the delayed sensitivity over the displayed period (no additional EVs before April 2027). The full
-  sensitivities to March 2033 and the long-term forecasts to FY 2050/51 are in their own charts. Annual charts, tables and overlays use the
-  same embedded values (data_manager/review_forecasts.py).
-- **ED3 submitted sensitivity — EV two-year delay in uptake** (the sensitivity submitted for ED3; not a DFES scenario): S(FY 2024/25) = DFES stock at 31 March 2025; no additions
-  in FY 2025/26 and FY 2026/27; from FY 2027/28 the DFES annual addition of two years earlier (FY 2027/28 receives the DFES FY 2025/26 addition)
-  to FY 2032/33. BEV and PHEV separately; no C1 actuals or SMMT nowcast are used.
-- Both sensitivities use DFES 2026 Holistic Transition, the only DFES scenario in the dashboard's forecast files (the DFES workbooks also hold
-  Electric Engagement, Hydrogen Evolution and Falling Behind, which this dashboard does not load). Sensitivities are calculated in
-  `data_manager/review_forecasts.py` (unit-tested) from the annual anchors and embedded; LSOA level shows no long-term or sensitivity charts.
 
 ## Forecast monthly interpolation (Heat Pump; review build {bm.get('version', '')})
 - DFES 2026 and NESO values are annual stocks anchored at 31 March (regulatory year Y = stock at 31 March Y+1; source_year 2024 -> 31 March
@@ -646,7 +688,7 @@ Plotly's rendered DOM boxes (legend vs plot area, x / y tick labels and axis tit
 |---|---|---|---|---|---|
 {lay_rows or '| (browser layout check not run) | | | | | |'}
 
-## Long-term forecasts and sensitivities (values embedded in the page)
+## Long-term forecasts and the ED3 sensitivity (values embedded in the page)
 {lt_tabs}
 
 ## Heat Pump DFES controls and coverage (reported here, not on the dashboard)
@@ -689,8 +731,10 @@ Mark each item Agree / Comment. Note the technology, area and month for anything
 6. [ ] EV Chargers: domestic charger notifications (de-duplicated) as the main series; public charging as ZapMap devices / EVSEs / connectors
        / locations, first listed, snapshot {cman['zapmap']['latest_added'][:10]}.
 7. [ ] Spot-check at least one LA, one LAEP and one LSOA you know well.
-7a. [ ] Long-Term Forecast to 2050 (EV, Heat Pump, Solar PV) and the two ED3 submitted sensitivities (Heat Pump 45% of DFES annual additions;
-        EV two-year delay) are clear and clearly separate from official DFES scenarios.
+7a. [ ] Long-Term Forecast to 2050 (EV, Heat Pump, Solar PV) and the ED3 sensitivity (approved 2026-12-15: DFES 2026 Holistic Transition x
+        the supplied yearly factor; heat pumps incl. hybrids at every HP Type; electric vehicles with EV Type BEV and Total: battery-electric
+        cars scaled, other battery-electric vehicles and plug-in hybrids as in DFES; hidden for PHEV)
+        are clear and clearly separate from official DFES scenarios.
 7b. [ ] Review v1.7: short legend names (Actual, DFES 2026, HT, HTB, Estimate, ED3 sensitivity) with the series key and hover descriptions;
         no legend / axis overlap on your screen (also at 125% zoom); selector tooltips.
 7c. [ ] Review v1.8 / v1.8.1: EV actual = published C1 after a DFES 31 March 2025 start (the first-quarter change includes the C1 − DFES
