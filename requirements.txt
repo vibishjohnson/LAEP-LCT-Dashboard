@@ -6,3 +6,6 @@ flask==2.3.3
 werkzeug==2.3.7
 pytest==7.4.0
 python-dateutil==2.8.2
+# ZapMap SFTP download (data_manager/zapmap_sftp.py; approved 2026-12-16)
+paramiko==5.1.0
+keyring==25.7.0

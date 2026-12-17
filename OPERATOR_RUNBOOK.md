@@ -59,7 +59,9 @@ vintage is more than 92 days old; ECR when more than 183 days old (thresholds ar
       when replacing). Either the PascalCase export or the lower-case Databricks extract is accepted. Then rebuild **both** the MCS
       candidate and the charger candidate (not needed if the bytes are identical: candidates identify sources by SHA-256 and stay
       current, `data_manager/mcs/candidate.py:326`).
-- [ ] **ZapMap**: **EV CHARGERS** (`/ev-chargers`) register the snapshot as kind `zapmap` → **Build charger candidate**.
+- [ ] **ZapMap**: downloaded and registered automatically from SFTP (setup and details: `HOW_TO_UPDATE_DATA.md` section 3a). Check the
+      ZapMap row on `/data-status` shows the last automated run OK for the expected month (or `python -m data_manager.zapmap_sftp status`),
+      then **EV CHARGERS** (`/ev-chargers`) → **Build charger candidate**. Manual fallback: register the snapshot as kind `zapmap`.
 - [ ] **ECR large** (only if a new file is supplied): replace `lct\ecr_large.csv` (no upload page) → rebuild the MCS candidate.
       ECR small and Battery Storage are deferred; the SmartConnect Device report is not used.
 - [ ] Build and validate the review dashboard (below).
@@ -123,6 +125,26 @@ Do not attempt publication without a cited human approval.
 
 ### "register both sources first (lct_register, zapmap)" when building the charger candidate
 - Register the LCT Register (on LCT REGISTER) and the ZapMap snapshot (on EV CHARGERS), then build again (`data_manager/chargers_web.py:82-84`).
+
+### ZapMap automated SFTP download (`/data-status` warning or `python -m data_manager.zapmap_sftp status`)
+Setup: `HOW_TO_UPDATE_DATA.md` section 3a. Every run is a line in `<workspace>\zapmap_sftp\runs.jsonl`.
+- **SCHEMA_MISMATCH**: ZapMap's file lacks columns the charger candidate needs (or its parts have different headers). Nothing was
+  registered; the current ZapMap registration is unchanged. Open `<workspace>\zapmap_sftp\<YYYY-MM>\schema_check.json` and report the
+  column difference to the data owner. Do not rename columns by hand or invent a mapping: a mapping is a code change that needs
+  approval. Until then the previous snapshot stays in use (or register a corrected file manually on EV CHARGERS).
+- **AUTH_FAILED**: password missing, wrong or expired, or a key problem. Confirm the credentials with the ZapMap account manager, run
+  `python -m data_manager.zapmap_sftp set-password`, then `test-connection`. A key inside the project folder is refused: move it out
+  and update `LCT_ZAPMAP_SFTP_KEY`.
+- **HOSTKEY_MISMATCH**: the server presented a different host key; the connection was dropped before login. **Do not work around it.**
+  Ask ZapMap to confirm the new fingerprint through a trusted channel; changing the pinned value (`HOST_KEY_SHA256` in
+  `data_manager/zapmap_sftp.py`) is a reviewed code change.
+- **ERROR**: read the message (network, server file changed after download, another fetch running, workspace inside a protected tree).
+  A downloaded file is never overwritten: if ZapMap re-issued a month, move `<workspace>\zapmap_sftp\<YYYY-MM>\` aside and run `fetch`.
+- **NOT_YET_AVAILABLE** for several days after the expected date: check ZapMap's notices or ask the account manager; nothing to fix locally.
+- Scheduled task: see it in Task Scheduler ("LCT ZapMap SFTP download"). It runs only when you are logged on. Remove it with
+  `powershell -ExecutionPolicy Bypass -File scripts\schedule_zapmap_sftp.ps1 -Unschedule`.
+- Never paste the SFTP password or private key into chat, e-mail, tickets or files. If it may have been disclosed, ask ZapMap to
+  rotate it and run `set-password` again.
 
 ### "a review build is already running" / "a candidate is already being built" (HTTP 429)
 - Wait for the current job to finish (the page shows its state) and retry.

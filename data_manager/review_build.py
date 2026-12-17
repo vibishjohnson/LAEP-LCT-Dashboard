@@ -1404,6 +1404,35 @@ SELFTEST_JS = r"""
                 while ((m = re.exec(s)) !== null) { out.push({ term: label, context: s.slice(Math.max(0, m.index - 40), m.index + m[0].length + 40).replace(/\s+/g, ' ') }); if (out.length > 40) return; } });
             return out;
         }
+        // ---------------- public charging (ZapMap first listed) at Network level: the expected blank months follow the embedded snapshot
+        // (approved 2026-12-16): months after the snapshot's latest listing month (__REVIEW_META.zapmap_snapshot = manifest latest_added,
+        // the same month the build blanks after) are blank, not zero; months up to it equal the embedded candidate values (__REVIEW_X.evc);
+        // when no month shown is after it, no blanking is expected
+        function reviewZapBlankCheck(cases, X, META) {
+            const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            const per = s => { s = String(s == null ? '' : s).trim(); let m = /^(\d{4})-(\d{2})/.exec(s); if (m) return `${m[1]}-${m[2]}`;
+                m = /^([A-Za-z]{3})[a-z]* (\d{4})$/.exec(s); const i = m ? MON.indexOf(m[1].charAt(0).toUpperCase() + m[1].slice(1, 3).toLowerCase()) : -1;
+                return i < 0 ? null : `${m[2]}-${String(i + 1).padStart(2, '0')}`; };
+            const last = String((META || {}).zapmap_snapshot || '').slice(0, 7), cut = ((META || {}).cutoffs || {}).zapmap_listed;
+            const bad = [], after = new Set();
+            if (!/^\d{4}-\d{2}$/.test(last) || (cut != null && cut !== last)) bad.push(`snapshot month unknown or inconsistent (${last} / ${cut})`);
+            const net = (cases || []).filter(c => c.level === 'Network');
+            if (!net.length) bad.push('no Network EV Chargers case');
+            net.forEach(c => {
+                const t = (((c.raw || {}).monthlyChart) || []).find(q => /devices first listed/i.test(q.name || ''));
+                const rows = (((X || {}).evc || {}).dno || {})[c.area];
+                if (!t || !rows) { bad.push(`${c.label}: no public devices series or embedded values`); return; }
+                (t.x || []).forEach((x, i) => { const p = per(x), v = t.y[i];
+                    if (!p) { bad.push(`${c.label}: month label ${x}`); return; }
+                    if (p > last) { after.add(p); if (v != null) bad.push(`${c.label} ${p}: ${v} after the snapshot (want blank)`); return; }
+                    const want = rows[p] ? rows[p].pub_dev : 0;
+                    if (v == null || want == null || Math.abs(v - want) > 1e-9 * Math.max(1, Math.abs(want))) bad.push(`${c.label} ${p}: ${v} (want ${want})`); });
+            });
+            const blank = Array.from(after).sort();
+            return { passed: !bad.length, snapshot_month: last, blank_months: blank, cases: net.length, mismatches: bad.slice(0, 10),
+                     expected: blank.length ? `blank from ${blank[0]} to ${blank[blank.length - 1]}; to ${last} = candidate values`
+                                            : `no month shown is after the snapshot month ${last}: no blanking needed; every month = candidate values` };
+        }
         // ---------------- self-test (runs only with #selftest; drives the real page and records results)
         async function reviewSelfTest() {
             const res = { started: new Date().toISOString(), cases: [], checks: [] };
@@ -1646,7 +1675,8 @@ SELFTEST_JS = r"""
                                                                                                     && document.getElementById('reviewLaepNote').textContent === __REVIEW_X.acc.coverage.text });
             res.checks.push({ check: 'LSOA views (Heat Pump, Solar PV, EV Chargers) render KPIs and charts', passed: res.cases.filter(c => ok(c) && c.level === 'LSOA' && c.tech !== 'EV Vehicles').every(c => (c.kpis || []).length > 0 && (c.monthly || []).some(t => t.n > 0)) });
             res.checks.push({ check: 'EV Vehicles at LSOA shows no data (no C1 LSOA release)', passed: by('EV Vehicles').filter(c => c.level === 'LSOA').every(c => (c.monthly || []).every(t => t.n === 0) || !(c.kpis || []).length) });
-            res.checks.push({ check: 'public charging blank after the ZapMap snapshot (not zero)', passed: by('EV Chargers').filter(c => c.level === 'Network').every(c => { const t = (c.monthlyRaw || []).find(x => /devices first listed/i.test(x.name)); return !t || t.y.slice(-2).every(v => v == null); }) });
+            res.checks.push(Object.assign({ check: 'public charging blank after the ZapMap snapshot (not zero): months after the snapshot\'s latest listing month blank; months up to it = the candidate values (none after: no blanking needed)' },
+                                          reviewZapBlankCheck(by('EV Chargers'), __REVIEW_X, __REVIEW_META)));
             const steady = c => (c.monthlyRaw || []).filter(t => /^(DFES|Holistic)/.test(t.name || '')).every(t => {
                 const y = (t.y || []).map(Number); const x = c.monthlyX || []; const byFy = {};
                 y.forEach((v, i) => { if (!isNaN(v) && x[i]) { const p = x[i]; const fy = +p.slice(0, 4) - (+p.slice(5, 7) < 4 ? 1 : 0); (byFy[fy] = byFy[fy] || []).push(v); } });

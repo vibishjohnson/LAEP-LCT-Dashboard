@@ -121,6 +121,47 @@ reported in the profile, not reclassified (`data_manager/lct_register.py:19-20`)
 Domestic charger notifications (Connected, repeat notifications counted once) and public charging (ZapMap devices / connectors by
 first-listing month) are kept separate. Months after the ZapMap snapshot are blank, never zero.
 
+### 3a. ZapMap: automated monthly SFTP download (approved by user 2026-12-16)
+
+ZapMap publishes `monitor_locations_v1/<YYYY>/<MM>/monitor_locations_v1_<YYYY>_<MM>_*.csv` on `sftp.zapmap.com` (user `ukpn`) on the
+2nd working day of each month. `data_manager/zapmap_sftp.py` downloads and registers it; step 2 above (manual upload) still works.
+
+**One-time setup** (in the project folder):
+1. `python -m data_manager.zapmap_sftp set-password` — type the SFTP password at the hidden prompt (twice). It is stored in Windows
+   Credential Manager (service `lct-zapmap-sftp`, user `ukpn`), never in a file. Key-based login instead (preferred, ask the ZapMap
+   account manager): put the private key **outside the project folder** and set the user environment variable
+   `setx LCT_ZAPMAP_SFTP_KEY "C:\Users\<you>\.ssh\zapmap_ukpn"` (an encrypted key's passphrase: `set-password --key-passphrase`).
+2. `python -m data_manager.zapmap_sftp test-connection` — checks the server's pinned host key
+   (RSA `SHA256:+ltlJ9OBsbDG5+9AYUD/yAC5zI4WfI5OtDSphDyUVf4`), logs in and lists the newest month. `--no-auth` checks only the
+   handshake and host key.
+3. `powershell -ExecutionPolicy Bypass -File scripts\schedule_zapmap_sftp.ps1` — a Task Scheduler task "LCT ZapMap SFTP download"
+   runs `fetch` every weekday at 08:00, as you, only when you are logged on (no Windows password stored). Remove it with
+   `-Unschedule`. A custom workspace: `-Workspace <folder>`.
+
+**What `fetch` does** (`python -m data_manager.zapmap_sftp fetch [--month YYYY-MM]`; default the newest month on the server):
+- Downloads to `<LCT_MCS_WORKSPACE or lct_sources>\zapmap_sftp\<YYYY-MM>\parts\` (temporary file, atomic rename, read-only, never
+  overwritten; the folder is git-ignored). Several parts are joined into one `..._combined.csv` with one header.
+- Skips the month when the same SHA-256 is already registered (ALREADY_REGISTERED; nothing downloaded again).
+- Checks the columns the charger candidate needs (`data_manager/chargers.py` `ZAPMAP_REQUIRED`). Any missing → **SCHEMA_MISMATCH**,
+  not registered; the column comparison is in `<month>\schema_check.json`. No column mapping is invented.
+- Profiles the file: UKPN scope (EPN / SPN / LPN / excluded, `postal_code` → postcode lookup → LSOA21 → licence area) and the row
+  change against the current registration (warning above ±20%).
+- Registers it exactly like the `/ev-chargers` upload (kind `zapmap`), name "ZapMap monitor locations <YYYY-MM> (SFTP)", reason
+  "Automated monthly SFTP download"; the previous registration stays in the history. **No candidate is built**: build the charger
+  candidate on `/ev-chargers` when ready.
+- Appends one line to `<workspace>\zapmap_sftp\runs.jsonl`: time, month, files, SHA-256, rows, status (OK / ALREADY_REGISTERED /
+  NOT_YET_AVAILABLE / SCHEMA_MISMATCH / AUTH_FAILED / HOSTKEY_MISMATCH / ERROR), message (no secrets).
+  `python -m data_manager.zapmap_sftp status` shows the recent runs.
+
+`/data-status` (ZapMap row) shows the last automated run and the next expected release: data month M from the **3rd weekday
+(Mon–Fri) of month M+1**. UK bank holidays are not considered, so after a bank holiday the file may arrive a weekday later.
+NOT_YET_AVAILABLE means the newest month on the server is registered and that date has passed; ALREADY_REGISTERED means up to date.
+A SCHEMA_MISMATCH / AUTH_FAILED / HOSTKEY_MISMATCH / ERROR run is shown as a warning. Recovery: `OPERATOR_RUNBOOK.md` (Troubleshooting).
+
+**Security:** ZapMap data is licensed: it stays in the workspace and is never committed or uploaded. Never share or write down the
+SFTP credentials (not in chat, e-mail, files or command lines); prefer key-based authentication; rotate the password with ZapMap
+periodically and after any suspected disclosure, then run `set-password` again.
+
 **Domestic chargers with a blank property type** (D1, approved by user 2026-12-08; `data_manager/chargers.py`, `evcc-method/2`): a
 Connected charger whose Property_Type is blank counts as domestic when its rating (Import_Rating, kW) is 7.6 kW or less or unknown,
 otherwise as non-domestic. "Domestic" and "Non Domestic" are used as recorded; other values such as "Unknown" stay non-domestic / unknown.

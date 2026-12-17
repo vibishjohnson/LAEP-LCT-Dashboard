@@ -451,14 +451,22 @@ def _source_table(repo, store, today, cache, cut, meta, sm, act, mcs_last, mc, m
             if c.get("zapmap_sha256") == cur_sha["zapmap"] and c.get("zapmap"):
                 z_v, z_snap, znote = c["zapmap"], c.get("zapmap_snapshot"), f"vintage from candidate {c['id']} (built from this file)"
                 break
+    try:        # automated monthly SFTP download (data_manager.zapmap_sftp): last run and next expected release
+        from . import zapmap_sftp as ZS
+        auto = ZS.status_summary(store.root, today)
+    except Exception as e:      # noqa: BLE001 - shown on the page
+        auto = {"notes": [f"Automated SFTP download status unavailable: {type(e).__name__}"], "warning": None}
+    zwarn = None if zrec else (f"No ZapMap snapshot is registered in the Data Manager: using the fallback file {cur['zapmap']}. "
+                               f"Register the snapshot on /ev-chargers.")
+    if auto.get("warning"):
+        zwarn = f"{zwarn} {auto['warning']}" if zwarn else auto["warning"]
     row("zapmap", "ZapMap public charge-point snapshot", "charger candidate (public charging)", [("EV CHARGERS", "/ev-chargers")],
         cur["zapmap"], f"REGISTERED ({zrec.get('original_filename')}, {zrec.get('registered_at')})" if zrec else "FALLBACK (not registered)",
         f"snapshot {z_snap}, latest listing {z_v}" if z_v else None, z_v[:7] if z_v else None, cur_sha["zapmap"],
         [c["id"] for c in cc if c.get("zapmap_sha256") != cur_sha["zapmap"]],
-        warning=None if zrec else (f"No ZapMap snapshot is registered in the Data Manager: using the fallback file {cur['zapmap']}. "
-                                   f"Register the snapshot on /ev-chargers."),
+        warning=zwarn,
         notes=[znote or "vintage unknown: no charger candidate was built from this file",
-               None if os.path.exists(cur["zapmap"]) else "FILE MISSING"], due_on=z_v)
+               None if os.path.exists(cur["zapmap"]) else "FILE MISSING", *auto.get("notes", [])], due_on=z_v)
 
     # DfT VEH0135 (C1 actuals): DfT staging store, C1 candidate registry, live C1 release
     if dft_registry_root is None:

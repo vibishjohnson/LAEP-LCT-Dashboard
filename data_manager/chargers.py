@@ -206,11 +206,16 @@ def domestic_classification(c, months):
 
 
 # ------------------------------------------------------------------ ZapMap public charge points
+# Columns the charger candidate needs from a ZapMap snapshot (also checked by data_manager.zapmap_sftp before registering).
+ZAPMAP_REQUIRED = ["zapmap_connector_uid", "zapmap_evse_uid", "zapmap_device_uid", "zapmap_location_uid", "connector_power_kw",
+                   "power_band_name", "postal_code", "zapmap_connector_added_date"]
+# Read when present (not required): snapshot period, location type, connector deleted date.
+ZAPMAP_OPTIONAL = ["date_start_period", "zapmap_location_type", "zapmap_connector_deleted_date"]
+
+
 def zapmap(path, geo):
     z = pd.read_csv(path, dtype=str, keep_default_na=False)
-    need = ["zapmap_connector_uid", "zapmap_evse_uid", "zapmap_device_uid", "zapmap_location_uid", "connector_power_kw",
-            "power_band_name", "postal_code", "zapmap_connector_added_date"]
-    miss = [c for c in need if c not in z.columns]
+    miss = [c for c in ZAPMAP_REQUIRED if c not in z.columns]
     if miss:
         raise ChargerError(f"ZapMap file is missing {miss}")
     if z.zapmap_connector_uid.duplicated().any():
