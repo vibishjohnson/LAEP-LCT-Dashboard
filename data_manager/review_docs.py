@@ -120,6 +120,14 @@ def write(out_dir):
     cman = _j(os.path.join(cdir, "manifest.json"))
     ev_meta = _j(os.path.join(REPO, "project", "output_processed", "integration", "metadata.json"))
     smmt = _j(os.path.join(REPO, "project", "output_processed", "integration", "smmt_nowcast_manifest.json"))
+    sn = bm.get("smmt_nowcast") or {}
+    if sn.get("source") == "candidate":           # approved by user 2026-12-17: the selected SMMT nowcast candidate, not the live files
+        smmt = {k: sn.get(k) for k in ("candidate_id", "baseline_period", "latest_nowcast_month", "nowcast_months")}
+    smmt_src = (f"sealed SMMT nowcast candidate (seal `{(sn.get('seal_sha256') or '')[:16]}`, QA {sn.get('qa')}) embedded instead of the live "
+                f"nowcast files `{(sn.get('live_nowcast_not_used') or {}).get('candidate_id')}` (to {(sn.get('live_nowcast_not_used') or {}).get('latest_nowcast_month')})"
+                if sn.get("source") == "candidate" else (sn.get("note") or "live nowcast files (no SMMT nowcast candidate selected)"))
+    # analyst page data (Sentinel P3 F4): the pre-exclusion nowcast is ev_exclusion.live.<area>.<fuel>.nowcast_source, from this source
+    smmt_src += f"; page data: `ev_exclusion.nowcast_source` = `{sn.get('source', 'live')}`"
     per = pd.read_csv(os.path.join(REPO, "lct_sources", "candidates", mid, "periods.csv"))
     cper = pd.read_csv(os.path.join(cdir, "periods.csv"))
     pv = pd.read_csv(os.path.join(cdir, "private_dno_monthly.csv"))
@@ -353,7 +361,7 @@ differences and is not a reconciliation. LA / LAEP values: `hp_later_fy_dfes_ope
     evr = evb.get("report") or {}
     ev_note = evb.get("note") or "EV actuals exclude buses and HGVs (DfT VEH0142 body-type split of the C1 release); forecasts are DFES/NESO as published."
 
-    def ev_table(rows, kind):
+    def ev_table(rows, kind, src="Live"):
         if not rows:
             return f"_No {kind} adjusted._"
         d = pd.DataFrame(rows)
@@ -363,7 +371,7 @@ differences and is not a reconciliation. LA / LAEP values: `hp_later_fy_dfes_ope
         a = pd.concat([utot, uk, tot, d], ignore_index=True)
         order = {"UKPN Total": 0, "EPN": 1, "LPN": 2, "SPN": 3}
         a = a.assign(o1=a.geo.map(order), o2=a.fuel.map({"BEV + PHEV": 0, "BEV": 1, "PHEV": 2})).sort_values(["period", "o1", "o2"])
-        return "| Period | Area | Fuel | Live | Buses + HGVs excluded | Review |\n|---|---|---|---|---|---|\n" + "\n".join(
+        return f"| Period | Area | Fuel | {src} | Buses + HGVs excluded | Review |\n|---|---|---|---|---|---|\n" + "\n".join(
             f"| {r.period} | {r.geo} | {r.fuel} | {int(r.live):,} | {int(r.excluded):,} | {int(r.review):,} |" for r in a.itertuples())
     ev_nc = evr.get("nowcast") or {}
     anc_v = ((evb.get("network_anchor") or {}).get("dfes")) or {}
@@ -379,7 +387,8 @@ differences and is not a reconciliation. LA / LAEP values: `hp_later_fy_dfes_ope
                   f"{evb.get('source') or ''}\n\n**{ev_note}**\n\n### C1 actuals (network level)\n{ev_table(evr.get('dno_table'), 'actuals')}\n\n"
                   f"### Network 31 March 2025 starting point (DFES opening stock as published, BEV + PHEV)\n{anchor_txt}\n\n{anchor_note}\n\n"
                   f"Comparison-file copies: EV rows dropped {cmp_txt}.\n\n"
-                  f"### SMMT nowcast ({ev_nc.get('state', 'n/a')})\n{ev_nc.get('method', '')}\n\n{ev_table(ev_nc.get('dno_table'), 'nowcast months')}\n") if evb else "_No EV body-type split recorded._\n"
+                  f"### SMMT nowcast ({ev_nc.get('state', 'n/a')})\nSource: {smmt_src}.\n\n{ev_nc.get('method', '')}\n\n"
+                  f"{ev_table(ev_nc.get('dno_table'), 'nowcast months', 'Candidate' if sn.get('source') == 'candidate' else 'Live')}\n") if evb else "_No EV body-type split recorded._\n"
     # ---------------------------------------------------------------- README
     pg = bm.get("page") or {}
     readme = f"""# LAEP Low Carbon Technology Dashboard — update of {pg.get('updated', bm['built_at'])} — analyst notes
@@ -451,6 +460,7 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   geography (network / licence area / LA / LAEP) and fuel. Cars, vans, motorcycles, other and unallocated vehicles are kept. The split's own
   totals equal the live C1 values exactly (checked before subtracting).
 - Provisional SMMT nowcast `{smmt.get('candidate_id')}` (baseline {smmt.get('baseline_period')}, to {smmt.get('latest_nowcast_month')}); shown as provisional.
+  Source: {smmt_src}.
   {'The buses and HGVs of the baseline period are subtracted from every nowcast month (held flat; the nowcast is not split by body type).' if ev_nc.get('state') == 'adjusted' else 'Not shown by the page (stale baseline): unchanged.'}
 - Forecasts: DFES / UKPN Holistic Transition trajectories as published (not changed).
 - **Starting point at every level (Network, LA, LAEP):** {anchor_note} Every EV chart starts on 31 March 2025 from the DFES value of the

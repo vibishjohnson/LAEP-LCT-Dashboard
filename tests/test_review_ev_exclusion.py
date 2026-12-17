@@ -35,6 +35,38 @@ def current_veh0142(monkeypatch):
     monkeypatch.setattr(EX, "current_veh0142", lambda registry_root=None: CURRENT_VEH, raising=False)
 
 
+class NoSmmtCandidates:
+    """Stub SMMT nowcast candidate store (Sentinel P3 F2): a temporary root whose latest actual is 2026-06 and no candidates, so
+    the default SMMT selection of validate_selection / the review_build CLI is the live nowcast files and the real SMMT stores
+    (project/dft_staging/smmt_candidates, the Data Manager database) are never read."""
+
+    def __init__(self, root):
+        self.root = str(root)
+        self.candidates_dir = os.path.join(self.root, "smmt_candidates")
+        integ = os.path.join(self.root, *INT.split("/"))
+        os.makedirs(integ, exist_ok=True)
+        with open(os.path.join(integ, "metadata.json"), "w", encoding="utf-8") as f:
+            json.dump({"latest_actual_period": "2026-06"}, f)
+
+    def smmt_entries(self):
+        return []
+
+    def list_candidates(self):
+        return []
+
+    def inputs(self, hasher=None):
+        return {"fingerprint": "stub"}
+
+
+@pytest.fixture(autouse=True)
+def no_real_smmt_store(monkeypatch, tmp_path_factory):
+    """Sentinel P3 F2: review_status never builds the real SMMT candidate builder in these tests."""
+    from data_manager import review_status as RS
+    stub = NoSmmtCandidates(tmp_path_factory.mktemp("smmt_stub"))
+    monkeypatch.setattr(RS, "_smmt_builder", lambda repo: stub)
+    return stub
+
+
 def _sha(b):
     return hashlib.sha256(b).hexdigest()
 

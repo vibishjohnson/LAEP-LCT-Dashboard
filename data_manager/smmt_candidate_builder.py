@@ -142,14 +142,16 @@ class SMmtCandidateBuilder:
             con.close()
         return [dict(r) for r in rows]
 
-    def release_sources(self, baseline: str) -> Dict:
+    def release_sources(self, baseline: str, hasher=None) -> Dict:
         """C1 LSOA output and VEH0135 behind the live C1 actuals at `baseline`.
 
         The October release used experiments/.../outputs/c1_lsoa_quarterly.csv and ev/df_VEH0135.csv. A later C1-to-C1
         quarterly release keeps both in its sealed archive (quarterly_archive/<candidate_id>/candidate and /source), so
         the COMPLETE release ending at the baseline is used. Either way the LSOA output must reproduce the live actuals
         exactly (checked in calculate), so a wrong source fails closed.
+        hasher: file SHA-256 function (default: re-hash; see inputs).
         """
+        sha_file = hasher or _sha_file
         default = {"c1_lsoa_path": C1_LSOA_REL, "veh0135_path": VEH0135_REL, "release": "October C1 release outputs"}
         if baseline in set(pd.read_csv(self._p(C1_LSOA_REL), usecols=["period"])["period"]):
             return default
@@ -167,20 +169,23 @@ class SMmtCandidateBuilder:
             lsoa = f"{arch}/candidate/" + ("c1_lsoa_latest_vintage.csv" if m.get("option") == "B" else "c1_lsoa_append_only.csv")
             src_dir = self._p(f"{arch}/source")
             veh = [f"{arch}/source/{n}" for n in sorted(os.listdir(src_dir)) if n.endswith(".csv")
-                   and _sha_file(os.path.join(src_dir, n)) == m.get("source_sha256")] if os.path.isdir(src_dir) else []
+                   and sha_file(os.path.join(src_dir, n)) == m.get("source_sha256")] if os.path.isdir(src_dir) else []
             if os.path.exists(self._p(lsoa)) and veh:
                 return {"c1_lsoa_path": lsoa, "veh0135_path": veh[0], "release": m["release_id"]}
         raise CandidateError(f"No C1 LSOA output found for the live C1 actuals at {baseline} (no October output and no "
                              f"COMPLETE quarterly release archive for that period)")
 
-    def inputs(self) -> Dict:
-        """Everything a candidate depends on, with hashes. Its fingerprint detects stale candidates."""
+    def inputs(self, hasher=None) -> Dict:
+        """Everything a candidate depends on, with hashes. Its fingerprint detects stale candidates.
+        hasher: file SHA-256 function; default re-hashes every file. The /data-status listing passes review_status.HashCache.sha256
+        (path + size + mtime keyed, indicator only, Sentinel P3 F3 2026-12-17); generation and the review-build gate never do."""
+        sha_file = hasher or _sha_file
         integ = self._p(INTEGRATION_REL)
         meta = json.load(open(os.path.join(integ, "metadata.json"), encoding="utf-8"))
-        live = {n: _sha_file(os.path.join(integ, n)) for n in LIVE_WATCH if os.path.exists(os.path.join(integ, n))}
+        live = {n: sha_file(os.path.join(integ, n)) for n in LIVE_WATCH if os.path.exists(os.path.join(integ, n))}
         entries = self.smmt_entries()
         try:
-            srcs = self.release_sources(meta.get("latest_actual_period"))
+            srcs = self.release_sources(meta.get("latest_actual_period"), hasher=hasher)
         except CandidateError:
             srcs = {"c1_lsoa_path": C1_LSOA_REL, "veh0135_path": VEH0135_REL, "release": "unresolved"}
         inp = {
@@ -189,8 +194,8 @@ class SMmtCandidateBuilder:
             "c1_release": srcs["release"],
             "c1_lsoa_path": srcs["c1_lsoa_path"],
             "veh0135_path": srcs["veh0135_path"],
-            "c1_lsoa_sha256": _sha_file(self._p(srcs["c1_lsoa_path"])),
-            "veh0135_sha256": _sha_file(self._p(srcs["veh0135_path"])),
+            "c1_lsoa_sha256": sha_file(self._p(srcs["c1_lsoa_path"])),
+            "veh0135_sha256": sha_file(self._p(srcs["veh0135_path"])),
             "smmt_entries": [{k: e[k] for k in ("id", "year", "month", "bev_cars", "bev_vans", "phev_cars", "phev_vans")}
                              for e in entries],
         }
@@ -540,7 +545,9 @@ class SMmtCandidateBuilder:
     def load(self, cid: str) -> Dict:
         return json.load(open(os.path.join(self.folder(cid), "manifest.json"), encoding="utf-8"))
 
-    def verify(self, cid: str) -> Tuple[bool, str]:
+    def verify(self, cid: str, hasher=None) -> Tuple[bool, str]:
+        """hasher: file SHA-256 function (default: re-hash every file; only the /data-status listing passes a cache)."""
+        sha_file = hasher or _sha_file
         man = self.load(cid)
         if man.get("status") == "FAILED" and "seal_sha256" not in man:
             return False, "failed candidate (no data)"
@@ -548,16 +555,18 @@ class SMmtCandidateBuilder:
             return False, "manifest seal does not match"
         bad = [rel for rel, h in man["files_sha256"].items()
                if not os.path.exists(os.path.join(self.folder(cid), *rel.split("/"))) or
-               _sha_file(os.path.join(self.folder(cid), *rel.split("/"))) != h]
+               sha_file(os.path.join(self.folder(cid), *rel.split("/"))) != h]
         return (not bad), (f"modified or missing: {bad}" if bad else f"seal and {len(man['files_sha256'])} files verified")
 
-    def status(self, cid: str) -> Dict:
-        """Lifecycle state: VALIDATED / STALE / REJECTED / FAILED / TAMPERED. Never PUBLISHED in this build."""
+    def status(self, cid: str, current_fingerprint: Optional[str] = None, hasher=None) -> Dict:
+        """Lifecycle state: VALIDATED / STALE / REJECTED / FAILED / TAMPERED. Never PUBLISHED in this build.
+        current_fingerprint: inputs()["fingerprint"] computed once by a caller checking several candidates (default: computed here).
+        hasher: file SHA-256 function for verify / inputs (default: re-hash; only the /data-status listing passes a cache)."""
         man = self.load(cid)
         rej = os.path.join(self.folder(cid), "rejection.json")
         if man.get("status") == "FAILED":
             return {"state": "FAILED", "detail": "; ".join(man.get("errors", [])), "published": False}
-        ok, detail = self.verify(cid)
+        ok, detail = self.verify(cid, hasher=hasher)
         if not ok:
             return {"state": "TAMPERED", "detail": detail, "published": False}
         if os.path.exists(rej):
@@ -566,7 +575,7 @@ class SMmtCandidateBuilder:
         if man.get("method_id") != METHOD_ID:
             return {"state": "STALE", "detail": f"generated with superseded method {man.get('method_id')}; generate a new "
                                                 f"candidate ({METHOD_ID})", "published": False}
-        cur = self.inputs()["fingerprint"]
+        cur = current_fingerprint or (self.inputs(hasher=hasher) if hasher else self.inputs())["fingerprint"]
         if cur != man["inputs"]["fingerprint"]:
             return {"state": "STALE", "detail": "inputs changed since generation (SMMT entries, C1 baseline, VEH0135 "
                                                 "or live integration files); generate a new candidate", "published": False}

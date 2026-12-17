@@ -3,7 +3,9 @@ Data status and offline review builds in the LCT Data Manager (Flask blueprint).
 releases or candidates: a build writes a new review_build/dm_<timestamp>/ folder only.
 
   GET  /data-status                   sources, vintages, latest periods, candidates, review builds, refresh flags
-  POST /api/review/build              {mcs_candidate, charger_candidate, ev_split, confirm_mcs, confirm_chargers, confirm_review_only: true}
+  POST /api/review/build              {mcs_candidate, charger_candidate, ev_split, smmt_candidate, confirm_mcs, confirm_chargers, confirm_review_only: true}
+                                      (smmt_candidate empty = the newest valid SMMT nowcast candidate, else the live nowcast files;
+                                       "LIVE" = the live nowcast files, explicitly, never re-resolved)
   GET  /api/review/build/status       background job state
 """
 import os
@@ -63,14 +65,17 @@ def build():
     b = request.get_json(silent=True) or {}
     mcs, chg = (b.get("mcs_candidate") or "").strip(), (b.get("charger_candidate") or "").strip()
     split = (b.get("ev_split") or "").strip() or None
+    smmt_cid = (b.get("smmt_candidate") or "").strip() or None
     if not b.get("confirm_review_only") or b.get("confirm_mcs") != mcs or b.get("confirm_chargers") != chg:
         return jsonify({"ok": False, "error": "confirm the exact candidate versions and tick \"I have checked the selected data and want to produce a dashboard update\""}), 400
     store = _store()
     c1ws = _c1_workspace()
+    smmt_b = getattr(current_app.extensions.get("lct_smmt"), "builder", None)
     try:
-        sel = RS.validate_selection(mcs, chg, store, ev_split=split, c1_workspace=c1ws)
+        sel = RS.validate_selection(mcs, chg, store, ev_split=split, c1_workspace=c1ws, smmt_candidate=smmt_cid, smmt_builder=smmt_b)
     except RS.SelectionError as e:
         return jsonify({"ok": False, "error": str(e)}), 409
+    smmt_cid = RS.smmt_build_arg(sel.get("smmt"))  # resolved once: the validated candidate, "LIVE" when chosen explicitly, None = live fallback
     with ext["lock"]:
         if ext["job"].get("state") == "RUNNING":
             return jsonify({"ok": False, "error": "a review build is already running"}), 429
@@ -79,7 +84,8 @@ def build():
     def run(app):
         with app.app_context():
             try:
-                r = RS.build_review(mcs, chg, store, progress=lambda m: ext["job"].update(stage=m), ev_split=split, c1_workspace=c1ws)
+                r = RS.build_review(mcs, chg, store, progress=lambda m: ext["job"].update(stage=m), ev_split=split, c1_workspace=c1ws,
+                                    smmt_candidate=smmt_cid, smmt_builder=smmt_b)
                 ext["job"] = {"state": "BUILT_AND_DATA_QA_PASSED" if not r["data_qa_failed"] else "BUILT_WITH_DATA_QA_FAILURES", **r}
             except Exception as e:   # noqa: BLE001 - shown on the page
                 ext["job"] = {"state": "FAILED", "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-1500:]}

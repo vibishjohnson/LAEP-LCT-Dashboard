@@ -54,8 +54,15 @@
         {% for w in c.warnings %}<br><span class="muted cand-warning">{{ w }}</span>{% endfor %}{% endif %}</td><td><span class="badge {{ 'b-ok' if c.intact else 'b-bad' }}">{{ 'yes' if c.intact else 'NO' }}</span></td>
     <td><span class="badge {{ 'b-ok' if c.current else 'b-wait' }}">{{ 'current' if c.current else 'stale' }}</span>{% if c.stale_reason %}<br><span class="muted">{{ c.stale_reason }}</span>{% endif %}</td><td>{{ c.lct_vintage }}</td><td>{{ c.zapmap }}</td></tr>
 {% else %}<tr><td colspan="8" class="muted">No charger candidates — build one on <a href="/ev-chargers">EV CHARGERS</a>.</td></tr>{% endfor %}</table>
-<p class="muted">EV vehicles (C1 actuals and the SMMT nowcast) are always taken from the current live release files; they are refreshed through their
-    own guarded release pages, never from here.</p>
+<p class="muted">EV vehicles: the C1 actuals are always taken from the current live release files. The SMMT nowcast comes from the SMMT nowcast
+    candidate selected below (default: the newest valid one), or from the live nowcast files when "Live nowcast files" is chosen (the only choice
+    when no candidate is valid). Neither is published from here.</p>
+<h3>SMMT nowcast candidates (review builds use the selected one instead of the live nowcast files)</h3>
+<table class="grid" id="smmt-cands"><tr><th>Candidate</th><th>Built</th><th>Baseline</th><th>Nowcast months</th><th>QA</th><th>Seal</th><th>Usable</th></tr>
+{% for x in s.smmt_candidates %}<tr><td>{{ x.id }}</td><td class="muted">{{ x.created }}</td><td>{{ x.baseline }}</td><td>{{ x.months }}</td>
+    <td><span class="badge {{ 'b-ok' if x.qa_ok else 'b-bad' }}">{{ x.qa }}</span></td><td class="muted"><code>{{ x.seal or '—' }}</code></td>
+    <td><span class="badge {{ 'b-ok' if x.valid else 'b-wait' }}">{{ 'current' if x.valid else 'NOT USABLE' }}</span>{% if x.problem %}<br><span class="muted">{{ x.problem }}</span>{% endif %}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">No SMMT nowcast candidate — generate one on <a href="/smmt-nowcast">SMMT NOWCAST</a> (review builds then use the live nowcast files).</td></tr>{% endfor %}</table>
 <h3>EV body-type splits (review builds exclude buses and HGVs from EV actuals)</h3>
 <table class="grid" id="ev-splits"><tr><th>Split</th><th>Built</th><th>C1 periods</th><th>C1 release</th><th>QA</th><th>Seal</th><th>Usable</th></tr>
 {% for x in s.ev_splits %}<tr><td>{{ x.id }}</td><td class="muted">{{ x.created }}</td><td>{{ x.periods }}</td><td class="muted">{{ x.release or '—' }}</td>
@@ -74,6 +81,7 @@
     <p>MCS candidate: <select name="mcs" id="mcs">{% for c in s.candidates.mcs if c.qa_ok and c.intact %}<option value="{{ c.id }}">{{ c.id }} ({{ c.months }}{{ '' if c.current else ', STALE' }})</option>{% endfor %}</select></p>
     <p>Charger candidate: <select name="chg" id="chg">{% for c in s.candidates.chargers if c.qa_ok and c.intact %}<option value="{{ c.id }}">{{ c.id }} ({{ c.months }}{{ '' if c.current else ', STALE' }})</option>{% endfor %}</select></p>
     <p>EV body-type split (buses and HGVs excluded): <select name="evs" id="evs">{% for x in s.ev_splits if x.valid %}<option value="{{ x.id }}">{{ x.id }} ({{ x.periods }})</option>{% endfor %}</select></p>
+    <p>SMMT nowcast: <select name="smmt" id="smmt">{% for x in s.smmt_candidates if x.valid %}<option value="{{ x.id }}">{{ x.id }} ({{ x.months }}){{ ' - newest valid (default)' if loop.first else '' }}</option>{% endfor %}<option value="LIVE">Live nowcast files{{ '' if (s.smmt_candidates | selectattr('valid') | list) else ' (no valid SMMT nowcast candidate)' }}</option></select></p>
     <p>Type the MCS candidate id to confirm: <input id="cm" size="40"> &nbsp; Type the charger candidate id: <input id="cc" size="40"></p>
     <p><label><input type="checkbox" id="ro"> I have checked the selected data and want to produce a dashboard update</label></p>
     <button type="submit">Build dashboard update</button>
@@ -83,9 +91,9 @@
     <code>python -m data_manager.review_browser_test review_build\&lt;folder&gt;</code> then <code>python -m data_manager.review_docs review_build\&lt;folder&gt;</code>.</p>
 </div>
 <div class="card"><h2>Dashboard builds</h2>
-<table class="grid"><tr><th>Folder</th><th>Page</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>EV split</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th></tr>
+<table class="grid"><tr><th>Folder</th><th>Page</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>EV split</th><th>SMMT nowcast</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th></tr>
 {% for b in s.builds %}<tr><td>{{ b.folder }}</td><td class="muted">{{ b.file }}</td><td>{{ b.version }}</td><td class="muted">{{ b.built_at }}</td><td class="muted">{{ b.mcs }}</td><td class="muted">{{ b.chargers }}</td>
-    <td class="muted">{{ b.ev_split or '—' }}</td>
+    <td class="muted">{{ b.ev_split or '—' }}</td><td class="muted">{{ b.smmt or '—' }}</td>
     <td class="muted">{% if b.cutoffs %}HP {{ b.cutoffs.hp_actual }} · PV {{ b.cutoffs.solar_actual }} · EV {{ b.cutoffs.ev_actual }}{% endif %}</td>
     <td>{{ b.data_qa }}</td><td>{{ b.browser }}</td><td class="muted">{{ b.sha256 }}</td></tr>{% endfor %}</table>
 </div>
@@ -94,6 +102,7 @@ async function go(e) {
     e.preventDefault();
     const body = { mcs_candidate: document.getElementById('mcs').value, charger_candidate: document.getElementById('chg').value,
                    ev_split: (document.getElementById('evs') || {}).value || '',
+                   smmt_candidate: (document.getElementById('smmt') || {}).value || '',
                    confirm_mcs: document.getElementById('cm').value.trim(), confirm_chargers: document.getElementById('cc').value.trim(),
                    confirm_review_only: document.getElementById('ro').checked };
     const r = await fetch('/api/review/build', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

@@ -4,16 +4,20 @@ presentation change of 2026-12-14; builds before it wrote dashboard_review.html)
 It never writes to the live dashboard, published files, pins or release state.
 
   python -m data_manager.review_build --out review_build/<name> [--mcs-candidate MCSC-...] [--charger-candidate EVCC-...]
-                                      [--ev-split EVBT-...] [--c1-workspace <dir>]
+                                      [--ev-split EVBT-...] [--smmt-candidate SMMT-...|LIVE] [--c1-workspace <dir>]
   (omitted ids default to the newest candidates built from the current inputs and the newest valid EV body-type split of
   the C1 release in force; the selection is always checked by review_status.validate_selection and refused, exit code 2,
   if missing, tampered, failed-QA or stale)
 
 Data (all embedded, gzip + base64, served to the page's own fetch() calls by an offline shim):
-  EV            live C1 actuals and the current SMMT nowcast WITHOUT BUSES AND HGVs (approved 2026-12-03, review builds only):
+  EV            live C1 actuals and the SMMT nowcast WITHOUT BUSES AND HGVs (approved 2026-12-03, review builds only):
                 review value = live value - (Buses + HGV) of the selected EV body-type split (data_manager.ev_bodytype) at the same
                 period / geography / fuel; the nowcast months subtract the latest actual period's Buses + HGV (held flat);
                 data_manager.review_ev_exclusion. Forecasts (DFES / NESO) and metadata are byte copies.
+                SMMT nowcast source (approved by user 2026-12-17): a selected sealed, VALIDATED SMMT nowcast candidate
+                (--smmt-candidate SMMT-...; default the newest valid one whose baseline is the latest C1 actual) replaces the live
+                smmt_nowcast_{dno,la,laep}.csv + manifest as a whole; with no valid candidate the live nowcast files are embedded.
+                Recorded in build_manifest.json "smmt_nowcast" (analyst documents only).
   Heat Pump     the sealed MCS candidate staged exactly as data_manager.mcs.publish would publish it
   Solar PV      the same staging (approved by user 2026-12-10, Review v1.9): installations of 4 kW or less, MCS + LCT Register
                 additions (MPAN de-duplication; fallback b for MCS records with unusable MPANs, approved by user 2026-12-14, Review
@@ -2200,6 +2204,60 @@ def _solar_page_replacements():
              "is shown; the ≤4 kW band line is for reference only and adds its own annual uptake / 12 each month over the same months.';")]
 
 
+SMMT_FILES = ("smmt_nowcast_dno.csv", "smmt_nowcast_la.csv", "smmt_nowcast_laep.csv")
+SMMT_MANIFEST_REL = f"{INT}/smmt_nowcast_manifest.json"
+SMMT_REVIEW_NOTE = ("review build only: a sealed SMMT nowcast candidate embedded instead of the live nowcast files (approved by user "
+                    "2026-12-17); not published")
+
+
+def embed_smmt(files, cid=None, builder=None):
+    """(files, info): the SMMT nowcast source of a review build (approved by user 2026-12-17). cid None: the live nowcast files stay
+    (source "live"). cid given: the candidate is re-validated (review_status.validate_smmt_candidate: sealed, intact, VALIDATED, QA
+    passed, current, baseline = latest actual) and its smmt_nowcast_{dno,la,laep}.csv bytes + publication manifest replace ALL the
+    live nowcast files (never mixed). The bus / HGV exclusion is applied afterwards exactly as for the live files."""
+    from data_manager import review_status as RS
+    live_man = json.loads(files[SMMT_MANIFEST_REL])
+    live = {"candidate_id": live_man.get("candidate_id"), "baseline_period": live_man.get("baseline_period"),
+            "nowcast_months": live_man.get("nowcast_months"), "latest_nowcast_month": live_man.get("latest_nowcast_month"),
+            "files_sha256": {n: _sha(files[f"{INT}/{n}"]) for n in SMMT_FILES}, "manifest_sha256": _sha(files[SMMT_MANIFEST_REL])}
+    if not cid:
+        return files, {"source": "live", "note": RS.SMMT_LIVE_FALLBACK, **live}
+    if RS._is_live(cid):                                   # chosen explicitly (Sentinel P3 F1): never replaced by a candidate
+        return files, {"source": "live", "note": RS.SMMT_LIVE_EXPLICIT, "explicit": True, **live}
+    if builder is None:
+        from data_manager.smmt_candidate_builder import SMmtCandidateBuilder
+        builder = SMmtCandidateBuilder(REPO)
+    try:
+        man = RS.validate_smmt_candidate(cid, REPO, builder)
+    except RS.SelectionError as e:
+        raise BuildError(str(e))
+    meta = json.loads(files[f"{INT}/metadata.json"])
+    if man["baseline_period"] != meta.get("latest_actual_period"):
+        raise BuildError(f"SMMT nowcast candidate {cid}: baseline {man['baseline_period']} is not the embedded latest actual {meta.get('latest_actual_period')}")
+    out, raw = dict(files), {}
+    for n in SMMT_FILES:
+        data = open(os.path.join(builder.folder(cid), n), "rb").read()
+        if _sha(data) != (man.get("files_sha256") or {}).get(n):
+            raise BuildError(f"SMMT nowcast candidate {cid}: {n} changed since sealing")
+        out[f"{INT}/{n}"], raw[n] = data, _sha(data)
+    pub = builder.publication_manifest(cid)
+    if pub.get("files") != raw or pub.get("candidate_id") != cid or pub.get("candidate_seal_sha256") != man["seal_sha256"]:
+        raise BuildError(f"SMMT nowcast candidate {cid}: publication manifest does not match the sealed files")
+    pub["review_build_source"] = {"note": SMMT_REVIEW_NOTE, "candidate_id": cid, "candidate_seal_sha256": man["seal_sha256"]}
+    out[SMMT_MANIFEST_REL] = json.dumps(pub, indent=1).encode("utf-8")
+    info = {"source": "candidate", "candidate_id": cid, "seal_sha256": man["seal_sha256"], "data_sha256": man.get("data_sha256"),
+            "method_id": man.get("method_id"), "qa": f"{man['qa_passed']}/{man['qa_total']}", "created_utc": man.get("created_utc"),
+            "baseline_period": man["baseline_period"], "nowcast_months": man["nowcast_months"], "latest_nowcast_month": man["latest_nowcast_month"],
+            "input_fingerprint": man["inputs"]["fingerprint"], "c1_release_sources": man.get("c1_release_sources"),
+            "smmt_uk_registrations": man.get("smmt_uk_registrations"), "ukpn_stock_by_month_before_exclusion": man.get("ukpn_stock_by_month"),
+            "candidate_dir": os.path.relpath(builder.folder(cid), REPO) if os.path.splitdrive(builder.folder(cid))[0].lower() == os.path.splitdrive(REPO)[0].lower() else builder.folder(cid),
+            "candidate_files_sha256": raw, "note": SMMT_REVIEW_NOTE,
+            "embedded_manifest": "the candidate's publication manifest (smmt_candidate_builder.publication_manifest, the contract of "
+                                 "smmt_publish) + review_build_source; its file hashes are then replaced by the bus / HGV-adjusted ones",
+            "live_nowcast_not_used": live}
+    return out, info
+
+
 def _transform(page, data_js, extras_js, meta, vendor_dir):
     eol = "\r\n" if "\r\n" in page else "\n"
     out = page
@@ -2235,7 +2293,8 @@ def _transform(page, data_js, extras_js, meta, vendor_dir):
 
 
 # ------------------------------------------------------------------ build
-def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=None, progress=print, ev_split=None, c1_workspace=None):
+def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=None, progress=print, ev_split=None, c1_workspace=None,
+          smmt_candidate=None, smmt_builder=None):
     from data_manager import ev_bodytype as EB
     from data_manager import review_ev_exclusion as EX
     from data_manager.mcs import candidate as CAND
@@ -2294,6 +2353,16 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
             files[rel], interp[rel] = linear_monthly(files[rel])
             if interp[rel]["without_anchors"]:
                 raise BuildError(f"{rel}: {interp[rel]['without_anchors']} monthly rows have no bracketing March anchors")
+        smmt_live_explicit = (smmt_candidate or "").strip().upper() == "LIVE"     # review_status.SMMT_LIVE (Sentinel P3 F1)
+        if smmt_live_explicit:
+            smmt_candidate = None
+        progress("SMMT nowcast: " + (f"sealed candidate {smmt_candidate} replaces the live nowcast files" if smmt_candidate
+                                     else "live nowcast files (selected explicitly)" if smmt_live_explicit
+                                     else "live nowcast files (no SMMT nowcast candidate selected)"))
+        if smmt_candidate and smmt_builder is None:
+            from data_manager.smmt_candidate_builder import SMmtCandidateBuilder
+            smmt_builder = SMmtCandidateBuilder(REPO)
+        files, smmt_info = embed_smmt(files, "LIVE" if smmt_live_explicit else smmt_candidate, smmt_builder)
         progress(f"EV: buses and HGVs excluded from the C1 actuals and the SMMT nowcast (split {ev_split})")
         pre_ev = {r: _sha(b) for r, b in files.items()}
         ev_live = EX.network_values(files)
@@ -2306,6 +2375,11 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
         if [r for r in files if files[r] is not None and _sha(files[r]) != pre_ev[r] and r not in EX.adjusted_files()]:
             raise BuildError("the EV exclusion changed a file other than the EV actuals / nowcast files")
         ev_review = EX.network_values(files)
+        if smmt_candidate:
+            if ev_rep["nowcast"].get("state") != "adjusted":
+                raise BuildError(f"SMMT nowcast candidate {smmt_candidate} would not be shown by the page: {ev_rep['nowcast'].get('state')}")
+            if not smmt_builder.verify(smmt_candidate)[0]:
+                raise BuildError(f"SMMT nowcast candidate {smmt_candidate} changed during the build")
         if ev_rep["nowcast"].get("state") != "adjusted":           # not shown by the page: no nowcast values expected
             for d_ in (ev_live, ev_review):
                 for a_ in d_.values():
@@ -2448,7 +2522,12 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
     sources_rows = [["Build", f"{built}; produced by the LCT Data Manager; the live repository dashboard.html is unchanged"],
                     ["EV (vehicles)", f"C1 actuals to {ev_meta.get('latest_actual_period')} (live release files) EXCLUDING BUSES AND HGVs: EV body-type "
                                       f"split {ev_split} (seal {split_man['seal_sha256'][:16]}; DfT VEH0142 shares); SMMT provisional nowcast "
-                                      f"{smmt.get('candidate_id')} (baseline {smmt.get('baseline_period')}; "
+                                      f"{smmt.get('candidate_id')} (baseline {smmt.get('baseline_period')}, to {smmt.get('latest_nowcast_month')}; "
+                                      + (f"sealed nowcast candidate, seal {smmt_info['seal_sha256'][:16]}, QA {smmt_info['qa']}, embedded instead of the "
+                                         f"live nowcast files {smmt_info['live_nowcast_not_used']['candidate_id']} (to "
+                                         f"{smmt_info['live_nowcast_not_used']['latest_nowcast_month']}); " if smmt_info["source"] == "candidate"
+                                         else ("live nowcast files: selected explicitly; " if smmt_live_explicit
+                                               else "live nowcast files: no valid SMMT nowcast candidate selected; "))
                                       + ("buses and HGVs of the baseline period subtracted, held flat" if nowcast_shown
                                          else "not shown: unchanged") + "); DFES / UKPN forecasts as published"],
                     ["Heat Pump / Solar PV", f"sealed candidate {mcs_candidate} (seal {man['seal_sha256'][:16]}, QA {man['qa']['passed']}/{man['qa']['total']}); "
@@ -2477,7 +2556,12 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
                                  "EV Vehicles": (f"Provisional: the monthly estimates for {month_ranges(nc_months)} are not final figures."
                                                  if nc_months else "")},
             "ev_exclusion": {"note": EX.NOTE, "display_note": "Buses and lorries are excluded.", "excluded": list(EX.EXCLUDED),
-                             "nowcast": ev_rep["nowcast"].get("state"), "expected": EX.page_expected(ev_review), "live": ev_live,
+                             "nowcast": ev_rep["nowcast"].get("state"), "expected": EX.page_expected(ev_review),
+                             # analyst-only label (Sentinel P3 F4, 2026-12-17): the pre-exclusion nowcast comes from the SMMT nowcast
+                             # source of this build (a sealed candidate or the live nowcast files), so it is not called "live"
+                             "nowcast_source": smmt_info["source"],
+                             "live": {a_: {f_: {"actual": v_["actual"], "nowcast_source": v_["nowcast"]} for f_, v_ in fs_.items()}
+                                      for a_, fs_ in ev_live.items()},
                              "anchor_period": EX.ANCHOR_PERIOD, "anchor_dfes": ev_dfes}}
     page = _transform(page, json.dumps(emb), json.dumps(extras, separators=(",", ":")), meta, vendor_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -2493,7 +2577,9 @@ def build(out_dir, mcs_candidate, charger_candidate, workspace=None, vendor_dir=
                                          "names on the page; figures identical to the review presentation"},
                 "sources_and_vintages": sources_rows,
                 "command": f"python -m data_manager.review_build --out {os.path.relpath(out_dir, REPO)} "
-                                              f"--mcs-candidate {mcs_candidate} --charger-candidate {charger_candidate} --ev-split {ev_split}",
+                                              f"--mcs-candidate {mcs_candidate} --charger-candidate {charger_candidate} --ev-split {ev_split}"
+                           + (f" --smmt-candidate {smmt_candidate}" if smmt_candidate else " --smmt-candidate LIVE" if smmt_live_explicit else ""),
+                "smmt_nowcast": {**smmt_info, "exclusion": ev_rep["nowcast"].get("state")},
                 "mcs_candidate": {"id": mcs_candidate, "seal_sha256": man["seal_sha256"], "data_sha256": man["data_sha256"],
                                   "method_sha256": man["method_sha256"], "qa": man["qa"]},
                 "charger_candidate": {"id": charger_candidate, "seal_sha256": cman["seal_sha256"], "data_sha256": cman["data_sha256"], "qa": cman["qa"]},
@@ -2575,6 +2661,9 @@ def main(argv=None):
     ap.add_argument("--ev-split", default=None, help="EV body-type split (EVBT-...) whose buses and HGVs are excluded from EV actuals; "
                                                      "default: the newest valid split of the C1 release in force")
     ap.add_argument("--c1-workspace", default=None, help="C1 workspace holding the EV body-type splits (default LCT_C1_WORKSPACE / c1_candidates)")
+    ap.add_argument("--smmt-candidate", default=None, help="SMMT nowcast candidate (SMMT-...) embedded instead of the live nowcast files; default: "
+                                                           "the newest valid candidate whose baseline is the latest C1 actual, else the live nowcast files; "
+                                                           "LIVE = the live nowcast files, explicitly")
     ap.add_argument("--workspace")
     ap.add_argument("--vendor")
     a = ap.parse_args(argv)
@@ -2594,12 +2683,17 @@ def main(argv=None):
                 raise RS.SelectionError("no valid EV body-type split of the C1 release in force: build one on /c1-refresh "
                                         "(python -m data_manager.ev_bodytype build), or pass --ev-split")
             print(f"using the newest valid EV body-type split: {split_id}", file=sys.stderr)
-        RS.validate_selection(mcs_id, chg_id, store, REPO, ev_split=split_id, c1_workspace=a.c1_workspace)
+        sel = RS.validate_selection(mcs_id, chg_id, store, REPO, ev_split=split_id, c1_workspace=a.c1_workspace, smmt_candidate=a.smmt_candidate)
     except RS.SelectionError as e:
         print(f"refused: {e}", file=sys.stderr)
         sys.exit(2)
-    m = build(os.path.abspath(a.out), mcs_id, chg_id, store.root, a.vendor, ev_split=split_id, c1_workspace=a.c1_workspace)
-    print(json.dumps({k: m[k] for k in ("built_at", "output", "mcs_candidate", "charger_candidate", "ev_bodytype")}, indent=1, default=str))
+    smmt_sel = sel.get("smmt") or {}
+    if not a.smmt_candidate:
+        print("SMMT nowcast: " + (f"using the newest valid candidate {smmt_sel['id']}" if smmt_sel.get("id") else f"using the {RS.SMMT_LIVE_FALLBACK}"),
+              file=sys.stderr)
+    m = build(os.path.abspath(a.out), mcs_id, chg_id, store.root, a.vendor, ev_split=split_id, c1_workspace=a.c1_workspace,
+              smmt_candidate=RS.smmt_build_arg(smmt_sel))
+    print(json.dumps({k: m.get(k) for k in ("built_at", "output", "mcs_candidate", "charger_candidate", "ev_bodytype", "smmt_nowcast")}, indent=1, default=str))
 
 
 if __name__ == "__main__":

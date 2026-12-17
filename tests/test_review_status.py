@@ -10,6 +10,15 @@ from data_manager import review_status as RS
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+@pytest.fixture(autouse=True)
+def no_real_smmt_store(monkeypatch, tmp_path_factory):
+    """Sentinel P3 F2: selection / CLI tests never read the real SMMT candidate stores (status tests pass their own builder)."""
+    from tests.test_review_ev_exclusion import NoSmmtCandidates
+    stub = NoSmmtCandidates(tmp_path_factory.mktemp("smmt_stub"))
+    monkeypatch.setattr(RS, "_smmt_builder", lambda repo: stub)
+    return stub
+
+
 def _files(hp_months, cmp_months, ev_actual="2026-06", smmt_baseline="2026-06", smmt_last="2026-08", hp_meta=None):
     hp = pd.DataFrame({"period": hp_months, "DNO": "EPN", "actual_install_count": [1.0] * len(hp_months)})
     rows = []

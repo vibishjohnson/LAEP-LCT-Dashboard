@@ -23,6 +23,59 @@ LEVEL_FILES = {"dno": "dashboard_comparison_dno_monthly.csv", "la": "dashboard_c
                "laep": "dashboard_comparison_laep.csv", "lsoa": "dashboard_comparison_lsoa.csv"}
 
 
+def smmt_candidate_qa(cdir, sn, smm_emb, meta_live, files, check, sha):
+    """SMMT nowcast candidate embedded instead of the live nowcast files (approved by user 2026-12-17), checked here independently of
+    data_manager.smmt_candidate_builder / review_build: the candidate's manifest seal is recomputed, its files re-hashed, the embedded
+    manifest compared with it, and the baseline continuity with the live C1 actuals recomputed from its LSOA file. Returns the
+    candidate manifest."""
+    man = json.load(open(os.path.join(cdir, "manifest.json"), encoding="utf-8"))
+    seal = hashlib.sha256(json.dumps({k: v for k, v in man.items() if k != "seal_sha256"}, sort_keys=True, separators=(",", ":"),
+                                     default=str).encode()).hexdigest()
+    bad = [rel for rel, h in (man.get("files_sha256") or {}).items()
+           if not os.path.exists(os.path.join(cdir, *rel.split("/"))) or sha(open(os.path.join(cdir, *rel.split("/")), "rb").read()) != h]
+    check("SMMT nowcast candidate recorded in build_manifest.json is the one embedded: seal recomputed, every candidate file re-hashed, status "
+          "VALIDATED, QA all passed, not rejected",
+          seal == man.get("seal_sha256") == sn.get("seal_sha256") and man.get("candidate_id") == sn.get("candidate_id") and not bad
+          and man.get("status") == "VALIDATED" and man.get("qa_total") and man.get("qa_passed") == man.get("qa_total")
+          and not os.path.exists(os.path.join(cdir, "rejection.json")),
+          f"{man.get('candidate_id')} seal {seal[:16]}, QA {man.get('qa_passed')}/{man.get('qa_total')}" + (f"; changed: {bad}" if bad else ""))
+    names = ("smmt_nowcast_dno.csv", "smmt_nowcast_la.csv", "smmt_nowcast_laep.csv")
+    pre = {n: sha(open(os.path.join(cdir, n), "rb").read()) for n in names}
+    adj = (smm_emb.get("review_build_adjustment") or {}).get("live_files_sha256") or {}
+    check("Embedded SMMT manifest = the candidate (id, seal, baseline, months); every level came from the candidate (pre-exclusion hashes = the "
+          "candidate files, none from the live nowcast files)",
+          smm_emb.get("candidate_id") == man.get("candidate_id") and smm_emb.get("candidate_seal_sha256") == man.get("seal_sha256")
+          and smm_emb.get("baseline_period") == man.get("baseline_period") and smm_emb.get("nowcast_months") == man.get("nowcast_months")
+          and smm_emb.get("latest_nowcast_month") == man.get("latest_nowcast_month") and adj == pre
+          and all(pre[n] == (man.get("files_sha256") or {}).get(n) for n in names),
+          f"months {man.get('nowcast_months')}")
+    base = man.get("baseline_period")
+    months = man.get("nowcast_months") or []
+    p0 = pd.Period(base, freq="M") if base else None
+    contiguous = bool(months) and months == [str(p0 + i + 1) for i in range(len(months))]
+    lsoa = pd.read_csv(os.path.join(cdir, "nowcast_lsoa.csv"), dtype={"LAD22CD": str, "LSOA21CD": str})
+    b0 = lsoa[lsoa.period == months[0]] if months else lsoa.iloc[0:0]
+    cont = []
+    for fa, geo, col in (("ev_actuals_dno.csv", "DNO", "install_count"), ("ev_actuals_la.csv", "LAD22CD", "value"), ("ev_actuals_laep.csv", "LAEP", "value")):
+        live = pd.read_csv(os.path.join(REPO, INT, fa), dtype={geo: str})
+        live = live[live.period == base].groupby([geo, "EV_Type"])[col].sum()
+        cand = b0.dropna(subset=[geo]).groupby([geo, "EV_Type"]).baseline_stock.sum()
+        cont.append(len(live) > 0 and set(live.index) == set(cand.index) and (cand.reindex(live.index) == live).all())
+    dno_a = pd.read_csv(io.BytesIO(files[f"{INT}/ev_actuals_dno.csv"]))
+    dno_n = pd.read_csv(io.BytesIO(files[f"{INT}/smmt_nowcast_dno.csv"]))
+    a0 = dno_a[dno_a.period == base].set_index(["DNO", "EV_Type"]).install_count
+    n1 = dno_n[dno_n.period == (months[0] if months else None)].set_index(["DNO", "EV_Type"]).value
+    step_ok = len(a0) > 0 and set(a0.index) == set(n1.index) and ((n1.reindex(a0.index) - a0) >= 0).all()
+    check(f"SMMT nowcast baseline continuity: candidate baseline {base} = latest C1 actual (live metadata and embedded); months contiguous from "
+          f"the month after it; the candidate's LSOA baseline stock sums to the live C1 actuals at {base} (DNO, LA, LAEP x fuel); embedded first "
+          "nowcast month >= embedded actual at the baseline (both after the bus / HGV exclusion), every licence area and fuel",
+          base == meta_live.get("latest_actual_period") == json.loads(files[f"{INT}/metadata.json"]).get("latest_actual_period")
+          and contiguous and all(cont) and step_ok,
+          f"{base} -> {months[0] if months else '?'}..{months[-1] if months else '?'}; levels reconciled {sum(cont)}/3; "
+          f"first-month step {', '.join(f'{d} {f} {int(n1.get((d, f), 0) - v):+,}' for (d, f), v in a0.items())}")
+    return man
+
+
 def run(out_dir):
     sys.path.insert(0, REPO)
     from data_manager.mcs import publish as PUB
@@ -82,21 +135,33 @@ def run(out_dir):
         smm_live = json.load(open(os.path.join(REPO, INT, "smmt_nowcast_manifest.json"), encoding="utf-8"))
         meta_live = json.load(open(os.path.join(REPO, INT, "metadata.json"), encoding="utf-8"))
         smm_emb = json.loads(files[f"{INT}/smmt_nowcast_manifest.json"])
-        shown = smm_live.get("baseline_period") == meta_live.get("latest_actual_period")
+        # SMMT nowcast source (approved by user 2026-12-17): a sealed SMMT nowcast candidate, else the live nowcast files
+        sn = bm.get("smmt_nowcast") or {"source": "live"}
+        src_dir, src_name = os.path.join(REPO, INT), "live nowcast files"
+        if sn.get("source") == "candidate":
+            src_dir = sn["candidate_dir"] if os.path.isabs(sn["candidate_dir"]) else os.path.join(REPO, sn["candidate_dir"])
+            src_name = f"SMMT nowcast candidate {sn.get('candidate_id')}"
+            smm_src = smmt_candidate_qa(src_dir, sn, smm_emb, meta_live, files, check, sha)
+        else:
+            smm_src = smm_live
+            check("SMMT nowcast source: the live nowcast files (no SMMT nowcast candidate selected); embedded manifest is the live one",
+                  smm_emb.get("candidate_id") == smm_live.get("candidate_id") and sn.get("candidate_id") in (None, smm_live.get("candidate_id")),
+                  f"live {smm_live.get('candidate_id')}")
+        shown = smm_src.get("baseline_period") == meta_live.get("latest_actual_period")
         nres = []
         for lvl, (geo, _, _, fn, _) in lv.items():
-            live = pd.read_csv(os.path.join(REPO, INT, fn), dtype={geo: str})
+            live = pd.read_csv(os.path.join(src_dir, fn), dtype={geo: str})
             emb = pd.read_csv(io.BytesIO(files[f"{INT}/{fn}"]), dtype={geo: str})
             if not shown:
-                nres.append(files[f"{INT}/{fn}"] == open(os.path.join(REPO, INT, fn), "rb").read())
+                nres.append(files[f"{INT}/{fn}"] == open(os.path.join(src_dir, fn), "rb").read())
                 continue
-            b = base_bh[lvl].xs(smm_live["baseline_period"], level=0)
+            b = base_bh[lvl].xs(smm_src["baseline_period"], level=0)
             want = live.value - [int(b[(g, f)]) for g, f in zip(live[geo], live.EV_Type)]
             nres.append(len(emb) == len(live) and (emb.value == want).all() and live.drop(columns="value").equals(emb.drop(columns="value"))
                         and smm_emb["files"][fn] == sha(files[f"{INT}/{fn}"]))
-        check("SMMT nowcast: every month = live - Buses - HGV of the latest actual period (held flat), same geography / fuel; manifest hashes match"
+        check(f"SMMT nowcast: every month = {src_name} - Buses - HGV of the latest actual period (held flat), same geography / fuel; manifest hashes match"
               if shown else "SMMT nowcast not shown by the page (stale baseline): embedded unchanged", all(nres),
-              f"baseline {smm_live.get('baseline_period')}, months {smm_live.get('nowcast_months')}")
+              f"baseline {smm_src.get('baseline_period')}, months {smm_src.get('nowcast_months')}")
         pre = bm.get("pre_ev_exclusion_sha256") or {}
         adj = {f"{INT}/{n}" for n in ("ev_actuals_dno.csv", "ev_actuals_la.csv", "ev_actuals_laep.csv", "smmt_nowcast_dno.csv", "smmt_nowcast_la.csv",
                                       "smmt_nowcast_laep.csv", "smmt_nowcast_manifest.json")} | {f"project/output_processed/{n}" for n in LEVEL_FILES.values()}
@@ -120,6 +185,14 @@ def run(out_dir):
                     adet.append(f"{area} {dfes:,.0f}")
         check("EV Network 31 March 2025 starting point = the live DFES opening stock as published, exactly (UKPN / EPN / LPN / SPN, every fuel)",
               aok, "; ".join(adet))
+        # analyst page-data label (Sentinel P3 F4, 2026-12-17): the pre-exclusion nowcast is ev_exclusion.live.<area>.<fuel>.nowcast_source,
+        # with ev_exclusion.nowcast_source = "candidate" / "live" equal to the SMMT nowcast source recorded in build_manifest.json
+        lx = page_meta_x.get("live") or {}
+        check("EV page metadata: the pre-exclusion nowcast is labelled nowcast_source (not live ... nowcast) and ev_exclusion.nowcast_source "
+              "names the SMMT nowcast source of this build (candidate / live)",
+              page_meta_x.get("nowcast_source") == sn.get("source", "live") and bool(lx)
+              and all("nowcast_source" in f_ and "nowcast" not in f_ for a_ in lx.values() for f_ in a_.values()),
+              f"nowcast_source {page_meta_x.get('nowcast_source')}; build manifest source {sn.get('source', 'live')}")
         check("EV page: base starting point code unchanged (evOpeningBaseline as live: Network = DFES as published); v1.8 option B (approved "
               "2026-12-10) applied on top: reviewEvOpening starts LA / LAEP at the DFES 31 March 2025 value too (v1.8.1: none when that value is "
               "missing or zero), reviewRebaseRows rebases HT / HTB only (the EV actual and the SMMT nowcast stay published, nothing added); "

@@ -109,6 +109,11 @@ def ev_exclusion_checks(out_dir, st):
           "LA": ("LAD22CD", "ev_actuals_la.csv", "value", "smmt_nowcast_la.csv", "ev_bodytype_la.csv"),
           "LAEP": ("LAEP", "ev_actuals_laep.csv", "value", "smmt_nowcast_laep.csv", "ev_bodytype_laep.csv")}
     smm = json.load(open(os.path.join(integ, "smmt_nowcast_manifest.json"), encoding="utf-8"))
+    ndir = integ                      # SMMT nowcast source (approved by user 2026-12-17): the candidate recorded in the build manifest, else live
+    sn = bm.get("smmt_nowcast") or {}
+    if sn.get("source") == "candidate":
+        ndir = sn["candidate_dir"] if os.path.isabs(sn["candidate_dir"]) else os.path.join(repo, sn["candidate_dir"])
+        smm = json.load(open(os.path.join(ndir, "manifest.json"), encoding="utf-8"))
     meta = json.load(open(os.path.join(integ, "metadata.json"), encoding="utf-8"))
     shown = smm.get("baseline_period") == meta.get("latest_actual_period")
     exp, live_v = {}, {}
@@ -118,7 +123,7 @@ def ev_exclusion_checks(out_dir, st):
         bh = sp[sp.BodyType.isin(["Buses", "HGV"])].groupby(["period", geo, "Fuel"]).ev_count.sum()
         a = pd.read_csv(os.path.join(integ, fa), dtype={geo: str})
         a["bh"] = [int(bh.get((p, g, f), 0)) for p, g, f in zip(a.period, a[geo], a.EV_Type)]
-        n = pd.read_csv(os.path.join(integ, fn), dtype={geo: str}) if shown else pd.DataFrame(columns=[geo, "EV_Type", "period", "value"])
+        n = pd.read_csv(os.path.join(ndir, fn), dtype={geo: str}) if shown else pd.DataFrame(columns=[geo, "EV_Type", "period", "value"])
         n["bh"] = [int(bh.get((smm.get("baseline_period"), g, f), 0)) for g, f in zip(n[geo], n.EV_Type)]
         exp[level] = (geo, a.rename(columns={col: "live"})[["period", geo, "EV_Type", "live", "bh"]],
                       n.rename(columns={"value": "live"})[["period", geo, "EV_Type", "live", "bh"]])
@@ -202,7 +207,20 @@ def ev_exclusion_checks(out_dir, st):
                   f"= {exp_q1:,.0f} (C1 growth {A.get('2025-06', 0) - A.get('2025-03', 0):,.0f} plus the C1 - DFES difference {c1d:+,.0f}); cumulative net additions to {last} = {exp_cum:,.0f}",
          "passed": t is not None and at(t, "2025-03") == a0 and qb is not None and near(at(qb, "2025-06"), exp_q1) and cu is not None and near(at(cu, last), exp_cum),
          "page_anchor": None if t is None else at(t, "2025-03"), "page_q1": None if qb is None else at(qb, "2025-06"), "page_cumulative": None if cu is None else at(cu, last)},
+        nowcast_source_check(uk, trace, smm, sn, shown),
     ]
+
+
+def nowcast_source_check(uk, trace, smm, sn, shown):
+    """[runner] the UKPN Total nowcast the page plotted covers exactly the months of the SMMT nowcast source named in build_manifest.json
+    (the selected candidate, approved by user 2026-12-17, else the live nowcast files)."""
+    src = f"candidate {sn.get('candidate_id')}" if sn.get("source") == "candidate" else "live nowcast files"
+    want = list(smm.get("nowcast_months") or []) if shown else []
+    nt = trace(uk, "SMMT provisional nowcast") if uk else None
+    got = sorted({x[:7] for x in (nt or {}).get("x", [])} - {smm.get("baseline_period")})
+    return {"check": f"[runner] SMMT nowcast plotted (UKPN Total) for exactly the months of the {src}: "
+                     f"{want[0] if want else '-'} to {want[-1] if want else '-'}",
+            "passed": uk is not None and got == want, "page_months": got, "source_months": want}
 
 
 def accuracy_checks(out_dir, st):

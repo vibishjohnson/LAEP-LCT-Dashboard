@@ -5,14 +5,16 @@ offline review folder under review_build/ and never touches live files, releases
   detect_cutoffs(read)        latest actual / nowcast period per technology, from the data files themselves
   status(repo, store)         sources, vintages, candidates, currency, refresh flags and review builds for the landing page
   validate_selection(...)     refuses missing, tampered, failed-QA, stale or incompatible candidates and EV body-type splits
-                              before a review build (review builds exclude buses and HGVs from EV actuals)
+                              before a review build (review builds exclude buses and HGVs from EV actuals), and resolves the SMMT
+                              nowcast source (a valid SMMT nowcast candidate, else the live nowcast files; approved 2026-12-17)
   build_review(...)           review_build -> data QA -> docs into a new, never-overwritten folder
 
 Status page hashing (approved 2026-12-02, package item 5): file SHA-256 values shown on /data-status come from HashCache,
 a small JSON cache in the Data Manager workspace (<workspace>/cache/sha256_cache.json, never under lct/, project/ or
 templates/). An entry is used only when the file's absolute path, size and mtime_ns all equal the cached ones; any
 difference re-hashes. The cache is an indicator-page optimisation only: validate_selection (the review-build gate) always
-re-hashes every file.
+re-hashes every file. The same cache keys the SMMT nowcast candidate listing (inputs and candidate files; /data-status and the
+choice of the default candidate, Sentinel P3 F3 2026-12-17); the chosen candidate is then re-validated without it.
 
 Due indicators (DUE_RULES; indicators only, no policy): MONTHLY sources are DUE when their latest month is before the
 previous calendar month; QUARTERLY sources when their latest quarter is before the last completed calendar quarter;
@@ -380,6 +382,13 @@ def status(repo=REPO, store=None, today=None, cache_path=None, smmt_builder=None
     except Exception as e:      # noqa: BLE001 - shown on the page
         s["ev_splits"] = []
         s["warnings"].append(f"EV body-type splits not listed: {type(e).__name__}: {e}")
+    # SMMT nowcast candidates usable by a review build (approved 2026-12-17; else the live nowcast files are embedded)
+    s["smmt_candidates"], smmt_err = smmt_candidates(repo, smmt_builder, cache=cache)
+    if smmt_err:
+        s["warnings"].append(smmt_err)
+    if not any(x["valid"] for x in s["smmt_candidates"]):
+        s["warnings"].append(f"no valid SMMT nowcast candidate (baseline = the latest C1 actual {cut.get('ev_actual')}): review builds use the "
+                             f"live nowcast files (to {sm.get('latest_nowcast_month')}); generate one on /smmt-nowcast")
     saved = cache.save()
     s["hash_cache"] = {"path": cache.path, "hits": cache.hits, "misses": cache.misses, "saved": saved}
     return s
@@ -566,6 +575,8 @@ def review_builds(repo=REPO):
         out.append({"folder": os.path.relpath(d, repo), "version": m.get("version"), "built_at": m.get("built_at"),
                     "mcs": (m.get("mcs_candidate") or {}).get("id"), "chargers": (m.get("charger_candidate") or {}).get("id"),
                     "ev_split": (m.get("ev_bodytype") or {}).get("split_id"),
+                    "smmt": ((m.get("smmt_nowcast") or {}).get("candidate_id") if (m.get("smmt_nowcast") or {}).get("source") == "candidate"
+                             else ("live files" if m.get("smmt_nowcast") else None)),
                     "sha256": (m.get("output") or {}).get("sha256", "")[:16], "cutoffs": m.get("cutoffs"),
                     "file": (m.get("output") or {}).get("file") or "dashboard_review.html",
                     "updated": (m.get("page") or {}).get("updated"),
@@ -673,10 +684,144 @@ def ev_splits(c1_workspace=None):
     return out, ("; ".join(errs) or None)
 
 
-def validate_selection(mcs_id, charger_id, store, repo=REPO, require_current=True, ev_split=None, c1_workspace=None):
+# ------------------------------------------------------------------ SMMT nowcast candidate for review builds (approved by user 2026-12-17)
+# A review build embeds a sealed, VALIDATED SMMT nowcast candidate (data_manager.smmt_candidate_builder) instead of the live
+# integration smmt_nowcast_* files, the same way it takes a sealed EV body-type split. Default: the newest candidate that is VALIDATED
+# (sealed, files intact, QA passed, not rejected, built from the current inputs) and whose baseline is the latest actual period of the
+# C1 release in force (live integration/metadata.json). If there is none, the build embeds the live nowcast files unchanged (recorded
+# in build_manifest.json as source "live"). One source only: the three levels and the manifest always come from the same place.
+SMMT_LIVE_FALLBACK = "live nowcast files (no valid SMMT nowcast candidate)"
+# Explicit choice of the live nowcast files (Sentinel P3 F1, 2026-12-17): the /data-status dropdown and --smmt-candidate send this value;
+# it is honoured as given (never re-resolved to a candidate). Empty / None = the default (newest valid candidate, else the live files).
+SMMT_LIVE = "LIVE"
+SMMT_LIVE_EXPLICIT = "live nowcast files (selected explicitly: LIVE)"
+
+
+def _is_live(value):
+    return (value or "").strip().upper() == SMMT_LIVE
+
+
+def _latest_actual(root):
+    p = os.path.join(root, *INT.split("/"), "metadata.json")
+    return json.load(open(p, encoding="utf-8")).get("latest_actual_period")
+
+
+def smmt_candidate_problem(man, state, latest_actual):
+    """None when the SMMT nowcast candidate can be used by a review build, else the reason (failed / tampered / rejected / baseline
+    mismatch / stale / failed QA). state: SMmtCandidateBuilder.status()."""
+    cid = man.get("candidate_id")
+    st = state.get("state")
+    if st in ("FAILED", "TAMPERED", "REJECTED"):
+        what = {"FAILED": "failed", "TAMPERED": "tampered (changed since sealing)", "REJECTED": "rejected"}[st]
+        return f"SMMT nowcast candidate {cid} is {what}: {state.get('detail')}; generate a new candidate on /smmt-nowcast"
+    if man.get("baseline_period") != latest_actual:
+        return (f"SMMT nowcast candidate {cid} has baseline {man.get('baseline_period')}, not the latest actual {latest_actual} of the C1 "
+                f"release in force (baseline mismatch); generate a new candidate on /smmt-nowcast")
+    if st != "VALIDATED":
+        return f"SMMT nowcast candidate {cid} is stale: {state.get('detail')}"
+    if not man.get("qa_total") or man.get("qa_passed") != man.get("qa_total"):
+        return f"SMMT nowcast candidate {cid} failed QA ({man.get('qa_passed')}/{man.get('qa_total')})"
+    return None
+
+
+def smmt_candidates(repo=REPO, builder=None, limit=8, cache=None):
+    """(rows, error): SMMT nowcast candidates (newest first) with state and usability for a review build. The current input
+    fingerprint and the latest actual are computed once. error is a message when the candidates could not be checked.
+    cache: HashCache for the input and candidate file hashes (path + size + mtime keyed; Sentinel P3 F3) - listing / default choice
+    only; validate_smmt_candidate (the build gate) and the build itself always re-hash."""
+    h = {"hasher": cache.sha256} if cache is not None else {}
+    try:
+        b = builder or _smmt_builder(repo)
+        fp = b.inputs(**h)["fingerprint"]
+        latest = _latest_actual(b.root)
+        listed = b.list_candidates()
+    except Exception as e:      # noqa: BLE001 - shown on the page; the build falls back to the live nowcast files
+        return [], f"SMMT nowcast candidates not checked: {type(e).__name__}: {e}"
+    out = []
+    for m in listed[:limit] if limit else listed:
+        cid = m.get("candidate_id")
+        try:
+            st = b.status(cid, fp, **h)
+            prob = smmt_candidate_problem(m, st, latest)
+        except Exception as e:      # noqa: BLE001
+            st, prob = {"state": "UNREADABLE"}, f"SMMT nowcast candidate {cid} unreadable: {type(e).__name__}: {e}"
+        months = m.get("nowcast_months") or []
+        out.append({"id": cid, "created": m.get("created_utc"), "baseline": m.get("baseline_period"),
+                    "months": f"{months[0]} to {months[-1]}" if months else "—", "latest": m.get("latest_nowcast_month"),
+                    "qa": f"{m.get('qa_passed')}/{m.get('qa_total')}" if m.get("qa_total") else "—",
+                    "qa_ok": bool(m.get("qa_total")) and m.get("qa_passed") == m.get("qa_total"),
+                    "seal": (m.get("seal_sha256") or "")[:16], "state": st.get("state"), "valid": prob is None, "problem": prob})
+    return out, None
+
+
+def newest_valid_smmt(repo=REPO, builder=None, cache=None):
+    """Newest SMMT nowcast candidate a review build can use (None if there is none: the live nowcast files are used).
+    cache: see smmt_candidates (the chosen candidate is then re-validated without it)."""
+    rows, _ = smmt_candidates(repo, builder, limit=None, cache=cache)
+    return next((r["id"] for r in rows if r["valid"]), None)
+
+
+def validate_smmt_candidate(cid, repo=REPO, builder=None):
+    """Refuse an SMMT nowcast candidate that is missing, failed, tampered, rejected, stale, QA-failed or whose baseline is not the
+    latest actual of the C1 release in force. Returns its manifest."""
+    import re
+    b = builder or _smmt_builder(repo)
+    if not cid or not re.match(r"^SMMT-[A-Za-z0-9-]+$", cid) or not os.path.isfile(os.path.join(b.candidates_dir, cid, "manifest.json")):
+        raise SelectionError(f"SMMT nowcast candidate {cid} not found in {b.candidates_dir}")
+    try:
+        man = b.load(cid)
+        prob = smmt_candidate_problem(man, b.status(cid), _latest_actual(b.root))
+    except SelectionError:
+        raise
+    except Exception as e:      # noqa: BLE001 - anything unreadable is refused
+        raise SelectionError(f"SMMT nowcast candidate {cid} cannot be checked: {type(e).__name__}: {e}")
+    if prob:
+        raise SelectionError(prob)
+    return man
+
+
+def smmt_selection(smmt_candidate=None, repo=REPO, builder=None, cache=None):
+    """The SMMT nowcast source of a review build: the given candidate (validated; SelectionError if unusable), the live nowcast
+    files when SMMT_LIVE ("LIVE") is given (explicit, never re-resolved), or, when nothing is given, the newest valid candidate,
+    else the live nowcast files. cache: HashCache used only to choose the default; the chosen candidate is re-validated uncached."""
+    if _is_live(smmt_candidate):
+        return {"source": "live", "id": None, "default": False, "note": SMMT_LIVE_EXPLICIT}
+    cid = (smmt_candidate or "").strip() or None
+    default = cid is None
+    if default:
+        cid = newest_valid_smmt(repo, builder, cache)
+        if cid is None:
+            return {"source": "live", "id": None, "default": True, "note": SMMT_LIVE_FALLBACK}
+    m = validate_smmt_candidate(cid, repo, builder)
+    return {"source": "candidate", "id": cid, "default": default, "seal": m["seal_sha256"], "baseline": m["baseline_period"],
+            "months": m["nowcast_months"], "latest": m["latest_nowcast_month"], "qa": f"{m['qa_passed']}/{m['qa_total']}"}
+
+
+def smmt_build_arg(sel_smmt):
+    """What review_build.build receives for a resolved smmt_selection: the candidate id, SMMT_LIVE for an explicit live choice
+    (kept explicit, Sentinel P3 F1), or None for the live fallback (no valid candidate)."""
+    sel_smmt = sel_smmt or {}
+    if sel_smmt.get("source") == "candidate":
+        return sel_smmt["id"]
+    return None if sel_smmt.get("default", True) else SMMT_LIVE
+
+
+def _selection_cache(store, repo):
+    """HashCache for choosing the default SMMT candidate (memory only if the workspace path cannot be determined)."""
+    try:
+        return HashCache(default_cache_path(store, repo))
+    except Exception:      # noqa: BLE001 - a cache is an optimisation only
+        return HashCache(None)
+
+
+def validate_selection(mcs_id, charger_id, store, repo=REPO, require_current=True, ev_split=None, c1_workspace=None,
+                       smmt_candidate=None, smmt_builder=None):
     """Refuse anything that is not a sealed, intact, QA-passed candidate made from the current sources, and any EV body-type
     split (review builds exclude buses and HGVs, approved 2026-12-03) that is missing, not sealed / intact, QA-failed or not
-    built from the C1 LSOA output of the C1 release in force (always checked, also when require_current is False)."""
+    built from the C1 LSOA output of the C1 release in force (always checked, also when require_current is False).
+    smmt_candidate: SMMT nowcast candidate (SMMT-...) to embed instead of the live nowcast files (always checked, see
+    smmt_selection); omitted = the newest valid candidate, else the live nowcast files; SMMT_LIVE ("LIVE") = the live nowcast
+    files, explicitly. Result key "smmt"."""
     from .mcs import candidate as CAND
     from . import chargers as CH
     from . import review_ev_exclusion as EX
@@ -719,11 +864,21 @@ def validate_selection(mcs_id, charger_id, store, repo=REPO, require_current=Tru
     except (EX.ExclusionError, SelectionError) as e:
         split = None
         problems.append(str(e))
+    smmt = None
+    try:
+        default_smmt = not (smmt_candidate or "").strip()
+        cache = _selection_cache(store, repo) if default_smmt else None      # choosing the default only (F3); the chosen one is re-hashed
+        smmt = smmt_selection(smmt_candidate, repo, smmt_builder, cache)
+        if cache is not None:
+            cache.save()
+    except SelectionError as e:
+        problems.append(str(e))
     if problems:
         raise SelectionError("; ".join(problems))
     return {"mcs": {"id": mcs_id, "months": man["months"], "seal": man["seal_sha256"]}, "chargers": {"id": charger_id, "months": cm["months"], "seal": cm["seal_sha256"]},
             "ev_bodytype": {"id": split["split_id"], "seal": split["seal_sha256"], "periods": split.get("periods"),
-                            "c1_lsoa_sha256": split["inputs"]["c1_lsoa"]["sha256"]}}
+                            "c1_lsoa_sha256": split["inputs"]["c1_lsoa"]["sha256"]},
+            "smmt": smmt}
 
 
 def new_build_dir(repo=REPO, now=None):
@@ -734,17 +889,21 @@ def new_build_dir(repo=REPO, now=None):
     return d
 
 
-def build_review(mcs_id, charger_id, store, repo=REPO, out_dir=None, progress=print, ev_split=None, c1_workspace=None):
+def build_review(mcs_id, charger_id, store, repo=REPO, out_dir=None, progress=print, ev_split=None, c1_workspace=None,
+                 smmt_candidate=None, smmt_builder=None):
     """Validated review build into a new folder, then embedded-data QA and the stakeholder documents. Browser testing is a
     separate local command (it drives a headless browser). ev_split: the EV body-type split (EVBT-...) whose buses and HGVs
-    are excluded from the EV actuals of the review build."""
+    are excluded from the EV actuals of the review build. smmt_candidate: the SMMT nowcast candidate to embed (omitted = the
+    newest valid one, else the live nowcast files; SMMT_LIVE = the live nowcast files, explicitly; see smmt_selection)."""
     from . import review_build as RB, review_data_qa as QA, review_docs as DOCS
-    sel = validate_selection(mcs_id, charger_id, store, repo, ev_split=ev_split, c1_workspace=c1_workspace)
+    sel = validate_selection(mcs_id, charger_id, store, repo, ev_split=ev_split, c1_workspace=c1_workspace,
+                             smmt_candidate=smmt_candidate, smmt_builder=smmt_builder)
     out_dir = out_dir or new_build_dir(repo)
     if os.path.exists(out_dir):
         raise SelectionError(f"{out_dir} already exists (never overwritten)")
     progress("building the offline review HTML")
-    man = RB.build(out_dir, mcs_id, charger_id, workspace=store.root, progress=progress, ev_split=ev_split, c1_workspace=c1_workspace)
+    man = RB.build(out_dir, mcs_id, charger_id, workspace=store.root, progress=progress, ev_split=ev_split, c1_workspace=c1_workspace,
+                   smmt_candidate=smmt_build_arg(sel["smmt"]), smmt_builder=smmt_builder)
     progress("embedded-data QA")
     qa = QA.run(out_dir)
     progress("review documents")
