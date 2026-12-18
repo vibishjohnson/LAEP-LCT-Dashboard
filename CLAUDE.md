@@ -25,10 +25,11 @@ For each data source you inspect or modify, explicitly report:
 | Consumer | Reads | Produced by |
 |---|---|---|
 | Streamlit app `app.py` | `project/output_processed/dashboard_data_dno.csv`, `dashboard_data_lsoa.csv` | Pipeline 1 (`scripts/04_all_tech_processing.py`, plus scripts 11–13) |
-| Live `dashboard.html` | `project/output_processed/dashboard_comparison_*.csv` and `project/output_processed/integration/*` (`dashboard.html:585-758,909-910`) | `dashboard_comparison_*`: historically Pipeline 2 stages 2E/2F; `integration/*`: C1 and SMMT release steps (not re-verified) |
+| Live `dashboard.html` (legacy, frozen) | `project/output_processed/dashboard_comparison_*.csv` and `project/output_processed/integration/*` (`dashboard.html:585-758,909-910`) | `dashboard_comparison_*`: historically Pipeline 2 stages 2E/2F; `integration/*`: C1 and SMMT release steps (not re-verified) |
 | Data Manager review builds | sealed MCS and charger candidates, a sealed EV body-type split, live C1 EV actuals, the selected SMMT nowcast candidate (or the live nowcast files) | LCT Data Manager (`app_data_manager.py`) |
+| Live site `UKPN-DSO/LCT-tracker-dashboard` (GitHub Pages) | a checked Data Manager build's `LCT_Dashboard_<date>.html` (embedded JSON metadata made publication-safe) | `data_manager/dashboard_publish.py` (pull request, merged in GitHub) |
 
-**Mode: REVIEW BUILDS ONLY.** The live `dashboard.html` and `project/output_processed/**` are frozen (`data_manager/review_ev_exclusion.py:1-3`). Who owns a future live refresh is undecided. Pipeline 2 cannot be re-run on new data: stage 2D raises unless the removed-record count equals a hard-coded `11177` plus solar suppressions (`scripts/update_lct_dashboard.py:1192-1198`). Do not re-run Pipeline 2 or regenerate live files without explicit instruction.
+**Live site (approved by user 2026-12-18):** the public GitHub repository `UKPN-DSO/LCT-tracker-dashboard`, served by GitHub Pages (https://ukpn-dso.github.io/LCT-tracker-dashboard/; `index.html` = latest page, `archive/LCT_Dashboard_<date>.html` per month, `CHANGELOG.md`). It is published monthly through pull requests opened by the Data Manager publish step (`data_manager/dashboard_publish.py`; "Publish to live site" on `/data-status`) from a checked build and merged by a person in GitHub; the tool never pushes to `main` (except the one-time bootstrap of the empty repository) and its working copy is `lct_sources/publish/LCT-tracker-dashboard` (git-ignored). The repository-root `dashboard.html` and `project/output_processed/**` are legacy and frozen (`data_manager/review_ev_exclusion.py:1-3`); the legacy promotion / rollback routes stay disabled. Pipeline 2 cannot be re-run on new data: stage 2D raises unless the removed-record count equals a hard-coded `11177` plus solar suppressions (`scripts/update_lct_dashboard.py:1192-1198`). Do not re-run Pipeline 2 or regenerate the legacy live files without explicit instruction.
 
 ### Pipelines
 
@@ -48,6 +49,7 @@ Scripts `11_merge_march_forecast_into_actuals.py`, `12_merge_april_forecast_into
 - **`/data-status`:** source table with Due indicators (`data_manager/review_status.py:41-49`): MCS and SMMT monthly; DfT VEH0135 quarterly; LCT Register and ZapMap 92 days; ECR 183 days. These thresholds are defaults pending user confirmation. File hashes on the page come from a cache at `lct_sources/cache/sha256_cache.json` (indicator only; the build gate always re-hashes, `review_status.py:11-17`). The same cache is used to list SMMT nowcast candidates and choose the default one; the chosen candidate is then re-checked without it.
 - **Review-build gate:** `review_status.validate_selection` refuses anything that is not a sealed, intact, QA-passed, current MCS candidate and charger candidate plus a valid EV body-type split of the C1 release in force, and checks the SMMT nowcast choice (`review_status.py:817-882`). CLI: `python -m data_manager.review_build --out <folder>`; omitted ids default to the newest current candidates, the newest valid split and the newest valid SMMT nowcast candidate, and are still validated; `--smmt-candidate LIVE` uses the live nowcast files (`data_manager/review_build.py:2650-2697`).
 - Procedures: `HOW_TO_UPDATE_DATA.md`, `OPERATOR_RUNBOOK.md`.
+- **Publish step (approved by user 2026-12-18):** `python -m data_manager.dashboard_publish --build review_build/<folder>` (or "Publish to live site" on `/data-status`, offered only for builds whose data QA and browser test all passed) re-validates the build (page SHA-256, data QA incl. the publication-safety check, browser test, publication-safety scan and denylist on the page), pushes branch `publish/<YYYY-MM-DD>` (index.html, archive copy never overwritten, CHANGELOG line) by explicit URL and prints the pull-request link; never pushes `main` except `--bootstrap` of an empty repository. Embedded JSON copies in builds are made publication-safe at build time (`review_build.public_json`: absolute paths → file names, candidate ids / seals / method hashes removed; recorded in `build_manifest.json` "publication_sanitised").
 
 ### Sources in the Data Manager
 
@@ -129,7 +131,7 @@ Pipeline 1 and Pipeline 2 have different:
 - Deduplication logic (MPAN-only vs. MPAN+Month+Tech)
 - Data sources (Pipeline 2 also ingests ECR, ZapMap, SmartConnect)
 
-Do not attempt to "unify" or "refactor" them as part of another task. Reconnection requires schema translation and careful validation. Do not connect Pipeline 2 outputs, Data Manager candidates or review builds to the live dashboard without an approved release.
+Do not attempt to "unify" or "refactor" them as part of another task. Reconnection requires schema translation and careful validation. Do not connect Pipeline 2 outputs, Data Manager candidates or review builds to the legacy repository-root `dashboard.html` without an approved release. Checked Data Manager builds reach the public site only through `data_manager/dashboard_publish.py` (approved by user 2026-12-18).
 
 ## Scripts to Ignore
 
@@ -173,5 +175,5 @@ A useful discovery during analysis is not implicit permission to modify the repo
 - **Verified facts:** file and line references above were checked against the repository on 2026-12-07.
 - **Inferred behaviour:** "live files frozen" is based on the review-build-only design, the 403 legacy routes, `LIVE_RELEASE_ENABLED = False` and the Pipeline 2 hard-coded check.
 - **Unverified assumptions:** test counts and run times (session records); which steps last wrote `integration/*`.
-- **Open questions:** who owns live refreshes; Due thresholds (92 / 183 days); Policy B sign-off. The `/data-status` VEH0135 row text says "VEH0142 … no dashboard consumer" (`data_manager/review_status.py:471`); VEH0142 is now used by review builds through the EV body-type split.
+- **Open questions:** Due thresholds (92 / 183 days); Policy B sign-off; licence for the public site repository (no LICENSE file; user to decide). The `/data-status` VEH0135 row text says "VEH0142 … no dashboard consumer" (`data_manager/review_status.py:471`); VEH0142 is now used by review builds through the EV body-type split.
 - **Required validation:** re-check this file after any change to the release switch, the review-build gate or the Due rules.

@@ -3,18 +3,23 @@
 _Last reviewed: 2026-12-02 (approved documentation package item 7). Scope: UK Power Networks only (EPN, SPN, LPN)._
 
 Everything below is done in the **LCT Data Manager** (`python app_data_manager.py`, then open http://localhost:5000). No Python
-files need editing. **Current mode: REVIEW BUILDS ONLY.** Review builds never publish: they write a new folder under
-`review_build\` and never change `dashboard.html`, live files, release pins, the release switch or candidates.
+files need editing. Builds never publish: they write a new folder under `review_build\` and never change `dashboard.html`, live
+files, release pins, the release switch or candidates. **Live site (approved by user 2026-12-18):** the public GitHub repository
+[UKPN-DSO/LCT-tracker-dashboard](https://github.com/UKPN-DSO/LCT-tracker-dashboard), served by GitHub Pages at
+https://ukpn-dso.github.io/LCT-tracker-dashboard/. It is updated monthly with a checked build, through a pull request opened by the
+Data Manager's **Publish to live site** step (section 9) and merged by a person in GitHub. The repository-root `dashboard.html` is a
+legacy page and stays frozen.
 
 - The legacy **PRODUCTION HISTORY** / **ROLLBACK** pages are still in the menu, but the legacy promote and rollback actions are
   disabled: `POST /api/promote` and `POST /api/rollback` always answer **403** and write nothing (`app_data_manager.py:365-373`,
   `app_data_manager.py:404-412`).
-- Live publication is possible only through the guarded release steps, with explicit approval; the release switch
-  `LIVE_RELEASE_ENABLED` is `False` (`experiments/ev_redistribution_c1/release/release_config.py:14`).
+- Changes to the legacy live files (`dashboard.html`, `project\output_processed\`) are possible only through the guarded release
+  steps, with explicit approval; the release switch `LIVE_RELEASE_ENABLED` is `False`
+  (`experiments/ev_redistribution_c1/release/release_config.py:14`). The public site is published separately (section 9).
 - **DFT UPDATE** (`/dft-update`) is a legacy page: its upload panel now only links to DFT INGEST and SOURCE VERSIONS
   (`templates/dft_update.html:153-168`).
 
-### What the live dashboard reads (frozen)
+### What the legacy repository-root dashboard.html reads (frozen)
 
 The live `dashboard.html` reads `project/output_processed/dashboard_comparison_*.csv` (`dashboard.html:585`, `:651`, `:698`, `:758`)
 and files under `project/output_processed/integration/` (EV actuals and forecast/nowcast files, plus `hp_*` files;
@@ -277,14 +282,46 @@ double-clicking it.
 - Upload limits: 512 MiB per request for the Data Manager (larger bodies get a readable **413** "Upload too large",
   `app_data_manager.py:38`, `:63-73`); the streamed DfT upload keeps its own 1024 MB limit; MCS files 200 MB each.
 
+## 9. Publish the monthly update to the live site (approved by user 2026-12-18)
+
+Monthly, after section 7 shows every check passed:
+
+1. **Build** (section 6) → **review** (section 7: data QA and browser test all passed; open the page and spot-check it).
+2. **Publish:** on `/data-status`, in **Dashboard builds**, the row of the build shows **Publish to live site** (only for builds whose
+   data QA and browser test all passed). Tick "I have reviewed this build and want to open a publication pull request" and press the
+   button. The job runs in the background (`python -m data_manager.dashboard_publish --build review_build\<folder>`, which you can also
+   run in the project folder; add `--dry-run` to check and plan without committing):
+   - it checks the build again: page SHA-256 = `build_manifest.json`, data QA all passed (including the publication-safety check),
+     browser test all passed, publication-safety scan and wording denylist re-run on the page;
+   - it fetches the live repository's `main` into the publish working copy (`lct_sources\publish\LCT-tracker-dashboard`,
+     git-ignored), creates branch `publish/<YYYY-MM-DD>` with `index.html` (the new page), `archive\LCT_Dashboard_<YYYY-MM-DD>.html`
+     (never overwritten with different content) and a `CHANGELOG.md` line, commits and pushes the branch. It never pushes to `main`.
+   - The job shows the **pull-request link**
+     `https://github.com/UKPN-DSO/LCT-tracker-dashboard/compare/main...publish/<YYYY-MM-DD>?expand=1`.
+3. **Merge in GitHub:** open the link, create the pull request, check the changed files (three files), and merge it.
+4. **Check the site:** the Pages workflow (Actions tab) deploys `main` within a few minutes; open
+   https://ukpn-dso.github.io/LCT-tracker-dashboard/ and check the "Updated" date and the "Latest data" line.
+
+Refusals (the job state REFUSED, nothing pushed): a failed or missing check; the page changed after the build; the branch for that
+date already exists (merge or delete its pull request first); an archive file for that date already exists with different content;
+the build is already the live page. Every action is logged in `lct_sources\publish\publish_log.jsonl`. Git asks for GitHub sign-in
+through its own credential manager; no credential is stored by the Data Manager.
+
+One-time set-up (done once for the empty repository): `python -m data_manager.dashboard_publish --bootstrap` pushes README,
+`.github/workflows/pages.yml`, `.nojekyll` and a placeholder `index.html` to `main`; then in GitHub **Settings → Pages → Source:
+GitHub Actions**. The bootstrap refuses a repository that is not empty.
+
 ## Review build or publication?
 
-| | Review build | Live publication |
+| | Build (`review_build\`) | Live site (GitHub Pages) |
 |---|---|---|
-| Where | new `review_build\<folder>\dashboard_review.html` | `dashboard.html` and `project\output_processed\` |
-| Banner | red "INTERNAL UKPN TEST BUILD — NOT LIVE" | none |
-| Approval | none needed (internal review only) | methodology sign-off, release protections and explicit approval |
-| Changes live data, pins or release switch | never | only through the guarded release steps |
+| Where | new `review_build\<folder>\LCT_Dashboard_<date>.html` | `UKPN-DSO/LCT-tracker-dashboard`: `index.html` + `archive\` |
+| How | `/data-status` → Build dashboard update | `/data-status` → Publish to live site → pull request merged in GitHub |
+| Approval | build checks (data QA, browser test) | a person reviews the build and merges the pull request |
+| Changes `dashboard.html`, `project\output_processed\`, pins or release switch | never | never |
+
+The repository-root `dashboard.html` and `project\output_processed\` stay frozen (legacy); the legacy promote / rollback actions stay
+disabled (403).
 
 ---
 
@@ -319,11 +356,15 @@ double-clicking it.
 - Chart end-month behaviour described in section 6 was carried over from the previous version of this guide and not re-checked.
 
 ### Open questions
-- Who owns a future refresh of the frozen live files (single-owner decision deferred).
+- Who owns a future refresh of the frozen legacy files (`dashboard.html`, `project/output_processed/`); the public site is published
+  from Data Manager builds (approved by user 2026-12-18).
+- Licence for the public repository (no LICENSE file added; user to decide).
 - Confirm the Due thresholds (92 days LCT Register / ZapMap, 183 days ECR) — defaults pending user confirmation.
 - Classification of LCT Register "Solar & Battery" rows (currently reported only).
 - ECR small and Battery Storage integration (deferred by the user).
 
 ### Required validation
+- After the first publication: check the pull request contains exactly `index.html`, the archive file and `CHANGELOG.md`, and that
+  the site shows the build's "Updated" date.
 - After the Forge change to `data_manager/review_build.py` lands, confirm the CLI refuses stale / QA-failed candidates and update section 6.
 - Confirm the Due thresholds with the user and record the decision.

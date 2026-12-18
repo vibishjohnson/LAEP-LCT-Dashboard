@@ -22,6 +22,91 @@ INT = "project/output_processed/integration"
 LEVEL_FILES = {"dno": "dashboard_comparison_dno_monthly.csv", "la": "dashboard_comparison_la.csv",
                "laep": "dashboard_comparison_laep.csv", "lsoa": "dashboard_comparison_lsoa.csv"}
 
+# ---- publication safety (Sentinel PUB-1, 2026-12-18; the page is published on a public website, approved by user 2026-12-18).
+# Every embedded block is decoded (each __REVIEW_DATA file, __REVIEW_X, __REVIEW_META) and searched; the page code outside the data is
+# searched for the identity / path / id patterns (not for MPAN- or postcode-like strings: the inlined libraries are minified code).
+# [label, regex, flags, applies to page code too]
+SAFETY_PATTERNS = [
+    # drive-letter paths need a folder segment and a further separator (C:\dir\..., also JSON-escaped C:\\dir\\...), so escape
+    # sequences in minified code (e.g. "a:\n") are not paths
+    ["absolute path", r"(?<![A-Za-z0-9])[A-Za-z]:(?:\\{1,2}|/)[A-Za-z0-9_.$~()-]+(?: [A-Za-z0-9_.$~()-]+)*(?:\\|/)|/Users/|/home/", 0, True],
+    ["username", r"johns2v", re.I, True],
+    ["e-mail address", r"@ukpowernetworks", re.I, True],
+    ["MPAN-like number (13 or 21 digits)", r"(?<![0-9A-Za-z.])(?:\d{13}|\d{21})(?![0-9A-Za-z.])", 0, False],
+    ["full UK postcode", r"\b(?:GIR ?0AA|[A-Z]{1,2}[0-9][A-Z0-9]? ?[0-9][ABD-HJLNP-UW-Z]{2})\b", 0, False],
+    ["internal id (MCSC- / EVCC- / EVBT- / SMMT- / C1C-)", r"\b(?:MCSC|EVCC|EVBT|SMMT|C1C)-\d", 0, True],
+]
+EMBEDDED_BLOCKS = ("__REVIEW_DATA", "__REVIEW_X", "__REVIEW_META")
+# Private markers (security decision, user 2026-12-18): values that must never appear on the page but must not be written into the
+# repository either. Loaded at scan time from the git-ignored file below (one regex per line, '#' comments) and from the environment
+# variable LCT_PRIVATE_MARKERS (';'-separated). Neither present -> no extra markers. Reported only as "private marker #n", fully masked.
+PRIVATE_MARKERS_FILE = os.path.join(REPO, "lct_sources", "publication_private_markers.txt")
+PRIVATE_MARKERS_ENV = "LCT_PRIVATE_MARKERS"
+
+
+def private_markers():
+    """Regexes of the private markers (file first, then environment), de-duplicated in order; [] when neither is set."""
+    out = []
+    if os.path.isfile(PRIVATE_MARKERS_FILE):
+        with open(PRIVATE_MARKERS_FILE, encoding="utf-8-sig") as f:
+            out += [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+    out += [s.strip() for s in os.environ.get(PRIVATE_MARKERS_ENV, "").split(";") if s.strip()]
+    return list(dict.fromkeys(out))
+
+
+def _safety_patterns():
+    """SAFETY_PATTERNS plus the private markers ([label, regex, flags, applies to page code too, masked fully])."""
+    pats = [p + [False] for p in SAFETY_PATTERNS]
+    for i, rx in enumerate(private_markers(), 1):
+        try:
+            re.compile(rx)
+        except re.error:
+            rx = re.escape(rx)
+        pats.append([f"private marker #{i}", rx, 0, True, True])
+    return pats
+
+
+def _embedded_block(page, name):
+    """(start, end, object) of `const <name> = {...};` in the page (JSON object), or None."""
+    m = re.search(r"const %s = " % re.escape(name), page)
+    if not m:
+        return None
+    obj, end = json.JSONDecoder().raw_decode(page, m.end())
+    return m.start(), end, obj
+
+
+def publication_safety(page):
+    """Publication-safety scan of a packaged page. Returns {"blocks": n, "hits": [{"where", "pattern", "count", "sample"}]}; any hit =
+    not safe to publish. Samples are masked (first / last two characters) so the report itself carries no sensitive value."""
+    texts, spans = {}, []
+    for name in EMBEDDED_BLOCKS:
+        b = _embedded_block(page, name)
+        if b is None:
+            texts[name] = None
+            continue
+        spans.append(b[:2])
+        if name == "__REVIEW_DATA":
+            for rel, v in b[2].items():
+                texts[f"{name}:{rel}"] = gzip.decompress(base64.b64decode(v)).decode("utf-8", "replace")
+        else:
+            texts[name] = json.dumps(b[2], ensure_ascii=False)
+    shell, pos = [], 0
+    for s, e in sorted(spans):
+        shell.append(page[pos:s])
+        pos = e
+    shell.append(page[pos:])
+    hits = [{"where": n, "pattern": "embedded block missing", "count": 1, "sample": ""} for n, t in texts.items() if t is None]
+    mask = lambda s: s if len(s) <= 4 else f"{s[:2]}…{s[-2:]}"
+    patterns = _safety_patterns()
+    for where, text, code in [(k, t, False) for k, t in texts.items() if t is not None] + [("page code", "".join(shell), True)]:
+        for label, rx, flags, in_code, private in patterns:
+            if code and not in_code:
+                continue
+            found = [m.group(0) for m in re.finditer(rx, text, flags)]
+            if found:
+                hits.append({"where": where, "pattern": label, "count": len(found), "sample": "(masked)" if private else mask(found[0])})
+    return {"blocks": sum(1 for t in texts.values() if t is not None), "hits": hits}
+
 
 def smmt_candidate_qa(cdir, sn, smm_emb, meta_live, files, check, sha):
     """SMMT nowcast candidate embedded instead of the live nowcast files (approved by user 2026-12-17), checked here independently of
@@ -42,9 +127,10 @@ def smmt_candidate_qa(cdir, sn, smm_emb, meta_live, files, check, sha):
     names = ("smmt_nowcast_dno.csv", "smmt_nowcast_la.csv", "smmt_nowcast_laep.csv")
     pre = {n: sha(open(os.path.join(cdir, n), "rb").read()) for n in names}
     adj = (smm_emb.get("review_build_adjustment") or {}).get("live_files_sha256") or {}
-    check("Embedded SMMT manifest = the candidate (id, seal, baseline, months); every level came from the candidate (pre-exclusion hashes = the "
-          "candidate files, none from the live nowcast files)",
-          smm_emb.get("candidate_id") == man.get("candidate_id") and smm_emb.get("candidate_seal_sha256") == man.get("seal_sha256")
+    check("Embedded SMMT manifest = the candidate (baseline, months; publication-safe: no candidate id or seal in the page copy, the "
+          "identity is recorded in build_manifest.json and checked above); every level came from the candidate (pre-exclusion hashes = "
+          "the candidate files, none from the live nowcast files)",
+          not any(k in smm_emb for k in ("candidate_id", "candidate_seal_sha256", "review_build_source"))
           and smm_emb.get("baseline_period") == man.get("baseline_period") and smm_emb.get("nowcast_months") == man.get("nowcast_months")
           and smm_emb.get("latest_nowcast_month") == man.get("latest_nowcast_month") and adj == pre
           and all(pre[n] == (man.get("files_sha256") or {}).get(n) for n in names),
@@ -144,8 +230,10 @@ def run(out_dir):
             smm_src = smmt_candidate_qa(src_dir, sn, smm_emb, meta_live, files, check, sha)
         else:
             smm_src = smm_live
-            check("SMMT nowcast source: the live nowcast files (no SMMT nowcast candidate selected); embedded manifest is the live one",
-                  smm_emb.get("candidate_id") == smm_live.get("candidate_id") and sn.get("candidate_id") in (None, smm_live.get("candidate_id")),
+            check("SMMT nowcast source: the live nowcast files (no SMMT nowcast candidate selected); embedded manifest is the live one "
+                  "(baseline and months; publication-safe copy without the candidate id)",
+                  "candidate_id" not in smm_emb and all(smm_emb.get(k) == smm_live.get(k) for k in ("baseline_period", "nowcast_months", "latest_nowcast_month"))
+                  and sn.get("candidate_id") in (None, smm_live.get("candidate_id")),
                   f"live {smm_live.get('candidate_id')}")
         shown = smm_src.get("baseline_period") == meta_live.get("latest_actual_period")
         nres = []
@@ -166,9 +254,13 @@ def run(out_dir):
         adj = {f"{INT}/{n}" for n in ("ev_actuals_dno.csv", "ev_actuals_la.csv", "ev_actuals_laep.csv", "smmt_nowcast_dno.csv", "smmt_nowcast_la.csv",
                                       "smmt_nowcast_laep.csv", "smmt_nowcast_manifest.json")} | {f"project/output_processed/{n}" for n in LEVEL_FILES.values()}
         others = [f for f in files if f not in adj]
+        san = ((bm.get("publication_sanitised") or {}).get("files")) or {}
+        same_or_sanitised = lambda f: sha(files[f]) == pre[f] or (f in san and san[f].get("source_sha256") == pre[f]
+                                                                    and san[f].get("embedded_sha256") == sha(files[f]))
         check("Non-EV technologies unchanged vs inputs: every embedded file other than the EV actuals / nowcast files and the comparison files "
-              "equals its pre-exclusion bytes (comparison files: non-EV rows checked below)",
-              set(pre) == set(files) and all(sha(files[f]) == pre[f] for f in others), f"{len(others)} files compared")
+              "equals its pre-exclusion bytes (comparison files: non-EV rows checked below; JSON metadata made publication-safe: the "
+              "recorded source hash = its pre-exclusion bytes)",
+              set(pre) == set(files) and all(same_or_sanitised(f) for f in others), f"{len(others)} files compared; {len(san)} JSON copies sanitised")
         # Network 31 March 2025 starting point = the DFES opening stock AS PUBLISHED (user decision 2026-12-03; not reduced)
         anc = (bm["ev_bodytype"].get("network_anchor") or {}).get("dfes") or {}
         fc = pd.read_csv(os.path.join(REPO, INT, "monthly_forecast_dno.csv"), dtype={"period": str})
@@ -390,10 +482,15 @@ def run(out_dir):
             os.makedirs(os.path.dirname(d), exist_ok=True)
             shutil.copy2(os.path.join(REPO, r), d)
         expected = PUB.stage(tmp, Store(root=os.path.join(REPO, "lct_sources")), cid, os.path.join(tmp, "_staged"))["files"]
+        staged_json = {r: open(os.path.join(tmp, "_staged", *r.split("/")), "rb").read() for r in expected if r.endswith(".json")
+                       and os.path.exists(os.path.join(tmp, "_staged", *r.split("/")))}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     hp = [f"{INT}/hp_actuals_dno.csv", f"{INT}/hp_actuals_la.csv", f"{INT}/hp_actuals_laep.csv", f"{INT}/hp_metadata.json"]
-    check("Heat Pump integration files = sealed-candidate publication bytes", all(sha(files[f]) == expected[f] for f in hp),
+    # publication safety (Sentinel PUB-1, 2026-12-18): JSON metadata is embedded as its publication-safe copy of the staged bytes
+    want_hp = {f: (sha(RB.public_json(staged_json[f])[0]) if f in staged_json else expected[f]) for f in hp}
+    check("Heat Pump integration files = sealed-candidate publication bytes (hp_metadata.json: its publication-safe copy - absolute paths "
+          "reduced to file names, candidate id / seal / method hash removed)", all(sha(files[f]) == want_hp[f] for f in hp),
           ", ".join(f"{f.split('/')[-1]} {sha(files[f])[:12]}" for f in hp))
     for lvl, n in LEVEL_FILES.items():
         rel = f"project/output_processed/{n}"
@@ -444,9 +541,18 @@ def run(out_dir):
     check("No record-level or personal fields embedded", not any(pers.search(files[f].decode("utf-8", "ignore").split("\n")[0]) for f in files),
           "column headers of every embedded file checked")
     check("No external script or stylesheet URLs in the page", not re.search(r'<script[^>]+src=|<link[^>]+href="https?:', page))
+    safety = publication_safety(page)
+    check("Publication safety (Sentinel PUB-1): every embedded block decoded (each data file, page data, page metadata) carries no absolute "
+          "path, username, UKPN e-mail address, MPAN-like 13 / 21-digit number, full UK postcode, internal candidate id (MCSC- / EVCC- / "
+          "EVBT- / SMMT- / C1C-) or internal marker; the page code carries no path, username, e-mail, id or marker",
+          not safety["hits"] and safety["blocks"] >= 3,
+          f"{safety['blocks']} blocks checked; " + ("; ".join(f"{h['where']}: {h['pattern']} x{h['count']} ({h['sample']})" for h in safety["hits"][:8])
+                                                     if safety["hits"] else "none found"))
     presentation_qa(page, page_meta, bm, cut, files, html_path, check)
-    acc_res = accuracy_qa(files, X, net, check)
-    res = {"checks": Q, "fy_2025_26_ukpn": fy_tot, "accuracy": acc_res, "solar_le4": solar_res, "ed3_sensitivity": ed3_res,
+    excl_ = laep_geo_qa(files, X, bm, out_dir, check)
+    acc_res = accuracy_qa(files, X, net, check, excluded=excl_, bm=bm)
+    acc_res = dict(acc_res, laep_excluded=sorted(excl_ or []))
+    res = {"checks": Q, "publication_safety": safety, "fy_2025_26_ukpn": fy_tot, "accuracy": acc_res, "solar_le4": solar_res, "ed3_sensitivity": ed3_res,
            "later_fy_ukpn": {t: {f"FY {y}/{str(y + 1)[2:]}": float(g_.actual_install_count.sum())
                                  for y, g_ in d[(d.tech_type == t) & (d.period >= "2026-04")].assign(y=lambda x: x.period.str[:4].astype(int) - (x.period.str[5:7].astype(int) < 4)).groupby("y")}
                              for t in ("Heat Pump", "Solar PV", "EV Charger")},
@@ -891,7 +997,7 @@ def solar_qa(files, X, bm, mman, check, repo=REPO):
             "lct_additions_in_fallback_months_fy": int((exp & lr.period.isin(fb_months) & (lr.period >= "2025-04") & (lr.period <= "2026-03")).sum())}
 
 
-def accuracy_qa(files, X, net, check, repo=REPO):
+def accuracy_qa(files, X, net, check, repo=REPO, excluded=None, bm=None):
     """v1.7 (approved 2026-12-08): the page's accuracy cards and LAEP overview (__REVIEW_X.acc) recomputed here from the embedded files with
     independent code (data_manager.review_accuracy is not imported). net = the workbook's network-level heat pump totals read above.
     Returns the recomputed network and LAEP tables (used by the browser runner and the docs)."""
@@ -904,6 +1010,28 @@ def accuracy_qa(files, X, net, check, repo=REPO):
     check("Accuracy constants: t0 31 March 2025, main date 31 March 2026, RAG green <= 10% / amber <= 25% / red > 25% labelled provisional, equal within 0.05 pp",
           C["t0"] == T0 and C["t_main"] == TM and C["rag"]["green"] == 10 and C["rag"]["amber"] == 25 and "provisional" in C["rag"]["label"] and C["equal_tol_pp"] == 0.05,
           f"EV dates {C['ev_dates']}, HP dates {C['hp_dates']}")
+    # v1.10 (approved 2026-12-17): EV headline date = the latest C1 quarter of the embedded actuals; heat pumps stay at 31 March 2026
+    ev_last = max(pd.read_csv(io.BytesIO(files[f"{INT}/ev_actuals_dno.csv"]), dtype={"period": str}).period)
+    TE = C.get("ev_t")
+    check("v1.10: EV headline date = the latest DfT (C1) quarter of the embedded actuals (forecasts interpolated between 31 March anchors); heat pumps: see the next check",
+          TE == max(ev_last, TM) and C.get("ev_dates", [])[-1] == TE and C.get("ev_t_interpolated") == (TE[5:7] != "03"),
+          f"EV {TE} (embedded actuals to {ev_last}); interpolation check {C.get('ev_interp_check')}")
+
+    def _mend(p):
+        import calendar
+        import datetime as _dt
+        y, m = int(p[:4]), int(p[5:7])
+        return _dt.date(y, m, calendar.monthrange(y, m)[1])
+
+    def interp(get, T):          # independent: straight line between the bracketing 31 March anchors, elapsed days to the month end
+        y0 = int(T[:4]) if int(T[5:7]) > 3 else int(T[:4]) - 1
+        p0, p1 = f"{y0}-03", f"{y0 + 1}-03"
+        if T[5:7] == "03":
+            return get(T)
+        v0, v1 = get(p0), get(p1)
+        if v0 is None or v1 is None:
+            return None
+        return v0 + (v1 - v0) * (_mend(T) - _mend(p0)).days / (_mend(p1) - _mend(p0)).days
     ser = ("dfes", "ht", "htb")
     rag = lambda p: "green" if abs(p) <= 10 else "amber" if abs(p) <= 25 else "red"
     eff = lambda a, b: "unavailable" if a is None or b is None else ("closer" if abs(a) - abs(b) < -0.05 else "further" if abs(a) - abs(b) > 0.05 else "equal")
@@ -932,6 +1060,7 @@ def accuracy_qa(files, X, net, check, repo=REPO):
             and got.get("laep_effect") == want["laep_effect"] and got.get("tresp_effect") == want["tresp_effect"]
 
     geo = {"dno": "DNO", "la": "LAD22CD", "laep": "LAEP"}
+    CMP = comparable_qa(files, A, bm, check, repo) if bm else {}
     # ---- EV: C1 (buses / HGVs excluded) and DFES / NESO monthly forecasts, straight from the embedded CSVs
     ev_types = {"Total": ["BEV", "PHEV"], "BEV": ["BEV"], "PHEV": ["PHEV"]}
     ev_dates = C["ev_dates"]
@@ -941,7 +1070,8 @@ def accuracy_qa(files, X, net, check, repo=REPO):
         a = pd.read_csv(io.BytesIO(files[f"{INT}/ev_actuals_{lvl}.csv"]), dtype={gc: str, "period": str})
         a["v"] = pd.to_numeric(a["install_count" if lvl == "dno" else "value"])
         f = pd.read_csv(io.BytesIO(files[f"{INT}/monthly_forecast_{lvl}.csv"]), dtype={gc: str, "period": str}, low_memory=False)
-        f = f[f.period.isin([T0] + ev_dates)].copy()
+        anch = sorted({f"{int(T[:4]) - (int(T[5:7]) <= 3)}-03" for T in ev_dates} | {f"{int(T[:4]) - (int(T[5:7]) <= 3) + 1}-03" for T in ev_dates})
+        f = f[f.period.isin([T0] + ev_dates + anch)].copy()
         f["s"] = f.forecast_source.map({"DFES": "dfes"}).fillna(f.forecast_scenario.map({"HolisticTransition": "ht", "HolisticTransitionBasic": "htb"}))
         f.loc[f.forecast_source == "DFES", "s"] = "dfes"
         f["v"] = pd.to_numeric(f.value)
@@ -952,6 +1082,8 @@ def accuracy_qa(files, X, net, check, repo=REPO):
             for ty, types in ev_types.items():
                 aa = ag[ag.EV_Type.isin(types)].groupby("period").v.sum().to_dict()
                 ff = fg[fg.EV_Type.isin(types)].groupby(["s", "period"]).v.sum().to_dict()
+                if lvl == "laep" and str(g) in CMP.get("ev", {}):      # user decision 2026-12-17 (A): only the LSOAs with DFES, HT and HTB data
+                    aa, ff = CMP["ev"][str(g)](types)
                 d0, a0 = ff.get(("dfes", T0)), aa.get(T0)
                 got = (((A["ev"].get(lvl) or {}).get(str(g)) or {}).get(ty)) or {}
                 if nob(d0):                                      # no (or zero) DFES 31 March 2025: no comparison, never zero
@@ -968,8 +1100,12 @@ def accuracy_qa(files, X, net, check, repo=REPO):
                     if T not in aa:
                         continue
                     n += 1
-                    fc = {"dfes": ff.get(("dfes", T)), "ht": d0 + ff[("ht", T)] - ff[("ht", T0)] if ("ht", T0) in ff else None,
-                          "htb": d0 + ff[("htb", T)] - ff[("htb", T0)] if ("htb", T0) in ff else None}
+                    fT = {s: interp(lambda p, s=s: ff.get((s, p)), T) for s in ser}
+                    for s in ser:            # v1.10: the interpolated value equals the forecast file's own monthly row (same rule)
+                        if T[5:7] != "03" and fT[s] is not None and ff.get((s, T)) is not None and not near(fT[s], ff[(s, T)]):
+                            bad.append((lvl, g, ty, T, s, "interpolation"))
+                    fc = {"dfes": fT["dfes"], "ht": d0 + fT["ht"] - ff[("ht", T0)] if ("ht", T0) in ff and fT["ht"] is not None else None,
+                          "htb": d0 + fT["htb"] - ff[("htb", T0)] if ("htb", T0) in ff and fT["htb"] is not None else None}
                     w = expected(aa[T], d0, fc)                  # v1.8 option B: the published C1 value, no offset
                     want_ev.setdefault(lvl, {}).setdefault(str(g), {}).setdefault(ty, {})[T] = w
                     if not same((got.get("at") or {}).get(T), w) or not near(got.get("dfes0"), d0):
@@ -1000,13 +1136,21 @@ def accuracy_qa(files, X, net, check, repo=REPO):
           (f"UKPN Total C1 \u2212 DFES {sg_(uk_off)}; network " + ", ".join(f"{g} {sg_(offs['dno'][g]['Total'])}" for g in ("EPN", "LPN", "SPN")
                                                                          if offs.get("dno", {}).get(g, {}).get("Total") is not None)
            if uk_off is not None else "no UKPN value") + (f"; LAEP rows wrong: {lp_cav_bad[:4]}" if lp_cav_bad else ""))
-    # ---- Heat Pump: actual = DFES 31 March 2025 opening of the actuals + FY 2025/26 installations; UKPN Total DFES = workbook network level
+    # ---- Heat Pump (user decision 2026-12-17, D): actual = DFES 31 March 2025 opening of the actuals + installations April 2025 to the date, at
+    # 31 March 2026 and at the latest actual month TH (forecasts interpolated to that month end, day-based); UKPN Total DFES = workbook network level
     hp_types = {"Total": ["Lct_BB005", "Lct_BB006"], "Domestic": ["Lct_BB005"], "Hybrid": ["Lct_BB006"]}
+    hp_last = max(pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_dno.csv"]), dtype={"period": str}).dropna(subset=["actual_install_count"]).period)
+    TH = C.get("hp_t")
+    check("v1.10 (D): heat pump headline date = the latest actual month of the embedded installations (forecasts interpolated between 31 March anchors)",
+          TH == max(hp_last, TM) and C.get("hp_dates", [])[-1] == TH, f"heat pumps {TH} (embedded actuals to {hp_last}); interpolation vs the 12-step file rows {C.get('hp_interp_check')}")
+    hp_dates = [TM] + ([TH] if TH and TH != TM else [])
+    hp_anch = sorted({T0, TM} | set(hp_dates) | {f"{int(T[:4]) - (int(T[5:7]) <= 3)}-03" for T in hp_dates} | {f"{int(T[:4]) - (int(T[5:7]) <= 3) + 1}-03" for T in hp_dates})
+    months_to = lambda T: [f"{y}-{m:02d}" for y in range(2025, int(T[:4]) + 1) for m in range(1, 13) if "2025-04" <= f"{y}-{m:02d}" <= T]
     want_hp, bad, n, nb = {}, [], 0, []
     for lvl, gc in geo.items():
         a = pd.read_csv(io.BytesIO(files[f"{INT}/hp_actuals_{lvl}.csv"]), dtype={gc: str, "period": str})
         f = pd.read_csv(io.BytesIO(files[f"{INT}/hp_monthly_forecast_{lvl}.csv"]), dtype={gc: str, "period": str}, low_memory=False)
-        f = f[f.period.isin([T0, TM])].copy()
+        f = f[f.period.isin(hp_anch)].copy()
         f["s"] = "dfes"
         f.loc[f.forecast_scenario == "HolisticTransition", "s"] = f.loc[f.forecast_scenario == "HolisticTransition", "forecast_source"].map({"DFES": "dfes", "NESO": "ht"})
         f.loc[f.forecast_scenario == "HolisticTransitionBasic", "s"] = "htb"
@@ -1017,14 +1161,22 @@ def accuracy_qa(files, X, net, check, repo=REPO):
         for g, ag, fg in groups:
             fy = ag[(ag.period >= "2025-04") & (ag.period <= TM)]
             op = fy.dfes_opening_stock.dropna()
+            inst_m = ag[ag.period >= "2025-04"].groupby("period").actual_install_count.sum()
             for ty, bbs in hp_types.items():
                 ff = fg[fg.building_block_id.isin(bbs)].groupby(["s", "period"]).v.sum().to_dict()
+                hp_c = CMP.get("hp", {}).get(str(g)) if lvl == "laep" else None
+                if hp_c:                                                   # user decision 2026-12-17 (A): only the LSOAs with forecast data
+                    ff = hp_c["ff"](bbs)
                 if g == "UKPN Total":
-                    for p, y in ((T0, 2024), (TM, 2025)):
-                        ff[("dfes", p)] = sum(net[b][y] for b in bbs)
+                    for p_ in hp_anch:
+                        if p_[5:7] == "03":
+                            ff[("dfes", p_)] = sum(net[b][int(p_[:4]) - 1] for b in bbs)
                 d0 = ff.get(("dfes", T0)) if fg[fg.building_block_id.isin(bbs) & (fg.s == "dfes")].shape[0] or g == "UKPN Total" else None
                 got = (((A["hp"].get(lvl) or {}).get(str(g)) or {}).get(ty)) or {}
                 opening = (net["Lct_BB005"][2024] + net["Lct_BB006"][2024]) if g == "UKPN Total" else (float(op.iloc[0]) if len(op) else None)
+                im = inst_m
+                if hp_c:
+                    opening, im = hp_c["opening"], hp_c["inst"]
                 why = "missing" if d0 is None else "zero" if float(d0) == 0.0 else None
                 if why is None and ty == "Total" and nob(opening):          # v1.8.1 (F1): zero / missing DFES opening in the actuals
                     why = "missing" if opening is None else "zero"
@@ -1033,23 +1185,29 @@ def accuracy_qa(files, X, net, check, repo=REPO):
                     if got.get("status") != "no_dfes_baseline" or got.get("at") or got.get("baseline") != why:
                         bad.append((lvl, g, ty, "baseline"))
                     continue
-                fc = {"dfes": ff.get(("dfes", TM)), "ht": d0 + ff[("ht", TM)] - ff[("ht", T0)] if ("ht", T0) in ff else None,
-                      "htb": d0 + ff[("htb", TM)] - ff[("htb", T0)] if ("htb", T0) in ff else None}
-                if ty != "Total":
+                for T in hp_dates:
+                    fT = {s_: interp(lambda p_, s_=s_: ff.get((s_, p_)), T) for s_ in ser}
+                    fc = {"dfes": fT["dfes"], "ht": d0 + fT["ht"] - ff[("ht", T0)] if ("ht", T0) in ff and fT["ht"] is not None else None,
+                          "htb": d0 + fT["htb"] - ff[("htb", T0)] if ("htb", T0) in ff and fT["htb"] is not None else None}
                     n += 1
-                    g_ = (got.get("at") or {}).get(TM) or {}
-                    if got.get("status") != "not_split" or not all(near((g_.get("forecasts") or {}).get(s), fc[s]) for s in ser):
-                        bad.append((lvl, g, ty))
-                    continue
-                act = None if opening is None or fy.period.nunique() != 12 else opening + float(fy.actual_install_count.sum())
-                w = expected(act, d0, fc)
-                want_hp.setdefault(lvl, {}).setdefault(str(g), {})[ty] = {TM: w}
-                n += 1
-                if not same((got.get("at") or {}).get(TM), w):
-                    bad.append((lvl, g, ty))
-    check("Heat Pump accuracy = independent recalculation for every Network / LA / LAEP geography and HP Type: actual = DFES 31 March 2025 stock + FY 2025/26 "
-          "installations (UKPN Total: workbook network level), HT / HTB = DFES(31 Mar 2025) + own growth; Domestic / Hybrid forecasts only (installations not split); "
-          "a missing or zero DFES 31 March 2025 value (or zero opening) = no DFES baseline (v1.8.1 F1)",
+                    g_ = (got.get("at") or {}).get(T) or {}
+                    if ty != "Total":
+                        if got.get("status") != "not_split" or not all(near((g_.get("forecasts") or {}).get(s_), fc[s_]) for s_ in ser):
+                            bad.append((lvl, g, ty, T))
+                        continue
+                    ms = months_to(T)
+                    act = None if opening is None or any(m_ not in im.index for m_ in ms) else opening + float(sum(im[m_] for m_ in ms))
+                    w = expected(act, d0, fc)
+                    for s_ in ser:                                         # actual additions / forecast additions over the same period
+                        if w["series"][s_] and act is not None and (fc[s_] - d0) and not near(((g_.get("series") or {}).get(s_) or {}).get("add_ratio"), (act - d0) / (fc[s_] - d0)):
+                            bad.append((lvl, g, ty, T, s_, "additions ratio"))
+                    want_hp.setdefault(lvl, {}).setdefault(str(g), {}).setdefault(ty, {})[T] = w
+                    if not same(g_ or None, w):
+                        bad.append((lvl, g, ty, T))
+    check("Heat Pump accuracy = independent recalculation for every Network / LA / LAEP geography and HP Type at 31 March 2026 and at the latest month "
+          f"{TH} (user decision 2026-12-17, D): actual = DFES 31 March 2025 stock + installations since April 2025 (UKPN Total: workbook network level); "
+          "forecasts interpolated to the month end (day-based); HT / HTB = DFES(31 Mar 2025) + own growth; actual additions / forecast additions over the same "
+          "period; Domestic / Hybrid forecasts only (installations not split); a missing or zero DFES 31 March 2025 value (or zero opening) = no DFES baseline",
           not bad and n > 0, f"{n:,} entries; no DFES baseline (missing): {sorted({(l, g) for l, g, _, w in nb if w == 'missing'})}; "
           f"(zero): {sorted(f'{l}:{g}:{t}' for l, g, t, w in nb if w == 'zero')}" + (f"; mismatches {bad[:4]}" if bad else ""))
     # ---- LAEP list, coverage wording, Hounslow exclusion, informed / control groups (lookup read here)
@@ -1061,11 +1219,17 @@ def accuracy_qa(files, X, net, check, repo=REPO):
     cov = A["coverage"]
     want_cov = (f"{len(low)} local authorities (districts, unitaries and London boroughs) in {low.LAEP.nunique()} LAEPs; "
                 f"{', '.join(cty[:-1])} and {cty[-1]} County Councils also participate as upper-tier councils.")
-    check("A5 coverage wording from the LA-LAEP lookup (lower-tier LAs counted once; county councils listed as upper-tier participants)",
-          cov["text"] == want_cov and cov["las"] == len(low) and cov["laeps"] == low.LAEP.nunique(), cov["text"])
+    user_cov = ("66 local authorities (districts, unitaries and London boroughs) in 14 LAEPs; Essex, Norfolk and Suffolk County Councils also "
+                "participate as upper-tier councils.")
+    check("Coverage wording on the page = the user-supplied wording (2026-12-17): \"Coverage: 66 local authorities ... upper-tier councils.\"; the count "
+          "computed from the LA-LAEP lookup is recorded for analysts only",
+          cov["text"] == user_cov and cov.get("computed_text") == want_cov and cov["las"] == len(low) and cov["laeps"] == low.LAEP.nunique(),
+          f"page: Coverage: {cov['text']} | computed from the lookup: {want_cov}")
     out = {"network": {}, "laep": {}, "summary": {}}
+    excl = set(excluded or ())
     for tech, want in (("ev", want_ev), ("hp", want_hp)):
         O = A["overview"][tech]
+        D = TE if tech == "ev" else (TH or TM)       # v1.10: EV at the latest DfT quarter; heat pumps at the latest month (D)
         rows = {r["laep"]: r for r in O["rows"]}
         # area-split test, recomputed: k = sum over LAs of actual additions / forecast additions (rebased, base = DFES 31 March 2025); every
         # LA with a DFES baseline (v1.8.1: non-zero DFES 31 March 2025 value), an actual and a forecast value is in the pool (a zero forecast
@@ -1076,7 +1240,7 @@ def accuracy_qa(files, X, net, check, repo=REPO):
         for s in ser:
             num = den = 0.0
             for g, ts in la.items():
-                w = (ts.get("Total") or {}).get(TM)
+                w = (ts.get("Total") or {}).get(D)
                 if w and w["actual"] is not None and w["forecasts"].get(s) is not None:
                     num += w["actual"] - base[g]
                     den += w["forecasts"][s] - base[g]
@@ -1084,7 +1248,7 @@ def accuracy_qa(files, X, net, check, repo=REPO):
         bad, cnt = [], {"all": [], "informed": [], "control": []}
         tae = {"raw": {s: 0.0 for s in ser}, "split": {s: 0.0 for s in ser}}
         for name in sorted(inf.index):
-            w = ((want.get("laep", {}).get(name) or {}).get("Total") or {}).get(TM)
+            w = ((want.get("laep", {}).get(name) or {}).get("Total") or {}).get(D)
             r = rows.get(name)
             if r is None or w is None:
                 bad.append((name, "missing"))
@@ -1096,10 +1260,11 @@ def accuracy_qa(files, X, net, check, repo=REPO):
             split_ok = same(dict(r["split"] or {}, actual=r["actual"]), ws)
             if not (raw_ok and split_ok):
                 bad.append((name, "rebased values" if not raw_ok else "area-split values"))
-            exc = name == "Hounslow LAEP"
+            exc = name in excl
             if r["excluded"] != exc or r["informed"] != inf[name] or r["control"] != (inf[name] != "Yes"):
                 bad.append((name, "flags"))
             out["laep"].setdefault(tech, []).append({"laep": name, "informed": inf[name], "excluded": exc, "actual": w["actual"],
+                                                     **{f"{s}_forecast": (w["series"][s] or {}).get("forecast") for s in ser},
                                                      **{s: (w["series"][s] or {}).get("pct") for s in ser}, **{f"{s}_split": (ws["series"][s] or {}).get("pct") for s in ser},
                                                      "closest": w["closest"], "laep_effect": w["laep_effect"], "tresp_effect": w["tresp_effect"],
                                                      "laep_effect_split": ws["laep_effect"], "tresp_effect_split": ws["tresp_effect"]})
@@ -1119,10 +1284,10 @@ def accuracy_qa(files, X, net, check, repo=REPO):
                      for g in cnt)
         ok_tae = all(near(O["total_abs_error"][b][s], tae[b][s]) for b in tae for s in ser)
         check(f"{tech.upper()} LAEP overview = independent recalculation: {len(rows)} LAEPs ({'EV actual published, ' if tech == 'ev' else ''}HT / HTB rebased, and "
-              f"area-split values, closest, effects, flags); Hounslow excluded from counts ({EXCLUDED_REASON}); summary closer / equal / further counts "
+              f"area-split values, closest, effects, flags) at {D}; excluded from counts: {sorted(excl) or 'none'} (LSOA-list check); summary closer / equal / further counts "
               f"(LAEP and tRESP effects) by informed / control group; total absolute error per series",
-              not bad and ok_sum and ok_tae and len(rows) == inf.size and O["summary"]["all"]["n"] == inf.size - 1 and "Hounslow LAEP" not in O["included"]
-              and O["excluded"].get("Hounslow LAEP", "").startswith(EXCLUDED_REASON),
+              not bad and ok_sum and ok_tae and len(rows) == inf.size and O["summary"]["all"]["n"] == inf.size - len(excl) and not (excl & set(O["included"]))
+              and set(O["excluded"]) == excl and all(v.startswith(EXCLUDED_REASON) for v in O["excluded"].values()) and O.get("date") == D,
               "; ".join(f"{g}: LAEP effect closer/equal/further {s['laep_closer_raw']}/{s['laep_equal_raw']}/{s['laep_further_raw']} of {s['n']} "
                         f"(area-split {s['laep_closer_split']}/{s['laep_equal_split']}/{s['laep_further_split']}); tRESP {s['tresp_closer_raw']}/{s['tresp_equal_raw']}/{s['tresp_further_raw']}"
                         for g, s in summ.items())
@@ -1138,11 +1303,258 @@ def accuracy_qa(files, X, net, check, repo=REPO):
           all(u.get(f"{s}_pct") is not None for s in ser),
           f"actual {u['actual']:,.0f}; DFES {u['dfes']:,.0f} ({u['dfes_pct']:+.1f}%), HT {u['ht']:,.0f} ({u['ht_pct']:+.1f}%), HTB {u['htb']:,.0f} ({u['htb_pct']:+.1f}%); "
           f"closest {u['closest']}, LAEP effect {u['laep_effect']}, tRESP effect {u['tresp_effect']}")
+    if TE and TE != TM:
+        u = out["network"]["ev"]["UKPN Total"][TE]
+        check(f"Spot check UKPN Total EV at the latest DfT quarter {TE} (published actual; forecasts interpolated; HT / HTB rebased): actual vs DFES 2026 / HT / HTB",
+              all(u.get(f"{s}_pct") is not None for s in ser),
+              f"actual {u['actual']:,.0f}; DFES {u['dfes']:,.0f} ({u['dfes_pct']:+.1f}%), HT {u['ht']:,.0f} ({u['ht_pct']:+.1f}%), HTB {u['htb']:,.0f} ({u['htb_pct']:+.1f}%); "
+              f"closest {u['closest']}, LAEP effect {u['laep_effect']}, tRESP effect {u['tresp_effect']}")
     out["ev_c1_minus_dfes0"] = {g: offs.get("dno", {}).get(g, {}).get("Total") for g in ("UKPN Total", "EPN", "LPN", "SPN")}
+    out["ev_t"] = TE
+    out["hp_t"] = TH
+    for t in ("ev", "hp"):          # user decision 2026-12-17 (A): Hounslow over the LSOAs with forecast data, and the effect counts
+        r = next((x for x in out["laep"].get(t, []) if x["laep"] == "Hounslow LAEP"), None)
+        g = out["summary"][t]["groups"]
+        n_ = ((CMP.get("info") or {}).get(t) or {}).get("Hounslow LAEP")
+        fm = lambda v: "n/a" if v is None else f"{v:,.0f}"
+        pm = lambda v: "n/a" if v is None else f"{v:+.1f}%"
+        check(f"v1.10 (A): {t.upper()} Hounslow LAEP compared over {n_[0] if n_ else '?'} of {n_[1] if n_ else '?'} LSOAs (those with DFES, HT and HTB data); "
+              "LAEP-effect counts (all / informed / control) recomputed",
+              r is not None and not r["excluded"],
+              (f"Hounslow actual {fm(r['actual'])} vs DFES {fm(r['dfes_forecast'])} ({pm(r['dfes'])}), HT {fm(r['ht_forecast'])} ({pm(r['ht'])}), "
+               f"HTB {fm(r['htb_forecast'])} ({pm(r['htb'])}); LAEP effect {r['laep_effect']}, tRESP effect {r['tresp_effect']}; " if r else "")
+              + "; ".join(f"{k}: HT closer/equal/further {v['laep_closer_raw']}/{v['laep_equal_raw']}/{v['laep_further_raw']} of {v['n']}, "
+                          f"DFES vs HT {v['tresp_closer_raw']}/{v['tresp_equal_raw']}/{v['tresp_further_raw']}, area-split HT {v['laep_closer_split']}/{v['laep_equal_split']}/{v['laep_further_split']}"
+                          for k, v in g.items()))
+    out["comparable"] = {t: {lp: list(v) for lp, v in ((CMP.get("info") or {}).get(t) or {}).items()} for t in ("ev", "hp")}
+    out["ev_monthly"], out["ev_estimate"] = ev_monthly_qa(files, A, TE, ev_types, geo, nob, near, check)
     return out
 
 
-EXCLUDED_REASON = "forecast and actual geographies differ for this LAEP"
+def ev_monthly_qa(files, A, TE, ev_types, geo, nob, near, check):
+    """v1.10 (approved by user 2026-12-17), independent of review_accuracy: the EV monthly net change (each DfT quarter's change split equally over its
+    months, the first from the DFES 31 March 2025 value; months after the latest DfT quarter = the estimate's monthly change) and the estimate card
+    (latest estimate month) at every geography and fuel, from the embedded files."""
+    def months_after(p0, p1):
+        y, m = int(p0[:4]), int(p0[5:7]); o = []
+        while True:
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+            q = f"{y}-{m:02d}"
+            if q > p1:
+                return o
+            o.append(q)
+    def series(rel, gc, col):
+        x = pd.read_csv(io.BytesIO(files[rel]), dtype={gc: str, "period": str})
+        x["v"] = pd.to_numeric(x[col])
+        return x
+    bad, n, est_bad, uk = [], 0, [], {}
+    for lvl, gc in geo.items():
+        a = series(f"{INT}/ev_actuals_{lvl}.csv", gc, "install_count" if lvl == "dno" else "value")
+        e = series(f"{INT}/smmt_nowcast_{lvl}.csv", gc, "value")
+        f = pd.read_csv(io.BytesIO(files[f"{INT}/monthly_forecast_{lvl}.csv"]), dtype={gc: str, "period": str}, low_memory=False)
+        f = f[(f.forecast_source == "DFES") & (f.period == "2025-03")].assign(v=lambda x: pd.to_numeric(x.value))
+        gs = [(g, a[a[gc] == g], e[e[gc] == g], f[f[gc] == g]) for g in sorted(a[gc].unique()) if lvl != "dno" or g in ("EPN", "LPN", "SPN")]
+        if lvl == "dno":
+            gs.append(("UKPN Total", a[a[gc].isin(["EPN", "LPN", "SPN"])], e[e[gc].isin(["EPN", "LPN", "SPN"])], f[f[gc].isin(["EPN", "LPN", "SPN"])]))
+        for g, ag, eg, fg in gs:
+            for ty, types in ev_types.items():
+                act = ag[ag.EV_Type.isin(types)].groupby("period").v.sum()
+                est = eg[eg.EV_Type.isin(types) & (eg.period > TE)].groupby("period").v.sum()
+                d0 = float(fg[fg.EV_Type.isin(types)].v.sum()) if set(types) <= set(fg.EV_Type) else None
+                obs = ([] if nob(d0) else [("2025-03", d0)]) + [(p_, float(v_)) for p_, v_ in act.items() if p_ > "2025-03"]
+                want = []
+                for (p0, v0), (p1, v1) in zip(obs, obs[1:]):
+                    ms = months_after(p0, p1)
+                    want += [(m_, (v1 - v0) / len(ms), "dft") for m_ in ms]
+                if obs and len(est):
+                    prev = obs[-1][1]
+                    for p_, v_ in est.items():
+                        want.append((p_, float(v_) - prev, "estimate"))
+                        prev = float(v_)
+                got = ((((A.get("ev_monthly") or {}).get(lvl) or {}).get(g) or {}).get(ty)) or []
+                n += 1
+                if len(got) != len(want) or not all(gp == wp and gs_ == ws_ and near(gv, wv) for (gp, gv, gs_), (wp, wv, ws_) in zip(got, want)):
+                    bad.append((lvl, g, ty))
+                ge = ((((A.get("ev_estimate") or {}).get(lvl) or {}).get(g) or {}).get(ty))
+                we = {"period": est.index[-1], "value": float(est.iloc[-1])} if len(est) else None
+                if (ge is None) != (we is None) or (we and (ge["period"] != we["period"] or not near(ge["value"], we["value"]) or ge.get("dft_period") != TE)):
+                    est_bad.append((lvl, g, ty))
+                if lvl == "dno" and ty == "Total":
+                    uk[g] = {"monthly": want, "estimate": we}
+    check("v1.10 EV monthly net change = independent recalculation at every Network / LA / LAEP geography and fuel: each DfT quarter's change (published, buses / "
+          "HGVs excluded; the first quarter from the DFES 31 March 2025 value) split equally over its months; months after the latest DfT quarter = the "
+          "estimate's change from the previous month; months of each quarter add up to the quarter's change",
+          n > 0 and not bad, f"{n:,} series; UKPN Total: " + ", ".join(f"{p_} {v_:,.0f} ({s_})" for p_, v_, s_ in (uk.get("UKPN Total") or {}).get("monthly", [])[-7:])
+          + (f"; mismatches {bad[:4]}" if bad else ""))
+    ue = (uk.get("UKPN Total") or {}).get("estimate") or {}
+    check("v1.10 EV estimate card = the latest month of the embedded estimate (SMMT-based, buses / HGVs excluded) at every geography and fuel; none where there is no estimate",
+          not est_bad, f"UKPN Total {ue.get('period')} {ue.get('value', 0):,.0f}" + (f"; mismatches {est_bad[:4]}" if est_bad else ""))
+    return uk, {g: v.get("estimate") for g, v in uk.items()}
+
+
+def comparable_qa(files, A, bm, check, repo=REPO):
+    """User decision 2026-12-17 (A), recomputed here independently of review_laep_geo / review_accuracy: for each LAEP, the LSOAs where DFES
+    (the review's DFES LSOA extracts, cached by workbook SHA-256), HT and HTB (the NESO LSOA files named in build_manifest laep_geography) all
+    have rows; where that is fewer than the LAEP's LSOAs, its accuracy inputs are summed over those LSOAs only (EV actual = C1 LSOA output minus
+    the split's buses / HGVs; heat pump actual = candidate LSOA DFES opening + embedded LSOA installations). Returns overrides for accuracy_qa."""
+    import glob
+    d = pd.read_csv(os.path.join(repo, "lookups", "LSOA to DNO.csv"), dtype=str, encoding="utf-8-sig").drop_duplicates("LSOA21CD")
+    lk = pd.read_csv(os.path.join(repo, "lookups", "LA-LAEP lookup.csv"), dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    lad_laep = {k: v for k, v in zip(lk.ID_CODE, lk.LAEP) if v}
+    du = d[d["Majority Licence area"].isin(["EPN", "LPN", "SPN"])]
+    auth = {c: lad_laep[l] for c, l in zip(du.LSOA21CD, du.LAD22CD) if l in lad_laep}
+    cache = os.path.join(repo, "review_build", "cache")
+    srcs = (((bm.get("long_term_and_sensitivities") or {}).get("ed3_sensitivity") or {}).get("sources") or {})
+
+    def extract(sha, sheet):
+        for j in glob.glob(os.path.join(cache, f"ed3_lsoa_{sha[:16]}_*.csv.json")):
+            if json.load(open(j, encoding="utf-8")).get("sheet") == sheet:
+                return pd.read_csv(j[:-5], dtype={"LSOA21CD": str, "key": str})
+        raise FileNotFoundError(f"DFES LSOA extract {sha[:16]} / {sheet}")
+    try:
+        ev_l = pd.concat([extract(x["sha256"], x["sheet"]) for x in srcs["ev"]["sheets"]], ignore_index=True)
+        hp_l = extract(srcs["hp"]["sha256"], srcs["hp"]["sheet"])
+        nf = (bm.get("laep_geography") or {}).get("neso", {}).get("files") or {}
+        neso = {tuple(k.split("|")): pd.read_csv(v["path"], usecols=["LSOA21CD", "year", "forecast_value"], dtype={"LSOA21CD": str}) for k, v in nf.items()}
+    except (KeyError, FileNotFoundError, OSError) as e:
+        check("v1.10 (A): LAEP accuracy over the LSOAs with forecast data - inputs available for the independent recalculation", False, str(e))
+        return {}
+    yc = [c for c in ev_l.columns if c.startswith("y")]
+    per = lambda y: f"{int(y) + 1}-03"
+    sets = {}
+    for tech, dfes in (("EV", ev_l), ("HP", hp_l)):
+        ks = [k for k in neso if k[0] == tech]
+        have = set(dfes.LSOA21CD)
+        for k in ks:
+            have &= set(neso[k].LSOA21CD)
+        sets[tech] = have
+    out, info = {"ev": {}, "hp": {}}, {}
+    c1 = pd.read_csv(((bm.get("laep_geography") or {}).get("inputs") or {}).get("c1_lsoa", {}).get("path"),
+                     usecols=["period", "LSOA21CD", "EV_Type", "final_estimated_stock"], dtype={"LSOA21CD": str, "period": str})
+    bt = pd.read_csv(os.path.join(bm["ev_bodytype"]["dir"], "ev_bodytype_lsoa.csv"), dtype={"LSOA21CD": str, "period": str})
+    bt = bt[bt.BodyType.isin(["Buses", "HGV"])]
+    op = pd.read_csv(os.path.join(repo, "lct_sources", "candidates", bm["mcs_candidate"]["id"], "hp_opening_lsoa.csv"), dtype={"LSOA21CD": str})
+    cl = pd.read_csv(io.BytesIO(files["project/output_processed/dashboard_comparison_lsoa.csv"]), dtype={"LSOA21CD": str, "period": str},
+                     usecols=["period", "tech_type", "LSOA21CD", "actual_install_count"], low_memory=False)
+    cl = cl[(cl.tech_type == "Heat Pump") & (cl.period >= "2025-04")]
+    smap = {"HolisticTransition": "ht", "HolisticTransitionBasic": "htb"}
+    for lp in sorted(set(auth.values())):
+        A_ = {c for c, v in auth.items() if v == lp}
+        for tech in ("EV", "HP"):
+            Cs = A_ & sets[tech]
+            info.setdefault(tech.lower(), {})[lp] = (len(Cs), len(A_))
+            if len(Cs) == len(A_) or not Cs:
+                continue
+            if tech == "EV":
+                ca = c1[c1.LSOA21CD.isin(Cs)].groupby(["EV_Type", "period"]).final_estimated_stock.sum()
+                cb = bt[bt.LSOA21CD.isin(Cs)].groupby(["Fuel", "period"]).ev_count.sum()
+                dv = ev_l[ev_l.LSOA21CD.isin(Cs)].assign(t=lambda x: x.key.str.split("_").str[0]).groupby("t")[yc].sum()
+                nv = {(smap[k[1]], k[3]): neso[k][neso[k].LSOA21CD.isin(Cs)].groupby("year").forecast_value.sum() for k in neso if k[0] == "EV"}
+
+                def fn(types, ca=ca, cb=cb, dv=dv, nv=nv):
+                    aa = {}
+                    for p in sorted({p for (_, p) in ca.index}):
+                        aa[p] = float(sum(ca.get((t, p), 0) for t in types)) - float(sum(cb.get((t, p), 0) for t in types))
+                    ff = {("dfes", per(c[1:])): float(sum(dv.loc[t, c] for t in types)) for c in yc}
+                    for s in ("ht", "htb"):
+                        for y in nv[(s, types[0])].index:
+                            ff[(s, per(y))] = float(sum(nv[(s, t)].get(y, 0.0) for t in types))
+                    return aa, ff
+                out["ev"][lp] = fn
+            else:
+                dv = hp_l[hp_l.LSOA21CD.isin(Cs)].groupby("key")[yc].sum()
+                nv = {(smap[k[1]], k[3]): neso[k][neso[k].LSOA21CD.isin(Cs)].groupby("year").forecast_value.sum() for k in neso if k[0] == "HP"}
+
+                def ffn(bbs, dv=dv, nv=nv):
+                    ff = {("dfes", per(c[1:])): float(sum(dv.loc[b, c] for b in bbs)) for c in yc}
+                    for s in ("ht", "htb"):
+                        for y in nv[(s, bbs[0])].index:
+                            ff[(s, per(y))] = float(sum(nv[(s, b)].get(y, 0.0) for b in bbs))
+                    return ff
+                out["hp"][lp] = {"ff": ffn, "opening": float(op[op.LSOA21CD.isin(Cs)].opening.sum()),
+                                 "inst": cl[cl.LSOA21CD.isin(Cs)].groupby("period").actual_install_count.sum().reindex(sorted(cl.period.unique()), fill_value=0.0)}
+    got = {t: sorted(lp for lp, ts in (A.get(t, {}).get("laep") or {}).items() if any("comparable" in e for e in ts.values())) for t in ("ev", "hp")}
+    want = {t: sorted(out[t]) for t in ("ev", "hp")}
+    cnt_ok = all(((((A.get(t, {}).get("laep") or {}).get(lp) or {}).get("Total") or {}).get("comparable") or {}) == {"lsoas": info[t][lp][0], "of": info[t][lp][1]}
+                 for t in ("ev", "hp") for lp in want[t])
+    check("v1.10 (A, user decision 2026-12-17): LAEP accuracy uses only the LSOAs where DFES, HT and HTB all have forecast data - the LAEPs concerned and "
+          "their LSOA counts recomputed here (independent of the build) = the embedded ones; the other LAEPs compare every LSOA",
+          got == want and cnt_ok,
+          "; ".join(f"{t.upper()}: " + ", ".join(f"{lp} {info[t][lp][0]:,} of {info[t][lp][1]:,}" for lp in want[t]) for t in ("ev", "hp"))
+          + f"; embedded {got}")
+    out["info"] = info
+    return out
+
+
+EXCLUDED_REASON = "forecast and actual LSOA lists"
+
+
+def laep_geo_qa(files, X, bm, out_dir, check, repo=REPO):
+    """v1.10 (approved by user 2026-12-17): LAEP LSOA-list consistency, recomputed here with independent code (data_manager.review_laep_geo is
+    not imported). Authoritative list = UKPN LSOAs of lookups/LSOA to DNO.csv (majority licence area EPN / LPN / SPN) with the LAEP of their
+    LAD in lookups/LA-LAEP lookup.csv. FLAGS every LAEP whose forecast geography (integration geography_lookup.csv) names a different LSOA set;
+    such a LAEP may be counted only when the build showed (NESO LSOA files) that the extra LSOAs carry no forecast in any year and every series
+    re-aggregated on the authoritative list equals the embedded LAEP figures. Also re-aggregates the EV actual (C1 LSOA output minus the
+    split's buses / HGVs) here. Returns the set of LAEPs that must be excluded."""
+    rep = bm.get("laep_geography") or {}
+    p = os.path.join(out_dir, rep.get("file") or "laep_lsoa_consistency.csv")
+    check("v1.10 LAEP LSOA-list report written by the build (laep_lsoa_consistency.csv, build_manifest laep_geography)", bool(rep) and os.path.exists(p),
+          f"status {rep.get('status')}; NESO files: {(rep.get('neso') or {}).get('state')}")
+    if not rep or not os.path.exists(p):
+        return None
+    tab = pd.read_csv(p).set_index("laep")
+    d = pd.read_csv(os.path.join(repo, "lookups", "LSOA to DNO.csv"), dtype=str, encoding="utf-8-sig").drop_duplicates("LSOA21CD")
+    lk = pd.read_csv(os.path.join(repo, "lookups", "LA-LAEP lookup.csv"), dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    lad_laep = {k: v for k, v in zip(lk.ID_CODE, lk.LAEP) if v}
+    du = d[d["Majority Licence area"].isin(["EPN", "LPN", "SPN"])]
+    auth = {c: lad_laep.get(l, "") for c, l in zip(du.LSOA21CD, du.LAD22CD)}
+    gl = pd.read_csv(os.path.join(repo, INT, "geography_lookup.csv"), dtype=str)
+    glm = dict(zip(gl.LSOA21CD, gl.LAEP.fillna("")))
+    laeps = sorted({v for v in auth.values() if v})
+    flagged, rows_bad, must_excl = {}, [], set()
+    for lp in laeps:
+        A_ = {c for c, v in auth.items() if v == lp}
+        G_ = {c for c, v in glm.items() if v == lp}
+        r = tab.loc[lp] if lp in tab.index else None
+        if r is None or int(r.authoritative_lsoas) != len(A_) or int(r.forecast_geography_lsoas) != len(G_) or int(r.forecast_geography_only_lsoas) != len(G_ - A_):
+            rows_bad.append(lp)
+        if A_ != G_:
+            flagged[lp] = {"authoritative": len(A_), "forecast_geography": len(G_), "forecast_only": len(G_ - A_), "authoritative_only": len(A_ - G_)}
+            nz = None if r is None or "neso_boundary_lsoas_with_values" not in r or pd.isna(r.get("neso_boundary_lsoas_with_values")) else int(r.neso_boundary_lsoas_with_values)
+            if nz != 0 or not str(r.verdict).startswith("same list") or len(A_ - G_):
+                must_excl.add(lp)
+        if r is not None:
+            diffs = [float(r[c]) for c in tab.columns if c.endswith("max_rel_diff") and not pd.isna(r[c])]
+            if any(v > 1e-6 for v in diffs):
+                must_excl.add(lp)
+    check("v1.10 LAEP LSOA lists: per-LAEP LSOA counts (authoritative list; forecast geography; forecast-only LSOAs) recomputed from the lookups = the build's report; "
+          "LAEPs whose forecast and actual LSOA sets differ are FLAGGED (listed in the detail) and counted only when the extra LSOAs carry no forecast and every "
+          "series re-aggregated on the authoritative list equals the embedded figures",
+          not rows_bad and len(tab) == len(laeps),
+          "flagged: " + ("; ".join(f"{k} (authoritative {v['authoritative']}, forecast geography {v['forecast_geography']}, forecast-only {v['forecast_only']})" for k, v in flagged.items()) or "none")
+          + f"; must be excluded: {sorted(must_excl) or 'none'}" + (f"; count mismatches {rows_bad[:4]}" if rows_bad else ""))
+    # EV actual on the authoritative list, independent of the build: C1 LSOA output minus the split's buses and HGVs
+    c1p = ((rep.get("inputs") or {}).get("c1_lsoa") or {}).get("path")
+    sdir = (bm.get("ev_bodytype") or {}).get("dir")
+    if c1p and sdir and os.path.exists(c1p):
+        c1 = pd.read_csv(c1p, usecols=["period", "LSOA21CD", "EV_Type", "final_estimated_stock"], dtype={"LSOA21CD": str, "period": str})
+        c1["lp"] = c1.LSOA21CD.map(auth).fillna("")
+        s1 = c1[c1.lp != ""].groupby(["lp", "EV_Type", "period"]).final_estimated_stock.sum()
+        bt = pd.read_csv(os.path.join(sdir, "ev_bodytype_lsoa.csv"), dtype={"LSOA21CD": str, "period": str})
+        bt = bt[bt.BodyType.isin(["Buses", "HGV"])].assign(lp=lambda x: x.LSOA21CD.map(auth).fillna(""))
+        s2 = bt[bt.lp != ""].groupby(["lp", "Fuel", "period"]).ev_count.sum()
+        emb = pd.read_csv(io.BytesIO(files[f"{INT}/ev_actuals_laep.csv"]), dtype={"LAEP": str, "period": str})
+        badv = [(r.LAEP, r.EV_Type, r.period) for r in emb.itertuples()
+                if abs(float(s1.get((r.LAEP, r.EV_Type, r.period), 0.0)) - float(s2.get((r.LAEP, r.EV_Type, r.period), 0.0)) - float(r.value)) > 1e-6]
+        check("v1.10 EV actual per LAEP = C1 LSOA output minus buses / HGVs, summed here over the authoritative LSOA list (every LAEP, fuel and period)",
+              not badv and len(emb) > 0, f"{len(emb)} rows" + (f"; mismatches {badv[:4]}" if badv else ""))
+    else:
+        check("v1.10 EV actual per LAEP re-aggregated on the authoritative list (C1 LSOA output available)", False, f"C1 LSOA output {c1p}")
+    acc_ex = set(((X.get("acc") or {}).get("laep_geo") or {}).get("excluded") or {})
+    check("v1.10 LAEP exclusions: the LAEPs left out of the overview counts are exactly those whose LSOA lists differ or could not be confirmed (Hounslow: counted when its "
+          "extra forecast-geography LSOAs carry no forecast)", acc_ex == must_excl and set(rep.get("excluded") or {}) == must_excl,
+          f"excluded {sorted(acc_ex) or 'none'}")
+    return must_excl
 
 
 if __name__ == "__main__":

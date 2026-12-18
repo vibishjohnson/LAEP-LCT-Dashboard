@@ -54,7 +54,7 @@ mcs_web.init_app(app)  # /mcs-sources, /api/mcs/* (MCS uploads and draft HP/Sola
 from data_manager import chargers_web
 chargers_web.init_app(app)  # /ev-chargers (charger source uploads and review candidates; never publishes)
 from data_manager import review_web
-review_web.init_app(app)  # /data-status (source status, candidates, offline review builds; never publishes)
+review_web.init_app(app)  # /data-status (source status, candidates, offline review builds; builds never publish; "Publish to live site" opens a pull-request branch on the live site repository)
 db = Database()
 inspector = DftInspector(PROJECT_ROOT)
 smmt_manager = SMmtManager()

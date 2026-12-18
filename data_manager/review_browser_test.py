@@ -188,9 +188,10 @@ def ev_exclusion_checks(out_dir, st):
     t = trace(uk, "Estimated EV stock") if uk else None
     kp = " | ".join((uk or {}).get("kpis") or [])
     a0 = anchor("UKPN Total", "Total")
-    cu = trace(uk, "Estimated cumulative net stock additions", "evCumulativeChart") if uk else None
-    qb = trace(uk, "Estimated quarterly net stock change", "monthlyChart") if uk else None
+    nb = trace(uk, "Net change", "monthlyChart") if uk else None      # v1.10: monthly net change (the cumulative chart was removed)
     exp_cum, exp_q1 = A.get(last, 0) - a0, A.get("2025-06", 0) - a0       # both include the C1 - DFES difference at 31 March 2025
+    q1 = None if nb is None else sum((at(nb, m) or 0.0) for m in ("2025-04", "2025-05", "2025-06"))
+    cum = None if nb is None else sum(v for x, v in zip(nb.get("x", []), nb.get("y", [])) if v is not None and x[:7] <= last)
     c1d = A.get("2025-03", 0) - a0
     zero_cases = sorted({f"{c['level']} {c['la'] if c['level'] == 'LA' else c['laep'] if c['level'] == 'LAEP' else c['area']} {c.get('subtype') or 'Total'}"
                          for c in cases if anchor(c["area"] if c["level"] == "Network" else (c["la"] if c["level"] == "LA" else c["laep"]), c.get("subtype") or "Total", c["level"]) == 0})
@@ -204,9 +205,10 @@ def ev_exclusion_checks(out_dir, st):
          "passed": t is not None and near(at(t, "2026-03"), A.get("2026-03", 0)) and near(at(t, last), A.get(last, 0)) and f"{A.get(last, 0):,}" in kp,
          "page_2026_03": None if t is None else at(t, "2026-03"), "page_latest": None if t is None else at(t, last), "kpis": kp[:300]},
         {"check": f"[runner] UKPN Total 31 March 2025 starting point = DFES opening stock as published {a0:,.0f} (exact); first-quarter change to 2025-06 "
-                  f"= {exp_q1:,.0f} (C1 growth {A.get('2025-06', 0) - A.get('2025-03', 0):,.0f} plus the C1 - DFES difference {c1d:+,.0f}); cumulative net additions to {last} = {exp_cum:,.0f}",
-         "passed": t is not None and at(t, "2025-03") == a0 and qb is not None and near(at(qb, "2025-06"), exp_q1) and cu is not None and near(at(cu, last), exp_cum),
-         "page_anchor": None if t is None else at(t, "2025-03"), "page_q1": None if qb is None else at(qb, "2025-06"), "page_cumulative": None if cu is None else at(cu, last)},
+                  f"= {exp_q1:,.0f} (C1 growth {A.get('2025-06', 0) - A.get('2025-03', 0):,.0f} plus the C1 - DFES difference {c1d:+,.0f}) = the April-June 2025 "
+                  f"monthly net change bars; the monthly bars to {last} add up to the net additions since 31 March 2025 = {exp_cum:,.0f}",
+         "passed": t is not None and at(t, "2025-03") == a0 and q1 is not None and near(q1, exp_q1) and cum is not None and near(cum, exp_cum),
+         "page_anchor": None if t is None else at(t, "2025-03"), "page_q1_months_sum": q1, "page_months_sum_to_latest": cum},
         nowcast_source_check(uk, trace, smm, sn, shown),
     ]
 
@@ -238,7 +240,8 @@ def accuracy_checks(out_dir, st):
         tech = {"EV Vehicles": "ev", "Heat Pump": "hp"}.get(c.get("tech"))
         if not tech:
             continue
-        w = ((q.get("network") or {}).get(tech) or {}).get(c["area"], {}).get("2026-03")
+        T = (q.get("ev_t") or "2026-03") if tech == "ev" else (q.get("hp_t") or "2026-03")      # v1.10: EV latest DfT quarter; heat pumps latest month (D)
+        w = ((q.get("network") or {}).get(tech) or {}).get(c["area"], {}).get(T)
         acc = (c.get("cards") or {}).get("acc") or {}
         n += 1
         if not w or not near((acc.get("actual") or {}).get("value"), w["actual"]):
@@ -270,10 +273,10 @@ def accuracy_checks(out_dir, st):
     sbad = [f"{t} {s.get('group')}" for t in ("ev", "hp") for s in ((st.get("overview") or {}).get(t) or {}).get("summary") or []
             if summ[t].get(s["group"], {}).get("ht_closer_raw") != s["htCloserRaw"] or summ[t].get(s["group"], {}).get("ht_closer_split") != s["htCloserSplit"]
             or not cnt_ok(summ[t].get(s["group"], {}), s)]
-    return [{"check": "[runner] accuracy cards at UKPN Total / EPN / LPN / SPN (EV actual published, HT / HTB rebased; Heat Pump) = data QA's independent recalculation (actual, forecasts, "
+    return [{"check": "[runner] accuracy cards at UKPN Total / EPN / LPN / SPN (EV at the latest DfT quarter: actual published, forecasts interpolated, HT / HTB rebased; Heat Pump at the latest month, forecasts interpolated) = data QA's independent recalculation (actual, forecasts, "
                       "% variance, closest, LAEP and tRESP effects)", "passed": n >= 8 and not bad, "cases": n, "mismatches": bad[:10]},
             {"check": "[runner] LAEP overview tables rendered (EV and Heat Pump) = data QA's independent recalculation (% variance with HT / HTB rebased and "
-                      "area-split, effects, Hounslow exclusion, closer / equal / further counts of both effects by group)", "passed": not ov_bad and not sbad, "mismatches": (ov_bad + sbad)[:10]}]
+                      "area-split, effects, LAEP exclusions from the LSOA-list check, closer / equal / further counts of both effects by group)", "passed": not ov_bad and not sbad, "mismatches": (ov_bad + sbad)[:10]}]
 
 
 def solar_checks(out_dir, st):
@@ -390,6 +393,65 @@ LAYOUT_VIEWPORTS = [("1366x768", 1366, 768, 1.0), ("1920x1080", 1920, 1080, 1.0)
 LAYOUT_VIEWS = [("EV Vehicles|Network|UKPN Total", "ev_ukpn"), ("Heat Pump|Network|UKPN Total", "hp_ukpn"), ("Solar PV|Network|UKPN Total", "solar_ukpn"),
                 ("EV Chargers|Network|UKPN Total", "chargers_ukpn"), ("EV Vehicles|LAEP|West London LAEP", "ev_west_london_laep"),
                 ("Heat Pump|LA|E07000202", "hp_ipswich_la")]
+
+
+# v1.10 (approved by user 2026-12-17): hover labels must stay fully inside the viewport, also at the right edge of a chart
+HOVER_VIEWPORTS = [("1366x768", 1366, 768), ("1920x1080", 1920, 1080)]
+HOVER_VIEWS = [("EV Vehicles|Network|UKPN Total", "ev_ukpn", ("stockChart", "monthlyChart")), ("Heat Pump|Network|UKPN Total", "hp_ukpn", ("stockChart",)),
+               ("EV Chargers|Network|UKPN Total", "chargers_ukpn", ("stockChart",))]
+HOVER_JS = """(() => { const gd = document.getElementById('%s'); if (!gd || !gd._fullLayout) return null;
+  const xa = gd._fullLayout.xaxis, ya = gd._fullLayout.yaxis, r = gd.getBoundingClientRect();
+  let last = null; (gd.data || []).forEach(t => (t.x || []).forEach((x, i) => { if (t.y && t.y[i] != null && (last === null || xa.d2l(x) > xa.d2l(last))) last = x; }));
+  if (last === null) return null;
+  return { x: r.left + xa._offset + xa.l2p(xa.d2l(last)), y: r.top + ya._offset + ya._length * %s, last: String(last) }; })()"""
+HOVER_BOX_JS = """(() => { const gd = document.getElementById('%s'); const hl = gd && gd.querySelector('.hoverlayer');
+  const kids = hl ? Array.from(hl.children).filter(k => k.getBoundingClientRect().width > 0) : [];
+  if (!kids.length) return { shown: false, vw: window.innerWidth, vh: window.innerHeight };
+  const bs = kids.map(k => k.getBoundingClientRect());
+  // hover text as read: Plotly draws each line as a tspan.line, so the lines are joined with a space (textContent would run the
+  // last word of one line into the first of the next, e.g. "Holistic" + "Transition")
+  const txt = Array.from(hl.querySelectorAll('text')).map(t => { const ls = Array.from(t.querySelectorAll('tspan.line'));
+      return ls.length ? ls.map(l => l.textContent).join(' ') : t.textContent; }).join(' ').replace(/\\s+/g, ' ').trim();
+  return { shown: true, l: Math.min(...bs.map(b => b.left)), t: Math.min(...bs.map(b => b.top)), r: Math.max(...bs.map(b => b.right)), b: Math.max(...bs.map(b => b.bottom)),
+           vw: window.innerWidth, vh: window.innerHeight, text: txt.slice(0, 200) }; })()"""
+
+
+def hover_checks(ws, url, outd):
+    """Moves the mouse (DevTools Input events, as a user would) onto the LAST x point of each chart at 1366 x 768 and 1920 x 1080 (chart
+    scrolled into view; cursor at 30% and 70% of the plot height) and checks the rendered hover label's bounding box lies fully inside the
+    viewport. Screenshots browser_test/27_hover_right_edge_<viewport>_<view>_<chart>.png."""
+    res = []
+    for vname, w, h in HOVER_VIEWPORTS:
+        ws.send("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
+        for spec, name, charts in HOVER_VIEWS:
+            ws.send("Page.navigate", url="about:blank")
+            time.sleep(0.5)
+            ws.send("Page.navigate", url=url + "#shot=" + spec.replace(" ", "%20"))
+            time.sleep(1)
+            ok, _ = wait_for(ws, "document.title === 'SHOT READY'", 300)
+            time.sleep(2)
+            for cid in charts:
+                for frac in ("0.3", "0.7"):
+                    evaluate(ws, f"document.getElementById('{cid}').scrollIntoView({{block: 'center'}}); true")
+                    time.sleep(0.6)
+                    pt = evaluate(ws, HOVER_JS % (cid, frac))
+                    box = None
+                    if pt:
+                        ws.send("Input.dispatchMouseEvent", type="mouseMoved", x=max(0, pt["x"] - 30), y=pt["y"])
+                        time.sleep(0.2)
+                        ws.send("Input.dispatchMouseEvent", type="mouseMoved", x=pt["x"], y=pt["y"])
+                        time.sleep(0.8)
+                        box = evaluate(ws, HOVER_BOX_JS % cid)
+                    inside = bool(box and box.get("shown") and box["l"] >= -0.5 and box["t"] >= -0.5 and box["r"] <= box["vw"] + 0.5 and box["b"] <= box["vh"] + 0.5)
+                    fn = None
+                    if frac == "0.3":
+                        fn = f"27_hover_right_edge_{vname}_{name}_{cid}.png"
+                        shot(ws, os.path.join(outd, fn))
+                    res.append({"viewport": vname, "view": spec, "chart": cid, "cursor_height": frac, "ready": bool(ok), "point": pt, "box": box,
+                                "inside": inside, "screenshot": fn})
+                    ws.send("Input.dispatchMouseEvent", type="mouseMoved", x=5, y=5)
+                    time.sleep(0.2)
+    return res
 
 
 def layout_checks(ws, url, outd):
@@ -538,6 +600,29 @@ def main():
                                                   "header": hd})
         # v1.7 A2: legend / axis overlap check at 1366 x 768, 1920 x 1080 and 125% zoom (Plotly's rendered DOM boxes) with screenshots
         results["layout"] = layout_checks(ws, URL, OUTD)
+        # v1.10 (approved 2026-12-17): hover label at the right edge of the charts stays inside the viewport (1366 x 768, 1920 x 1080)
+        results["hover"] = hover_checks(ws, URL, OUTD)
+        bad_h = [f"{r['viewport']} {r['view']} {r['chart']} @{r['cursor_height']}: {r['box']}" for r in results["hover"] if not r["inside"]]
+        if results.get("selftest"):
+            results["selftest"]["checks"].append({"check": "[runner] v1.10 hover label fully inside the viewport when hovering the LAST x point (right edge) of the EV stock and monthly net change charts, "
+                                                           "the Heat Pump and EV charger stock charts, at 1366x768 and 1920x1080 (real mouse events; cursor at 30% and 70% of the plot height); "
+                                                           "screenshots browser_test/27_hover_right_edge_*.png",
+                                                  "passed": len(results["hover"]) >= 16 and not bad_h, "hovers": len(results["hover"]), "mismatches": bad_h[:10]})
+        # v1.10 screenshots at a normal desktop size: EV UKPN top of the page (cards, key, first chart) and the EV monthly net change chart
+        ws.send("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+        for spec, name, target in (("EV Vehicles|Network|UKPN Total", "25_ev_ukpn_top", None), ("EV Vehicles|Network|UKPN Total", "26_ev_monthly_net_change", "monthlyChart"),
+                                   ("EV Chargers|Network|UKPN Total", "28_ev_chargers_ukpn_top", None), ("EV Vehicles|Network|UKPN Total", "29_ev_ukpn_notes", "reviewNotes")):
+            ws.send("Page.navigate", url="about:blank")
+            time.sleep(0.5)
+            ws.send("Page.navigate", url=URL + "#shot=" + spec.replace(" ", "%20"))
+            time.sleep(1)
+            ok, _ = wait_for(ws, "document.title === 'SHOT READY'", 300)
+            time.sleep(2.5)
+            evaluate(ws, "window.scrollTo(0, 0); true" if not target else
+                     f"(document.getElementById('{target}').closest('.chart-container') || document.getElementById('{target}')).scrollIntoView({{block: 'start'}}); window.scrollBy(0, -10); true")
+            time.sleep(1)
+            err = shot(ws, os.path.join(OUTD, name + ".png"))
+            results["screenshots"].append({"view": spec + (f" ({target})" if target else " (top of page)"), "file": name + ".png", "ready": bool(ok), "kpis": [], "error": err})
         bad_l = [f"{r['viewport']} {r['view']}: " + "; ".join(f"{c['id']} {c['overlaps'] or ('in-plot title' if c.get('inPlotTitle') else '')}" for c in r["charts"] if not c["ok"] or c.get("inPlotTitle"))
                  for r in results["layout"] if not r["ok"]]
         if results.get("selftest"):

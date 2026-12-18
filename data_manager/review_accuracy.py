@@ -23,7 +23,8 @@ EV actual (Review v1.8, option B, approved by the user 2026-12-10): at every lev
   at 31 March 2025 (c1_minus_dfes0 = C1(t0) - DFES(t0), reported per geography, never added; positive = the first-quarter step is larger
   than C1 growth alone). Accuracy uses the published actual.
 
-Accuracy at a date T (31 March 2026; EV also the latest C1 quarter, with interpolated monthly forecasts):
+Accuracy at a date T (31 March 2026; EV also the latest C1 quarter and Heat Pump also its latest actual month, with interpolated
+monthly forecasts):
   variance = actual - forecast;  pct = (actual - forecast) / forecast * 100  (negative = forecast above actual)
   RAG on |pct| (PROVISIONAL thresholds, RAG_THRESHOLDS); closest = lowest |pct|
   LAEP effect = HT vs HTB, tRESP effect = DFES vs HT: "closer" when the first series' |pct| is lower by more than EQUAL_TOL_PP,
@@ -32,7 +33,27 @@ Accuracy at a date T (31 March 2026; EV also the latest C1 quarter, with interpo
 Area-split test (LA and LAEP): each series' additions are scaled so the sum over the UKPN local authorities with complete data
 equals the actual additions there (k = sum A_add / sum F_add; for EV A_add = published actual - DFES(t0), so the scaled forecasts sum
 to the published actuals); scaled forecast = DFES(t0) + k * F_add. Removes the level bias, leaving the geographic split. Same metrics.
+
+Review v1.10 (dashboard updates, approved by the user 2026-12-17):
+  * EV headline date = the LATEST DfT (C1) quarter (constants "ev_t"; 30 June 2026 for the June 2026 release): the actual card, the
+    accuracy cards and the EV LAEP overview use it. Forecasts at a non-March date are interpolated linearly between the bracketing
+    31 March anchors in elapsed days to the month end (interp_linear), the same rule the forecast files use for their monthly rows
+    (integration_runner aggregate._monthly_matrix); the value is checked against the file's own monthly row (constants
+    "ev_interp_check"). HT / HTB are rebased with the interpolated values. Heat pumps (user decision 2026-12-17, D): the
+        headline date is the LATEST actual month (constants "hp_t"; installed position = DFES 31 March 2025 stock + installations since
+        April 2025, provisional), forecasts interpolated to that month end with the same day-based rule ("hp_interp_check"); 31 March
+        2026 is kept as a second date.
+  * EV estimate card: the latest month of the embedded SMMT-based estimate (buses and HGVs excluded), per geography and fuel
+    (ev_estimates); none where there is no estimate.
+  * EV monthly net change (ev_monthly_change): each DfT quarter's change (C1 published, buses / HGVs excluded; the first quarter from
+    the DFES 31 March 2025 value, option B) split equally over its months (exact division); months after the latest DfT quarter =
+    estimate(month) - estimate(previous month) (the first one from the latest DfT value).
+  * LAEP exclusions are data-driven (data_manager.review_laep_geo): a LAEP is left out of the counts only when its forecast and actual
+    LSOA lists differ or cannot be confirmed. Hounslow: same list (its forecast geography also names 10 LSOAs outside UKPN that carry
+    no forecast) -> counted, control group (Informed DFES = No).
 """
+import calendar
+import datetime as dt
 import io
 
 import pandas as pd
@@ -44,8 +65,10 @@ SHORT = {"dfes": "DFES 2026", "ht": "HT", "htb": "HTB"}
 # PROVISIONAL thresholds (single place; Part C): Green |pct| <= 10, Amber <= 25, Red > 25
 RAG_THRESHOLDS = {"green": 10.0, "amber": 25.0, "label": "provisional thresholds"}
 EQUAL_TOL_PP = 0.05          # |pct| differences within half the displayed precision (0.1 pp) count as equal
-EXCLUDED_LAEPS = {"Hounslow LAEP": "forecast and actual geographies differ for this LAEP (Vector review 2026-12-08); shown for information, "
-                                   "excluded from portfolio counts"}
+# v1.10 (approved 2026-12-17): no fixed exclusion. Hounslow was excluded (Vector review 2026-12-08) because its forecast geography names 18
+# LSOAs against 8 for the actuals; review_laep_geo shows the 10 extra LSOAs lie outside UKPN and carry no forecast, so both are summed over
+# the same 8 LSOAs. Exclusions now come from review_laep_geo.check (build(..., excluded=...)).
+EXCLUDED_LAEPS = {}
 EV_TYPES = {"Total": ("BEV", "PHEV"), "BEV": ("BEV",), "PHEV": ("PHEV",)}
 HP_TYPES = {"Total": ("Lct_BB005", "Lct_BB006"), "Domestic": ("Lct_BB005",), "Hybrid": ("Lct_BB006",)}
 DNOS = ("EPN", "LPN", "SPN")
@@ -72,6 +95,9 @@ EV_NOTE = ("EV actuals are the published DfT/C1 stock (excl. buses/HGVs). The li
            "first-quarter change (Mar–Jun 2025) includes the C1 − DFES difference at 31 March 2025 ({c1_minus_dfes} at this geography; "
            "positive = the first-quarter step is larger than C1 growth alone); forecasts HT and HTB are rebased to DFES at 31 March 2025.")
 EV_NOTE_HT_PUBLISHED = "forecasts HT and HTB are shown as published in this view (not rebased)."
+# user-supplied coverage wording (2026-12-17); the computed count (coverage_text, from the LA-LAEP lookup) is kept for analysts only
+COVERAGE_TEXT_USER = ("66 local authorities (districts, unitaries and London boroughs) in 14 LAEPs; Essex, Norfolk and Suffolk County Councils "
+                      "also participate as upper-tier councils.")
 EV_NO_DFES_NOTE = ("No DFES 31 March 2025 value for this area (missing or zero): the 31 March 2025 point is omitted (never shown as zero) and "
                    "the EV actual line starts at the first published C1 value; HT and HTB are not rebased or plotted and there is no accuracy "
                    "comparison.")
@@ -123,7 +149,7 @@ PLAIN_ACTUAL = {
                   "31 March 2025 figure. Recent months are provisional."),
     "Solar PV": ("Actual – Solar PV installations of 4 kW or less (MCS certificates plus additional DNO connection notifications, "
                  "duplicates removed)."),
-    "EV Chargers": "Actual – home EV chargers notified to UK Power Networks.",
+    "EV Chargers": "Home chargers (actual) – home EV chargers notified to UK Power Networks.",
 }
 PLAIN_ALIGN_NOTE = ("HT and HTB are drawn from the DFES 31 March 2025 figure for the area, each with its own growth since then; DFES and "
                     "the ED3 sensitivity are as published.")
@@ -134,7 +160,8 @@ PLAIN_EV_NO_DFES_NOTE = ("There is no DFES 31 March 2025 figure for this area, s
                          "are not shown and there is no accuracy comparison.")
 PLAIN_EV_GROWTH_NOTE = ("Growth since 31 March 2025 and the step to June 2025 include the difference between DFES and the DfT count at "
                         "that date ({c1_minus_dfes}).")
-PLAIN_EXCLUDED = {"Hounslow LAEP": "forecast and actual geographies differ for this LAEP; shown for information and left out of the counts"}
+PLAIN_EXCLUDED_REASON = "forecast and actual areas differ for this LAEP; shown for information and left out of the counts"
+PLAIN_EXCLUDED = {}
 
 
 def plain_ev_variance_caveat(c1_minus_dfes0, where="UKPN Total"):
@@ -150,7 +177,7 @@ def plain_text(acc):
     excl = {}
     for t in ("ev", "hp"):
         for n, why in ((acc.get("overview") or {}).get(t, {}).get("excluded") or {}).items():
-            excl[n] = PLAIN_EXCLUDED.get(n, why)
+            excl[n] = PLAIN_EXCLUDED.get(n, PLAIN_EXCLUDED_REASON)
     return {"key": dict(PLAIN_KEY), "actual": dict(PLAIN_ACTUAL), "align_note": PLAIN_ALIGN_NOTE, "ev_note": PLAIN_EV_NOTE,
             "ev_ht_published": PLAIN_EV_HT_PUBLISHED, "ev_no_dfes_note": PLAIN_EV_NO_DFES_NOTE,
             "ev_growth_note": PLAIN_EV_GROWTH_NOTE, "excluded": excl,
@@ -322,6 +349,9 @@ def ev_accuracy(inp, dates):
                 a0 = e["actual"].get(T0)
                 a0 = None if a0 is None or pd.isna(a0) else a0
                 r = {"dfes0": dfes0, "actual0_raw": a0, "status": "ok", "baseline": "dfes"}
+                lat = [d for d in dates if e["actual"].get(d) is not None and not pd.isna(e["actual"].get(d))]
+                if lat:          # v1.10: the latest DfT value at every geography and fuel (the actual card, also without a DFES baseline)
+                    r["latest"] = {"period": lat[-1], "actual": e["actual"][lat[-1]]}
                 if no_baseline(dfes0):
                     r.update(status="no_dfes_baseline", reason="no DFES baseline", baseline=_why(dfes0))
                     out.setdefault(lvl, {}).setdefault(g, {})[ty] = r
@@ -340,6 +370,143 @@ def ev_accuracy(inp, dates):
 
 def _why(v):
     return "missing" if v is None or pd.isna(v) else "zero"
+
+
+# ------------------------------------------------------------------ v1.10: latest DfT date, interpolation, estimate, monthly net change
+def month_end(period):
+    """'2026-06' -> date(2026, 6, 30)."""
+    y, m = int(period[:4]), int(period[5:7])
+    return dt.date(y, m, calendar.monthrange(y, m)[1])
+
+
+def march_bracket(period):
+    """The 31 March anchors around a month: ('2026-03', '2027-03') for '2026-06'; (p, p) for a March."""
+    y, m = int(period[:4]), int(period[5:7])
+    if m == 3:
+        return period, period
+    y0 = y if m > 3 else y - 1
+    return f"{y0}-03", f"{y0 + 1}-03"
+
+
+def interp_linear(v0, v1, p0, p1, period):
+    """Linear interpolation between two 31 March anchors in elapsed days to the month end (the forecast files' own rule,
+    integration_runner aggregate._monthly_matrix); None when an anchor is missing."""
+    if v0 is None or v1 is None or pd.isna(v0) or pd.isna(v1):
+        return None
+    if p0 == p1:
+        return float(v0)
+    d0, d1, t = month_end(p0), month_end(p1), month_end(period)
+    return float(v0) + (float(v1) - float(v0)) * (t - d0).days / (d1 - d0).days
+
+
+def interpolate_forecasts(inp, dates):
+    """In place: every non-March date of `dates` gets its DFES / HT / HTB value interpolated from the bracketing 31 March anchors (the
+    inputs must carry them). The file's own monthly value is kept in e["file"][series][date]. Returns the largest relative difference
+    between the interpolated and the file value (a consistency check; both follow the same rule)."""
+    worst = 0.0
+    for geos in inp.values():
+        for types in geos.values():
+            for e in types.values():
+                for T in dates:
+                    if T[5:7] == "03":
+                        continue
+                    p0, p1 = march_bracket(T)
+                    for s in SERIES:
+                        v = interp_linear(e[s].get(p0), e[s].get(p1), p0, p1, T)
+                        f = e[s].get(T)
+                        e.setdefault("file", {}).setdefault(s, {})[T] = f
+                        if v is not None and f is not None and not pd.isna(f):
+                            worst = max(worst, abs(v - f) / max(1.0, abs(f)))
+                        e[s][T] = v
+    return worst
+
+
+def _months_after(p0, p1):
+    """Months after p0 up to and including p1: ('2025-03', '2025-06') -> ['2025-04', '2025-05', '2025-06']."""
+    y, m = int(p0[:4]), int(p0[5:7])
+    out = []
+    while True:
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        p = f"{y}-{m:02d}"
+        if p > p1:
+            return out
+        out.append(p)
+
+
+def ev_monthly_change(actual, dfes0, estimate):
+    """Monthly net change of the EV actual (v1.10): actual {period: published value excl. buses / HGVs} (quarterly), dfes0 = DFES 31 March
+    2025 value (the start; None / zero = no start, the first change is between the first two DfT values), estimate {period: value} (months
+    after the latest DfT value). Each change between two DfT values is split equally over its months (exact division, decimals kept);
+    estimate months = estimate(month) - previous month (the first from the latest DfT value). Returns [[period, value, 'dft'|'estimate']]."""
+    obs = [] if no_baseline(dfes0) else [(T0, float(dfes0))]
+    obs += sorted((p, float(v)) for p, v in actual.items() if p > T0 and v is not None and not pd.isna(v))
+    out = []
+    for (p0, v0), (p1, v1) in zip(obs, obs[1:]):
+        ms = _months_after(p0, p1)
+        out += [[m, (v1 - v0) / len(ms), "dft"] for m in ms]
+    if obs and estimate and obs[-1][0] > T0:          # the estimate continues from the latest DfT value (none without one)
+        last_p, prev = obs[-1]
+        for p in sorted(x for x in estimate if x > last_p):
+            if estimate[p] is None or pd.isna(estimate[p]):
+                break
+            out.append([p, float(estimate[p]) - prev, "estimate"])
+            prev = float(estimate[p])
+    return out
+
+
+def _ev_series_all(files, rel_fmt, value_col, INT):
+    """{lvl: {geo: {type: {period: value}}}} of an EV actual / estimate file family at every period (UKPN Total = EPN + LPN + SPN)."""
+    out = {}
+    for lvl, geo in GEO.items():
+        rel = f"{INT}/{rel_fmt.format(lvl=lvl)}"
+        if rel not in files or files[rel] is None:
+            continue
+        a = _csv(files, rel, geo)
+        col = value_col(lvl)
+        t = a.assign(v=pd.to_numeric(a[col])).groupby([geo, "EV_Type", "period"]).v.sum()
+        for (g, ft, p), v in t.items():
+            out.setdefault(lvl, {}).setdefault(str(g), {}).setdefault(ft, {})[p] = float(v)
+    res = {}
+    for lvl, geos in out.items():
+        for g, fu in geos.items():
+            if lvl == "dno" and g not in DNOS:
+                continue
+            for ty, types in EV_TYPES.items():
+                ps = set.intersection(*[set(fu.get(t, {})) for t in types]) if all(t in fu for t in types) else set()
+                res.setdefault(lvl, {}).setdefault(g, {})[ty] = {p: sum(fu[t][p] for t in types) for p in ps}
+    if "dno" in res and all(d in res["dno"] for d in DNOS):
+        res["dno"]["UKPN Total"] = {ty: {p: sum(res["dno"][d][ty][p] for d in DNOS) for p in set.intersection(*[set(res["dno"][d][ty]) for d in DNOS])}
+                                    for ty in EV_TYPES}
+    return res
+
+
+def ev_estimates(files, latest, INT="project/output_processed/integration"):
+    """{lvl: {geo: {type: {"period", "value", "dft_period", "monthly": {p: v}}}}}: the embedded SMMT-based estimate (buses / HGVs
+    excluded) after the latest DfT period, its latest month and value; geographies without estimate months are absent."""
+    est = _ev_series_all(files, "smmt_nowcast_{lvl}.csv", lambda lvl: "value", INT)
+    out = {}
+    for lvl, geos in est.items():
+        for g, types in geos.items():
+            for ty, ser in types.items():
+                m = {p: v for p, v in ser.items() if latest is None or p > latest}
+                if m:
+                    p = max(m)
+                    out.setdefault(lvl, {}).setdefault(g, {})[ty] = {"period": p, "value": m[p], "dft_period": latest, "monthly": dict(sorted(m.items()))}
+    return out
+
+
+def ev_monthly(files, ev_acc, estimates, INT="project/output_processed/integration"):
+    """{lvl: {geo: {type: [[period, value, source]]}}} (ev_monthly_change at every geography and fuel; start = the accuracy entry's dfes0)."""
+    act = _ev_series_all(files, "ev_actuals_{lvl}.csv", lambda lvl: "install_count" if lvl == "dno" else "value", INT)
+    out = {}
+    for lvl, geos in act.items():
+        for g, types in geos.items():
+            for ty, ser in types.items():
+                e = ((ev_acc.get(lvl) or {}).get(g) or {}).get(ty) or {}
+                e = e.get("headline") or e          # the chart shows every LSOA (the LAEP accuracy comparison may use fewer)
+                est = ((((estimates.get(lvl) or {}).get(g) or {}).get(ty)) or {}).get("monthly") or {}
+                out.setdefault(lvl, {}).setdefault(g, {})[ty] = ev_monthly_change(ser, e.get("dfes0"), est)
+    return out
 
 
 def _try_rebase(series, dfes0):
@@ -378,9 +545,10 @@ def hp_accuracy(inp, dates=(T_MAIN,)):
                            if all(_months_present(inst, T)) else None) for T in dates}
                 r["opening"] = e["opening"]
                 r["opening_minus_dfes0"] = e["opening"] - dfes0
-                r["at"] = _entry(pos, e["dfes"], ht, htb, dfes0, list(dates),
+                r["fy_installs"] = sum(v for p, v in inst.items() if "2025-04" <= p <= T_MAIN) if all(_months_present(inst, T_MAIN)) else None
+                r["at"] = _entry(pos, e["dfes"], ht, htb, dfes0, [T for T in dates if pos.get(T) is not None],
                                  lambda T: {"installs": sum(v for p, v in inst.items() if "2025-04" <= p <= T),
-                                            "ht_raw": e["ht"].get(T), "htb_raw": e["htb"].get(T), "interpolated_forecasts": False})
+                                            "ht_raw": e["ht"].get(T), "htb_raw": e["htb"].get(T), "interpolated_forecasts": T[5:7] != "03"})
                 out.setdefault(lvl, {}).setdefault(g, {})[ty] = r
     return out
 
@@ -446,16 +614,18 @@ def coverage_text(laeps, counties):
     return text + f"; {names} County Council{'s' if len(counties) > 1 else ''} also participate{'' if len(counties) > 1 else 's'} as upper-tier councils."
 
 
-def overview(acc, laeps, T=T_MAIN, ty="Total"):
-    """LAEP table and summary for one technology (acc = {lvl: {geo: {type: entry}}})."""
+def overview(acc, laeps, T=T_MAIN, ty="Total", excluded=None):
+    """LAEP table and summary for one technology (acc = {lvl: {geo: {type: entry}}}); excluded = {laep: reason} left out of the counts
+    (v1.10: from review_laep_geo; default EXCLUDED_LAEPS)."""
+    excl = dict(EXCLUDED_LAEPS if excluded is None else excluded)
     split, k = area_split(acc.get("laep", {}), acc.get("la", {}), ty, T)
     rows = []
     for name in sorted(laeps):
         e = (acc.get("laep", {}).get(name) or {}).get(ty) or {}
         at = (e.get("at") or {}).get(T)
         rows.append({"laep": name, "informed": laeps[name]["informed"], "control": laeps[name]["informed"] != "Yes",
-                     "excluded": name in EXCLUDED_LAEPS, "reason": EXCLUDED_LAEPS.get(name), "las": len(laeps[name]["las"]),
-                     "status": e.get("status", "missing"), "dfes0": e.get("dfes0"), "c1_minus_dfes0": e.get("c1_minus_dfes0"),
+                     "excluded": name in excl, "reason": excl.get(name), "las": len(laeps[name]["las"]),
+                     "status": e.get("status", "missing"), "dfes0": e.get("dfes0"), "c1_minus_dfes0": e.get("c1_minus_dfes0"), "comparable": e.get("comparable"),
                      "ev_caveat": ev_variance_caveat(e.get("c1_minus_dfes0"), name) if "c1_minus_dfes0" in e else None,
                      "actual": at["actual"] if at else None, "series": at["series"] if at else None, "closest": at["closest"] if at else None,
                      "closest_tied": at["closest_tied"] if at else [],
@@ -482,22 +652,88 @@ def overview(acc, laeps, T=T_MAIN, ty="Total"):
             tae[basis][s] = None if any(v is None for v in vals) else sum(abs(v["variance"]) for v in vals)
     return {"date": T, "type": ty, "rows": rows, "summary": summary, "total_abs_error": tae, "scaling": k,
             "all_forecasts_above": sum(1 for r in inc if all(v is not None and v["forecast"] > r["actual"] for v in r["series"].values())),
-            "included": [r["laep"] for r in inc], "excluded": {n: EXCLUDED_LAEPS[n] for n in EXCLUDED_LAEPS if n in laeps}}
+            "included": [r["laep"] for r in inc], "excluded": {n: excl[n] for n in excl if n in laeps}}
 
 
-def build(files, hp_ukpn, lookup_path, ev_latest=None):
-    """Everything the page embeds: {"ev", "hp", "overview", "laeps", "coverage", "constants"}."""
-    ev_dates = [T_MAIN] + ([ev_latest] if ev_latest and ev_latest > T_MAIN else [])
-    ev = ev_accuracy(ev_inputs(files, [T0] + ev_dates), ev_dates)
-    hp = hp_accuracy(hp_inputs(files, hp_ukpn, [T0, T_MAIN]), (T_MAIN,))
+def build(files, hp_ukpn, lookup_path, ev_latest=None, excluded=None, laep_comparable=None, coverage_text_override=None, hp_latest=None):
+    """Everything the page embeds: {"ev", "hp", "overview", "laeps", "coverage", "constants", "ev_estimate", "ev_monthly"}.
+    v1.10: EV headline date ev_t = the latest DfT quarter (forecasts interpolated between 31 March anchors); excluded = {laep: reason}
+    from review_laep_geo (None: EXCLUDED_LAEPS)."""
+    ev_t = ev_latest if ev_latest and ev_latest > T_MAIN else T_MAIN
+    ev_dates = [T_MAIN] + ([ev_t] if ev_t != T_MAIN else [])
+    anchors = sorted({a for d in ev_dates for a in march_bracket(d)})
+    inp = ev_inputs(files, sorted(set([T0] + ev_dates + anchors)))
+    interp_check = interpolate_forecasts(inp, ev_dates)
+    ev = ev_accuracy(inp, ev_dates)
+    est = ev_estimates(files, ev_latest)
+    # user decision 2026-12-17 (D): heat pumps at the latest actual month (installed position = DFES 31 March 2025 opening + installations since
+    # April 2025, provisional), forecasts interpolated to that month end with the same day-based rule; 31 March 2026 kept as a second date
+    hp_t = hp_latest if hp_latest and hp_latest > T_MAIN else T_MAIN
+    hp_dates = [T_MAIN] + ([hp_t] if hp_t != T_MAIN else [])
+    hp_inp = hp_inputs(files, hp_ukpn, sorted({T0, T_MAIN} | set(hp_dates) | {a for d in hp_dates for a in march_bracket(d)}))
+    hp_interp_check = interpolate_forecasts(hp_inp, hp_dates)
+    hp = hp_accuracy(hp_inp, tuple(hp_dates))
+    comparable = apply_comparable(ev, hp, laep_comparable, ev_dates, hp_dates) if laep_comparable else None
     laeps, counties = laep_lookup(lookup_path)
     uk_c1d = (((ev.get("dno") or {}).get("UKPN Total") or {}).get("Total") or {}).get("c1_minus_dfes0")
-    return {"constants": {"t0": T0, "t_main": T_MAIN, "ev_dates": ev_dates, "hp_dates": [T_MAIN], "rag": RAG_THRESHOLDS,
+    return {"constants": {"t0": T0, "t_main": T_MAIN, "ev_dates": ev_dates, "hp_dates": hp_dates, "rag": RAG_THRESHOLDS,
+                          "ev_t": ev_t, "ev_t_interpolated": ev_t[5:7] != "03", "ev_interp_anchors": list(march_bracket(ev_t)),
+                          "ev_interp_rule": "linear between the 31 March anchors in elapsed days to the month end (the forecast files' monthly rule)",
+                          "ev_interp_check": interp_check, "hp_t": hp_t, "hp_t_interpolated": hp_t[5:7] != "03",
+                          "hp_interp_anchors": list(march_bracket(hp_t)), "hp_interp_check": hp_interp_check,
                           "equal_tol_pp": EQUAL_TOL_PP, "key": KEY, "short": SHORT, "rebase_note": REBASE_NOTE,
                           "ev_actual_basis": "published", "ev_note": EV_NOTE, "ev_note_ht_published": EV_NOTE_HT_PUBLISHED,
                           "ev_no_dfes_note": EV_NO_DFES_NOTE, "ev_growth_note": EV_GROWTH_NOTE, "ukpn_ev_c1_minus_dfes0": uk_c1d,
                           "ev_variance_caveat": ev_variance_caveat(uk_c1d, "UKPN Total")},
-            "ev": ev, "hp": hp,
-            "overview": {"ev": overview(ev, laeps), "hp": overview(hp, laeps)},
-            "laeps": laeps, "coverage": {"las": sum(len(v["las"]) for v in laeps.values()), "laeps": len(laeps), "counties": counties,
-                                         "text": coverage_text(laeps, counties)}}
+            "ev": ev, "hp": hp, "ev_estimate": {lvl: {g: {t: {k: v for k, v in x.items() if k != "monthly"} for t, x in ts.items()} for g, ts in gs.items()}
+                                                for lvl, gs in est.items()},
+            "ev_monthly": ev_monthly(files, ev, est),
+            "overview": {"ev": overview(ev, laeps, T=ev_t, excluded=excluded), "hp": overview(hp, laeps, T=hp_t, excluded=excluded)},
+            "laeps": laeps, "coverage": dict({"las": sum(len(v["las"]) for v in laeps.values()), "laeps": len(laeps), "counties": counties,
+                                              "computed_text": coverage_text(laeps, counties)},
+                                             text=coverage_text_override or coverage_text(laeps, counties),
+                                             text_source="user-supplied wording (2026-12-17)" if coverage_text_override else "computed from the LA-LAEP lookup"),
+            "laep_comparable": comparable}
+
+
+def apply_comparable(ev, hp, cmp, ev_dates, hp_dates=(T_MAIN,)):
+    """User decision 2026-12-17 (A): LAEP-level accuracy entries are recomputed over the LSOAs where DFES, HT and HTB all have forecast data
+    (cmp = review_laep_geo.comparable_inputs), for every LAEP whose comparable list is smaller than its full list; the full-list (headline)
+    values the charts show are kept under entry["headline"] (dfes0, c1_minus_dfes0, actual0_raw, at), and entry["comparable"] = {"lsoas", "of"}.
+    LAEPs where every LSOA has forecast data keep their entries unchanged (the recomputation over all LSOAs is checked to reproduce them).
+    Returns {"ev"|"hp": {laep: {"lsoas", "of", "replaced", "reproduced_max_rel_diff"}}}."""
+    out = {}
+    for tech, acc, data in (("ev", ev, cmp.get("ev") or {}), ("hp", hp, cmp.get("hp") or {})):
+        if tech == "ev":
+            inp = {"laep": data}
+            interpolate_forecasts(inp, ev_dates)
+            new = ev_accuracy(inp, ev_dates).get("laep", {})
+        else:
+            inp = {"laep": data}
+            interpolate_forecasts(inp, list(hp_dates))
+            new = hp_accuracy(inp, tuple(hp_dates)).get("laep", {})
+        for lp, inf in ((cmp.get("info") or {}).get(tech) or {}).items():
+            rec = {"lsoas": inf["lsoas"], "of": inf["of"], "replaced": False, "reproduced_max_rel_diff": None}
+            full_types = (acc.get("laep") or {}).get(lp) or {}
+            if inf["lsoas"] == inf["of"]:          # same list: the recomputation must reproduce the embedded entry
+                worst = 0.0
+                for ty, e in (new.get(lp) or {}).items():
+                    f = full_types.get(ty) or {}
+                    for T, a in (e.get("at") or {}).items():
+                        b = (f.get("at") or {}).get(T) or {}
+                        vals = [(a.get("actual"), b.get("actual"))] + [((a.get("forecasts") or {}).get(s), (b.get("forecasts") or {}).get(s)) for s in SERIES]
+                        for x, y in vals:
+                            if x is not None and y is not None:
+                                worst = max(worst, abs(x - y) / max(1.0, abs(y)))
+                            elif (x is None) != (y is None):
+                                worst = float("inf")
+                rec["reproduced_max_rel_diff"] = worst
+            elif inf["lsoas"]:
+                for ty, e in (new.get(lp) or {}).items():
+                    f = full_types.get(ty) or {}
+                    e["comparable"] = {"lsoas": inf["lsoas"], "of": inf["of"]}
+                    e["headline"] = {k: f.get(k) for k in ("status", "dfes0", "c1_minus_dfes0", "actual0_raw", "at", "latest", "opening", "fy_installs")}
+                    full_types[ty] = e
+                rec["replaced"] = True
+            out.setdefault(tech, {})[lp] = rec
+    return out

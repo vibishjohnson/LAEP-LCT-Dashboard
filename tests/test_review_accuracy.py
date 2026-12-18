@@ -297,7 +297,9 @@ def test_area_split_removes_the_level_bias():
     assert RA.metrics(110, 100, {"dfes": 120})["series"]["dfes"]["pct"] != 0     # before scaling the level bias is visible
 
 
-def test_overview_excludes_hounslow_and_splits_informed_and_control():
+def test_overview_counts_hounslow_and_splits_informed_and_control():
+    """v1.10 (approved 2026-12-17): no fixed exclusion - Hounslow is counted (control group, Informed DFES = No); a LAEP is left out of the
+    counts only when review_laep_geo says its forecast and actual LSOA lists differ (overview(..., excluded=...))."""
     laeps = {"Hounslow LAEP": {"informed": "No", "las": ["E09000018"]}, "West London LAEP": {"informed": "No", "las": ["W1"]},
              "Essex LAEP": {"informed": "Yes", "las": ["X1"]}, "Brighton LAEP": {"informed": "Yes", "las": ["B1"]}}
     acc = {"laep": {"Hounslow LAEP": {"Total": _entry(10, 20, {"dfes": 11, "ht": 30, "htb": 40})},
@@ -305,18 +307,23 @@ def test_overview_excludes_hounslow_and_splits_informed_and_control():
                     "Essex LAEP": {"Total": _entry(10, 20, {"dfes": 30, "ht": 30, "htb": 25})},
                     "Brighton LAEP": {"Total": _entry(10, 20, {"dfes": 22, "ht": 21, "htb": 30})}},
            "la": {"W1": {"Total": _entry(10, 20, {"dfes": 30, "ht": 25, "htb": 30})}, "X1": {"Total": _entry(10, 20, {"dfes": 30, "ht": 30, "htb": 25})}}}
+    assert RA.EXCLUDED_LAEPS == {}
     o = RA.overview(acc, laeps)
     rows = {r["laep"]: r for r in o["rows"]}
-    assert rows["Hounslow LAEP"]["excluded"] and "Hounslow LAEP" not in o["included"]
-    # P3 (v1.8): the reason is worded generally so it fits the Heat Pump tab too (no C1-specific counts)
-    assert rows["Hounslow LAEP"]["reason"].startswith("forecast and actual geographies differ for this LAEP") and "C1" not in rows["Hounslow LAEP"]["reason"]
+    assert not rows["Hounslow LAEP"]["excluded"] and "Hounslow LAEP" in o["included"] and o["excluded"] == {}
+    assert rows["Hounslow LAEP"]["control"] and rows["West London LAEP"]["control"] and not rows["Essex LAEP"]["control"]
     assert s_keys_ok(o["summary"])
-    assert rows["West London LAEP"]["control"] and not rows["Essex LAEP"]["control"]
     s = o["summary"]
-    assert s["all"]["n"] == 3 and s["informed"]["n"] == 2 and s["control"]["n"] == 1
-    assert s["all"]["raw"]["ht_closer"] == 2 and s["control"]["raw"]["ht_closer"] == 1 and s["informed"]["raw"]["ht_further"] == 1
-    assert o["total_abs_error"]["raw"]["dfes"] == pytest.approx(10 + 10 + 2)    # Hounslow not counted
-    assert o["all_forecasts_above"] == 3 and o["excluded"] == {"Hounslow LAEP": RA.EXCLUDED_LAEPS["Hounslow LAEP"]}
+    assert s["all"]["n"] == 4 and s["informed"]["n"] == 2 and s["control"]["n"] == 2
+    assert s["control"]["raw"]["ht_closer"] == 2                                # Hounslow (HT 30 vs HTB 40) and West London
+    assert o["total_abs_error"]["raw"]["dfes"] == pytest.approx(9 + 10 + 10 + 2)  # Hounslow counted
+    # data-driven exclusion (a LAEP whose LSOA lists differ): left out of the counts with its reason
+    why = "forecast and actual LSOA lists differ for this LAEP"
+    ox = RA.overview(acc, laeps, excluded={"Hounslow LAEP": why})
+    rx = {r["laep"]: r for r in ox["rows"]}
+    assert rx["Hounslow LAEP"]["excluded"] and rx["Hounslow LAEP"]["reason"] == why and "Hounslow LAEP" not in ox["included"]
+    assert ox["summary"]["all"]["n"] == 3 and ox["excluded"] == {"Hounslow LAEP": why}
+    assert ox["total_abs_error"]["raw"]["dfes"] == pytest.approx(10 + 10 + 2)
 
 
 def test_lookup_coverage_wording_a5():
@@ -330,7 +337,7 @@ def test_lookup_coverage_wording_a5():
 # ------------------------------------------------------------------ page
 def test_version_and_page_anchors_found_once_in_the_reviewed_presentation_page():
     from data_manager.mcs import dashboard_patch as DP
-    assert RB.REVIEW_VERSION == "Review v1.9.1"
+    assert RB.REVIEW_VERSION == "Review v1.10"
     page = DP.patched_dashboard(open(os.path.join(REPO, "dashboard.html"), encoding="utf-8", newline="").read())
     eol = "\r\n" if "\r\n" in page else "\n"
     for o, _ in RB.PAGE_REPLACEMENTS + RB._hp_page_replacements() + RB._solar_page_replacements():
@@ -612,13 +619,13 @@ const names = ['Estimated EV stock', 'DFES', 'UKPN — Holistic Transition befor
   'Charger notifications, non-domestic or unknown property (separate)', 'Domestic charger notifications (LCT Register, Connected; deduplicated)',
   'HT — Holistic Transition with LAEP inputs — BEV', 'HTB — Holistic Transition without LAEP or tRESP inputs — BEV',
   'Public charging devices first listed on ZapMap (not installation dates)', 'Public charging connectors first listed on ZapMap',
-  'Vehicle-to-grid (two-way) charger notifications (separate)'];
+  'Vehicle-to-grid (two-way) charger notifications (separate)', 'Net change', 'Domestic charger notifications since 1 April 2025 (LCT Register)'];
 console.log(JSON.stringify(names.map(n => reviewShort(n)[0])));
 """
     out = json.loads(subprocess.run([NODE, "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout)
     assert out == ["Actual", "DFES 2026", "HT", "HTB", "Estimate", "ED3 sensitivity", "Actual", "DFES 2026", "HT", "HTB", "HT", "HTB", "DFES 2026",
-                   "DFES 2026 ≤4 kW (ref.)", "Actual (≤4 kW)", "Actual (≤4 kW)", "Public devices", "Non-domestic / unknown", "Actual (home)",
-                   "HT", "HTB", "Public devices", "Public connectors", "Vehicle-to-grid"]
+                   "DFES 2026 ≤4 kW (ref.)", "Actual (≤4 kW)", "Actual (≤4 kW)", "Public devices", "Non-domestic / unknown", "Home chargers (actual)",
+                   "HT", "HTB", "Public devices", "Public connectors", "Vehicle-to-grid", "Net change", "Home chargers (actual)"]
     assert all(len(n) <= 32 for n in out)
 
 
@@ -649,7 +656,7 @@ def test_viewer_wording_constants_have_no_internal_terms():
     flat = _j.dumps(txt, ensure_ascii=False)
     assert not RB.deny_hits(flat) and not RB.deny_hits(RB.HP_FY_PROVISIONAL_PLAIN)
     assert txt["ev_variance_caveat"].count("(UKPN Total +54,475)") == 1 and txt["laep_ev_caveat"]["Essex LAEP"].count("(Essex LAEP −1,234)") == 1
-    assert txt["excluded"]["Hounslow LAEP"].startswith("forecast and actual geographies differ for this LAEP")
+    assert txt["excluded"]["Hounslow LAEP"] == RA.PLAIN_EXCLUDED_REASON and txt["excluded"]["Hounslow LAEP"].startswith("forecast and actual areas differ for this LAEP")
     assert txt["key"]["smmt"].startswith("Estimate – monthly estimate between quarterly DfT releases")
     assert txt["actual"]["EV Vehicles"] == ("Actual – electric vehicles registered in the area (DfT vehicle licensing statistics), excluding buses "
                                             "and lorries.")

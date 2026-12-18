@@ -272,6 +272,30 @@ def write(out_dir):
                     + f"\n\nArea-split scaling k (sum over {k['dfes']['las']} UKPN LAs of actual additions ÷ forecast additions): "
                     + ", ".join(f"{SH[x]} {k[x]['k']:.3f}" for x in ("dfes", "ht", "htb") if k[x]["k"] is not None)
                     + f". Every forecast above the actual in {O['all_forecasts_above']} of {s['all']['n']} counted LAEPs.")
+        # v1.10 (approved by user 2026-12-17): LAEP LSOA-list consistency (data_manager.review_laep_geo), from the build manifest
+        LGm = bm.get("laep_geography") or {}
+        pc1 = lambda v: "n/a" if v is None else f"{100 * v:.1f}%"
+        lg_rows = "\n".join(
+            f"| {r['laep']} | {r['authoritative_lsoas']:,} | {r['forecast_geography_lsoas']:,} | {r['forecast_geography_only_lsoas']} | {r.get('c1_lsoas', 0):,} | "
+            f"{r.get('neso_ev_lsoas', 'n/a')} | {r.get('neso_boundary_lsoas_with_values', 'n/a')} | "
+            f"{pc1(r.get('neso_uncovered_ev_actual_share'))} | {pc1(r.get('neso_uncovered_hp_installs_share'))} | {r['verdict']} |"
+            for r in LGm.get("rows") or [])
+        laep_geo_md = (f"""- **LAEP geography (Review v1.10, approved by the user 2026-12-17):** one authoritative LSOA -> LAEP list for every series:
+  {(LGm.get('authoritative') or {}).get('definition', '')} ({(LGm.get('authoritative') or {}).get('lsoas', 0):,} UKPN LSOAs, {(LGm.get('authoritative') or {}).get('lsoas_with_laep', 0):,}
+  in an LAEP). It is the LSOA list of the DFES 2026 workbooks (which carry no LAEP column), of the C1 EV LSOA output and of the MCS / charger
+  candidates. The forecast files are aggregated with the integration geography (`geography_lookup.csv`), which also maps NESO "HT-only boundary"
+  LSOAs (majority licence area outside UKPN) to an LAEP. Every series re-aggregated on the authoritative list equals the embedded LAEP figures
+  (largest relative difference ≤ {LGm.get('tolerance_rel', 1e-6)}; NESO LSOA files: {(LGm.get('neso') or {}).get('state')}); status **{LGm.get('status')}**;
+  excluded: {', '.join(LGm.get('excluded') or {}) or 'none'}. Full table: `{LGm.get('file', 'laep_lsoa_consistency.csv')}`.
+
+| LAEP | Authoritative LSOAs | Forecast-geography LSOAs | Forecast-only LSOAs | C1 LSOAs | LSOAs with NESO (HT / HTB) rows | Forecast-only LSOAs with a NESO value | EV in LSOAs without NESO rows | HP installs in LSOAs without NESO rows | Verdict |
+|---|---|---|---|---|---|---|---|---|---|
+{lg_rows}
+
+""" if LGm else "")
+        cmpi = ACC.get("laep_comparable") or {}
+        cmp_md = "; ".join(f"{t.upper()} " + ", ".join(f"{lp} {r['lsoas']:,} of {r['of']:,}" for lp, r in rs.items() if r.get('replaced'))
+                           for t, rs in cmpi.items()) or "none"
         acc_md = f"""## Forecast accuracy and the common DFES 31 March 2025 baseline (review build {bm.get('version', '')}; approved by the user 2026-12-08; EV option B approved 2026-12-10)
 Series (user definitions): **{AC['key']['dfes']}**; **{AC['key']['ht']}**; **{AC['key']['htb']}**. HT vs HTB = the effect of LAEP data;
 DFES vs HT = the effect of tRESP. {AC['key']['sens']}. {AC['key']['smmt']}. {AC['key']['actual']}.
@@ -298,15 +322,27 @@ DFES vs HT = the effect of tRESP. {AC['key']['sens']}. {AC['key']['smmt']}. {AC[
   forecast): actual, and for DFES 2026, HT and HTB the rebased forecast, actual − forecast and % = (actual − forecast) ÷ forecast (negative =
   forecast above actual) with RAG green ≤ {AC['rag']['green']}%, amber ≤ {AC['rag']['amber']}%, red > {AC['rag']['amber']}% (**{AC['rag']['label']}**); closest
   forecast (lowest |%|; ties within {AC['equal_tol_pp']} pp shown together); LAEP effect (green = HT closer than HTB, red = further, grey = equal /
-  unavailable) and tRESP effect (DFES vs HT). Dates: 31 March 2026; EV also the latest C1 quarter ({', '.join(AC['ev_dates'][1:]) or 'none'}) against
-  interpolated monthly forecasts (labelled). Heat pump: the actual is DFES 31 March 2025 stock + provisional FY 2025/26 installations (Policy B), so
+  unavailable) and tRESP effect (DFES vs HT). **Dates (Review v1.10, approved by the user 2026-12-17):** EV cards and the EV LAEP overview at the
+  latest C1 quarter (**{AC.get('ev_t')}**), with DFES / HT / HTB interpolated linearly between their 31 March anchors ({' and '.join(AC.get('ev_interp_anchors') or [])};
+  {AC.get('ev_interp_rule', '')}; largest relative difference from the forecast files' own monthly rows {AC.get('ev_interp_check', 0):.1e}); the overview's network
+  table also shows 31 March 2026. **Heat pumps (user decision 2026-12-17):** compared at the latest actual month (**{AC.get('hp_t')}**): installed position =
+  DFES 31 March 2025 opening + installations April 2025 to that month (provisional); DFES / HT / HTB interpolated between their 31 March anchors
+  ({' and '.join(AC.get('hp_interp_anchors') or [])}) by days elapsed, as for EV (the charts' heat pump forecast lines use 12 equal monthly steps; largest
+  relative difference at that month {AC.get('hp_interp_check', 0):.1e}); actual ? forecast additions over the same period; FY 2025/26 installations kept as a
+  second line on the card; 31 March 2026 kept in the network table. Heat pump: the actual is DFES 31 March 2025 stock + provisional FY 2025/26 installations (Policy B), so
   the comparison is effectively FY installations vs forecast additions; cards also show actual additions ÷ forecast additions.
 - **Area-split test** (LAEP overview): each forecast's additions since 31 March 2025 are scaled so their sum over the UKPN local authorities with data
   equals the actual additions there; the scaled forecast is then compared with the actual (removes the level bias; tests the geographic split).
 - **LAEP overview tab:** 14 LAEPs; summary counts of closer / equal / further for the LAEP effect (HT vs HTB) and the tRESP effect (DFES vs HT);
-  **Hounslow LAEP excluded from the counts** ({next(iter(ACC['overview']['ev']['excluded'].values()), '')}); LAEPs whose
-  "Informed DFES" flag is No (Peterborough, West London, Hounslow) are the control group. Coverage: {cov_text}
-- **Caveats:** one year of overlap (31 March 2025 start and 31 March 2026; EV also quarterly C1); where every forecast overshoots, "closest"
+  LAEPs left out of the counts: **{', '.join(ACC['overview']['ev']['excluded']) or 'none'}** (data-driven since Review v1.10: only LAEPs whose forecast and
+  actual LSOA lists differ or cannot be confirmed; see "LAEP geography" below). LAEPs whose "Informed DFES" flag is No (Peterborough, West London,
+  Hounslow) are the control group. Coverage (page wording, user-supplied 2026-12-17): "Coverage: {cov_text}" (computed from the LA-LAEP lookup:
+  "{(ACC.get('coverage') or {}).get('computed_text', '')}"; {(ACC.get('coverage') or {}).get('las')} lower-tier LAs).
+- **LAEP accuracy over the areas with forecast data (user decision 2026-12-17):** for each LAEP the accuracy comparison (LAEP cards, overview,
+  area-split test, effect counts) adds up actuals and forecasts over the LSOAs where DFES, HT and HTB all have forecast data; charts and the
+  headline actual keep every LSOA. LAEPs concerned: {cmp_md}.
+{laep_geo_md}
+- **Caveats:** short overlap (31 March 2025 start to 31 March 2026; EV to the latest C1 quarter); where every forecast overshoots, "closest"
   favours the lowest forecast; DFES 2026 was published in March 2026 (close to a nowcast at 31 March 2026); heat pump actuals are provisional;
   EV actuals exclude buses and HGVs while the DFES EV stock includes motorcycles, taxis and PHVs; {AC.get('ev_variance_caveat', '')} Solar PV
   and chargers are not assessable.
@@ -319,10 +355,10 @@ DFES vs HT = the effect of tRESP. {AC['key']['sens']}. {AC['key']['smmt']}. {AC[
 ### Heat pumps (domestic incl. hybrids) — network
 {net_tab('hp')}
 
-### EV vehicles — LAEPs at 31 March 2026 († excluded from counts)
+### EV vehicles — LAEPs at {ACC['overview']['ev'].get('date')} († excluded from counts)
 {laep_tab('ev')}
 
-### Heat pumps — LAEPs at 31 March 2026 († excluded from counts)
+### Heat pumps — LAEPs at {ACC['overview']['hp'].get('date')} († excluded from counts)
 {laep_tab('hp')}
 """
     prov = "; ".join(f"{r.period} ({r.flags})" for r in per[per.status == "PROVISIONAL"].itertuples())
@@ -411,7 +447,18 @@ versions, candidate ids, seals, hashes) is in this folder's notes and `build_man
 
 ## Using it
 - Choose a technology, then Network (UKPN / EPN / LPN / SPN), Local Authority, LAEP or LSOA.
-- The grey "About these figures" note under the KPI cards says what each number counts; the series key and hovers describe each line.
+- Page order (Review v1.10): headline cards, the series key, the charts, then every note below the charts ("About these figures", the
+  forecast-accuracy explanation, each chart's note, the long-term and ED3 sensitivity notes and table, LAEP coverage). Hovers describe each line.
+- Electric vehicles (Review v1.10, approved 2026-12-17): the "Actual" card is the latest DfT figure ({(ACC.get('constants') or {}).get('ev_t', '')})
+  and the accuracy cards compare the forecasts at that date (interpolated between their 31 March figures); an "Estimate · <month>" card shows the
+  latest SMMT-based estimate (provisional). Charts: installed stock first, then the monthly net change (each DfT quarter split equally over its three
+  months; months after the latest DfT quarter from the estimate, a dashed lighter part of the same line). The cumulative net additions chart was removed.
+- EV chargers: the home-charger series is labelled "Home chargers (actual)".
+- Heat pumps (user decision 2026-12-17): the "Actual" card is the installed position at the latest month ({(ACC.get('constants') or {}).get('hp_t', '')};
+  DFES 31 March 2025 figure + installations since April 2025, provisional), compared with forecasts interpolated to that date; FY 2025/26
+  installations are a second line. LAEP accuracy compares only the areas with forecast data (e.g. Hounslow 6 of 8); charts keep every area.
+- Switching to Local Authority, LAEP or LSOA now opens an area straight away (the area containing the previous selection, else the first
+  in the list); the Local Authority list shows each council once (it previously repeated each council once per data row).
 - Provenance (sources, vintages, provisional months with their reasons) is listed below and in `build_manifest.json` (`sources_and_vintages`);
   the page itself shows only plain-English provisional notes.
 - Record analyst feedback in `REVIEW_CHECKLIST.md`.
@@ -463,6 +510,15 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   Source: {smmt_src}.
   {'The buses and HGVs of the baseline period are subtracted from every nowcast month (held flat; the nowcast is not split by body type).' if ev_nc.get('state') == 'adjusted' else 'Not shown by the page (stale baseline): unchanged.'}
 - Forecasts: DFES / UKPN Holistic Transition trajectories as published (not changed).
+- **Review v1.10 (approved by the user 2026-12-17):** (a) headline "Actual" card = the latest C1 quarter ({(ACC.get('constants') or {}).get('ev_t', '')});
+  accuracy at that date with DFES / HT / HTB interpolated linearly between their 31 March anchors (elapsed days to the month end: the forecast
+  files' own monthly rule; checked against their monthly rows); the EV LAEP overview uses the same date. (b) "Estimate · <month>" card = the latest
+  month of the embedded SMMT-based estimate (buses / HGVs excluded), per geography and fuel; hidden without an estimate or with the Estimate
+  tick-box off. (c) Monthly net change chart (replaces the quarterly chart): each C1 quarter's change (buses / HGVs excluded; the first quarter
+  from the DFES 31 March 2025 value, option B) split equally over its months (exact division; decimals kept, displayed rounded); months after the
+  latest C1 quarter = estimate(month) - previous month; one "Net change" line, estimate months a dashed lighter segment joined at the latest DfT month (user decision 2026-12-17); forecast bars = each forecast's monthly
+  change; computed in `review_accuracy.ev_monthly_change` (unit-tested), recomputed by data QA and checked in the browser (months of each quarter add
+  up to the quarter's change). (d) The cumulative net additions chart is removed. Heat pumps are compared at their latest actual month (user decision 2026-12-17).
 - **Starting point at every level (Network, LA, LAEP):** {anchor_note} Every EV chart starts on 31 March 2025 from the DFES value of the
   selected geography and fuel ({anchor_txt} at Network level; from Review v1.8, option B, approved 2026-12-10, LA and LAEP charts too); every
   later point is the published C1 value (no offset), so the first-quarter change includes the C1 − DFES difference at 31 March 2025 (positive =
@@ -531,9 +587,9 @@ not been approved; the EV Charger series are a new review candidate. Nothing her
   S PHEV = DFES PHEV at every geography (<= 0.01). Where f_eff exceeds 1 (the years with a negative reduction in the table below) the
   sensitivity is above DFES by (f_eff - 1) x DFES BEV cars. Shown with EV Type BEV and Total, labelled "ED3 sensitivity"; hidden for EV Type PHEV
   (plug-in hybrids are unchanged from DFES; the series key says so).
-- **Where it is shown:** an overlay on the Heat Pump monthly and installed-stock charts and on the EV stock and quarterly charts, clipped to
-  each chart's period (latest actual / estimate month) with the "Sensitivity" tick-box; not on the EV cumulative chart (its lines are measured
-  from 31 March 2025, which the sensitivity does not have); a purple line on the long-term chart (FY 2025/26 to FY 2050/51, with the tick-box);
+- **Where it is shown:** an overlay on the Heat Pump monthly and installed-stock charts and on the EV stock and monthly net change charts (the
+  sensitivity's change each month from April 2026), clipped to each chart's period (latest actual / estimate month) with the "Sensitivity"
+  tick-box (the EV cumulative chart was removed in Review v1.10); a purple line on the long-term chart (FY 2025/26 to FY 2050/51, with the tick-box);
   and the ED3 sensitivity chart and table (FY 2025/26 to FY 2050/51: original DFES on the same LSOA basis, yearly factor, sensitivity,
   additions). Calculated in `data_manager/review_forecasts.py` (unit-tested), embedded once; LSOA level shows no long-term or sensitivity charts.
 - **Actuals charts end at the latest actual month** (Review v1.5), detected from the data each build embeds (not hard-coded): Heat Pump
@@ -752,7 +808,12 @@ Mark each item Agree / Comment. Note the technology, area and month for anything
         rebased", default; "as published" switch). Areas with a missing or zero DFES 31 March 2025 value (e.g. North Northamptonshire, Chichester)
         show no 31 March 2025 point and "no DFES baseline".
 7d. [ ] Review v1.7: accuracy cards (EV, Heat Pump) — % variance, RAG (provisional thresholds), closest forecast, LAEP effect (HT vs HTB) and
-        tRESP effect (DFES vs HT) — and the "LAEP accuracy overview" tab (Hounslow excluded, control group, area-split test, caveats).
+        tRESP effect (DFES vs HT) — and the "LAEP accuracy overview" tab (LAEPs counted on one LSOA list; Hounslow counted since Review v1.10,
+        control group, area-split test, caveats).
+7e. [ ] Review v1.10: EV "Actual" card at the latest DfT quarter, forecasts interpolated to that date; "Estimate · <month>" card (provisional);
+        notes below the charts; EV stock chart first, then the monthly net change line (estimate months dashed); heat pump cards at the latest month; no cumulative chart; hover labels
+        stay on screen near the right edge; "Home chargers (actual)" on the charger views; switching to Local Authority / LAEP / LSOA opens an
+        area at once; no repeated councils in the Local Authority list.
 8. [ ] Months after March 2026 (if present): cumulative lines continue without a step or reset in April 2026; FY 2025/26 cards plus the
        "FY ... to Date" card read clearly (see "Months after March 2026" in METHODOLOGY_AND_LIMITATIONS.md).
 9. [ ] Anything missing that you need before a publication decision.

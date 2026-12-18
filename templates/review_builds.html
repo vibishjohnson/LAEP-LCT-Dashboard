@@ -91,11 +91,20 @@
     <code>python -m data_manager.review_browser_test review_build\&lt;folder&gt;</code> then <code>python -m data_manager.review_docs review_build\&lt;folder&gt;</code>.</p>
 </div>
 <div class="card"><h2>Dashboard builds</h2>
-<table class="grid"><tr><th>Folder</th><th>Page</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>EV split</th><th>SMMT nowcast</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th></tr>
+<table class="grid"><tr><th>Folder</th><th>Page</th><th>Version</th><th>Built</th><th>MCS candidate</th><th>Charger candidate</th><th>EV split</th><th>SMMT nowcast</th><th>Actuals to</th><th>Data QA</th><th>Browser test</th><th>SHA-256</th><th>Live site</th></tr>
 {% for b in s.builds %}<tr><td>{{ b.folder }}</td><td class="muted">{{ b.file }}</td><td>{{ b.version }}</td><td class="muted">{{ b.built_at }}</td><td class="muted">{{ b.mcs }}</td><td class="muted">{{ b.chargers }}</td>
     <td class="muted">{{ b.ev_split or '—' }}</td><td class="muted">{{ b.smmt or '—' }}</td>
     <td class="muted">{% if b.cutoffs %}HP {{ b.cutoffs.hp_actual }} · PV {{ b.cutoffs.solar_actual }} · EV {{ b.cutoffs.ev_actual }}{% endif %}</td>
-    <td>{{ b.data_qa }}</td><td>{{ b.browser }}</td><td class="muted">{{ b.sha256 }}</td></tr>{% endfor %}</table>
+    <td>{{ b.data_qa }}</td><td>{{ b.browser }}</td><td class="muted">{{ b.sha256 }}</td>
+    <td>{% if b.publishable %}<label style="font-size:12px"><input type="checkbox" class="pub-confirm" data-folder="{{ b.folder }}"> I have reviewed this build and want to open a publication pull request</label><br>
+        <button type="button" class="pub-btn" data-folder="{{ b.folder }}" onclick="publishBuild(this)">Publish to live site</button>{% else %}<span class="muted">—</span>{% endif %}</td></tr>{% endfor %}</table>
+<p class="muted">Publish to live site: checks the build again (page SHA-256, data QA, browser test, publication safety, wording) and pushes a
+    branch <code>publish/&lt;date&gt;</code> to <a href="https://github.com/UKPN-DSO/LCT-tracker-dashboard">UKPN-DSO/LCT-tracker-dashboard</a>
+    with <code>index.html</code>, <code>archive/LCT_Dashboard_&lt;date&gt;.html</code> and a CHANGELOG line. Nothing goes live until you
+    open the pull-request link below and merge it in GitHub; the site (<a href="https://ukpn-dso.github.io/LCT-tracker-dashboard/">ukpn-dso.github.io/LCT-tracker-dashboard</a>)
+    then updates within a few minutes. The repository-root dashboard.html is never changed.</p>
+<div id="pubjob" class="muted" style="white-space:pre-wrap">{% if publish_job and publish_job.pr_link %}Pull request: <a href="{{ publish_job.pr_link }}" target="_blank" rel="noopener">{{ publish_job.pr_link }}</a>
+{% endif %}{{ publish_job | tojson(indent=1) }}</div>
 </div>
 <script>
 async function go(e) {
@@ -115,6 +124,30 @@ async function poll() {
     const j = await (await fetch('/api/review/build/status')).json();
     document.getElementById('job').textContent = JSON.stringify(j, null, 1);
     if (j.state === 'RUNNING') setTimeout(poll, 3000);
+}
+function showPub(j) {
+    const el = document.getElementById('pubjob');
+    el.textContent = '';
+    if (j && j.pr_link) {
+        el.append('Pull request: ');
+        const a = document.createElement('a'); a.href = j.pr_link; a.textContent = j.pr_link; a.target = '_blank'; a.rel = 'noopener';
+        el.append(a, '\n');
+    }
+    el.append(JSON.stringify(j, null, 1));
+}
+async function publishBuild(btn) {
+    const folder = btn.dataset.folder;
+    const box = Array.from(document.querySelectorAll('.pub-confirm')).find(c => c.dataset.folder === folder);
+    const r = await fetch('/api/review/publish', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                   body: JSON.stringify({ folder: folder, confirm_publish: !!(box && box.checked) }) });
+    const j = await r.json();
+    showPub(j.job || j);
+    if (j.ok) pollPub();
+}
+async function pollPub() {
+    const j = await (await fetch('/api/review/publish/status')).json();
+    showPub(j);
+    if (j.state === 'RUNNING') setTimeout(pollPub, 3000);
 }
 </script>
 {% endblock %}

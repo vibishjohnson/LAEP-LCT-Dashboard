@@ -3,11 +3,14 @@
 _Last updated: 2026-12-02 (approved documentation package item 7). Scope: UK Power Networks only (EPN, SPN, LPN)._
 Step-by-step detail for each source: `HOW_TO_UPDATE_DATA.md`.
 
-> **Current mode: REVIEW BUILDS ONLY.** The Data Manager produces internal review dashboards in `review_build\`. It does not publish.
+> **Builds and the live site.** The Data Manager produces dashboard builds in `review_build\`; a build never publishes. The live site
+> (approved by user 2026-12-18) is the public repository [UKPN-DSO/LCT-tracker-dashboard](https://github.com/UKPN-DSO/LCT-tracker-dashboard)
+> on GitHub Pages (https://ukpn-dso.github.io/LCT-tracker-dashboard/), updated monthly through a pull request opened by
+> **Publish to live site** on `/data-status` and merged by a person in GitHub (section **MONTHLY PUBLICATION** below).
 > There is no "Promote to Production" step: the legacy promote and rollback actions are disabled and answer **403**
-> (`app_data_manager.py:365-373`, `:404-412`). Live publication is only possible through the guarded release steps with explicit
-> approval; the release switch `LIVE_RELEASE_ENABLED` is off (`experiments/ev_redistribution_c1/release/release_config.py:14`).
-> The live `dashboard.html` and its files in `project\output_processed\` are frozen.
+> (`app_data_manager.py:365-373`, `:404-412`); the release switch `LIVE_RELEASE_ENABLED` is off
+> (`experiments/ev_redistribution_c1/release/release_config.py:14`). The repository-root `dashboard.html` and its files in
+> `project\output_processed\` are legacy and frozen.
 
 ---
 
@@ -37,6 +40,7 @@ Due rule: monthly sources are DUE when their latest month is before the previous
       preview at `/smmt-preview/<candidate id>/dashboard.html` (banner "PREVIEW — not published"; live dashboard unchanged).
 - [ ] If the LCT Register or ZapMap is due (see quarterly list), refresh it now so the candidates below are current.
 - [ ] Build and validate the review dashboard (section **EVERY REFRESH** below).
+- [ ] Publish it to the live site (section **MONTHLY PUBLICATION** below).
 
 ## QUARTERLY CHECKLIST
 
@@ -90,11 +94,26 @@ EV in review builds only: actuals = live C1 − buses − HGVs of the split; SMM
 Reference build (2026-12-04): `review_build\dm_20261204T101642Z` — `MCSC-2024-04-2026-03-d97a5412ac`,
 `EVCC-2025-04-2026-03-9a2eadec3e`, `EVBT-202606-7b49f5641cda`, data QA 79/79, browser 42/42 (`review_build/dm_20261204T101642Z/QA_REPORT.md`).
 
-## LIVE PUBLICATION
+## MONTHLY PUBLICATION (live site; approved by user 2026-12-18)
 
-Not available from the Data Manager. The C1 candidate page states "Production publication is disabled" and names the separate release
-tool, which needs PRODUCTION authorisation, the release switch and explicit confirmation (`templates/c1_candidate.html:117-119`).
-Do not attempt publication without a cited human approval.
+1. **Build** the dashboard update and **review** it (section above): data QA and browser test all passed; page spot-checked.
+2. **Publish:** `/data-status` → **Dashboard builds** → on the build's row tick "I have reviewed this build and want to open a
+   publication pull request" → **Publish to live site**. (Command line: `python -m data_manager.dashboard_publish --build
+   review_build\<folder>`; `--dry-run` checks and plans only.) The job re-checks the build (page SHA-256, data QA, browser test,
+   publication safety, wording), pushes branch `publish/<YYYY-MM-DD>` (new `index.html`, `archive\LCT_Dashboard_<YYYY-MM-DD>.html`,
+   a `CHANGELOG.md` line) and shows the pull-request link. It never pushes to `main`.
+3. **Merge the pull request in GitHub** (open the link → Create pull request → check the three files → Merge).
+4. **Check the site** a few minutes later: https://ukpn-dso.github.io/LCT-tracker-dashboard/ shows the new "Updated" date
+   (deployment progress: the repository's Actions tab).
+
+If the job is REFUSED, read the reason (failed check, page changed after the build, branch for that date already exists, archive for
+that date exists with different content, build already live); nothing was pushed. Log: `lct_sources\publish\publish_log.jsonl`.
+
+## LIVE PUBLICATION OF THE LEGACY FILES
+
+Not available from the Data Manager: the repository-root `dashboard.html` and `project\output_processed\` are frozen. The C1 candidate
+page states "Production publication is disabled" and names the separate release tool, which needs PRODUCTION authorisation, the release
+switch and explicit confirmation (`templates/c1_candidate.html:117-119`). Do not attempt it without a cited human approval.
 
 ---
 
